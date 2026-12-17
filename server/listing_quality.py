@@ -1,0 +1,239 @@
+"""Evidence for one listing. A populated field is not a verification result."""
+import math
+import re
+from datetime import datetime
+from threading import Lock
+
+from . import addrutil, store
+from .lease_policy import lease_fields
+from .steps import broker_directory, cross_lookup
+from .steps.contact_quality import has_direct_contact, same_agent
+from .terms_quality import assess_terms
+
+
+def standard_matches(requested, returned, expected_unit=""):
+    """Smarty 用 City ST ZIP，挂牌通常用 City, ST ZIP。二者按同一格式比较。"""
+    unit = (expected_unit or addrutil.unit_key(requested)).casefold()
+    return unit == addrutil.unit_key(returned) and addrutil.same_building(requested, returned)
+
+
+def space_unit(space):
+    name = str(space.get("name") or "").strip()
+    name = re.sub(r"(?i)(\b(?:ste\.?|suite)\s+#?\w+)\s*-\s*spec(?: suite)?$", r"\1", name)
+    return addrutil.unit_key(name) or (name.casefold() if re.fullmatch(r"\d+[A-Za-z]?", name) else "")
+
+
+def confirmed_building(space, address, campus=False):
+    street = space.get("building_address")
+    if space.get("building_unverified") or (campus and not street):
+        return False
+    return not street or addrutil.same_building(street, address)
+
+
+class Observations:
+    """Keep public card evidence even when the producer suppresses a duplicate."""
+    def __init__(self):
+        self.lock = Lock()
+        self.cards = {}
+
+    def observe(self, card, source):
+        address = card.get("address", "")
+        unit = addrutil.unit_key(address)
+        if not unit and addrutil.without_unit(address) != address.strip(" ,"):
+            return
+        spaces = card.get("spaces") or []
+        units = {space_unit(space) for space in spaces
+                 if confirmed_building(space, address, card.get("is_campus"))}
+        if unit:
+            units = {unit} if not spaces or unit in units else set()
+        with self.lock:
+            for number in units - {""}:
+                qualified = address if unit else f"{address}, Suite {number}"
+                entries = self.cards.setdefault(store.listing_key(qualified), {})
+                entries[source, card.get("listing_url", "")] = dict(card, source=source, address=qualified)
+
+    def matches(self, address, source):
+        key = store.listing_key(address)
+        with self.lock:
+            entries = list(self.cards.get(key, {}).values())
+        return [c for c in entries if c["source"] != source
+                and addrutil.same_listing(address, c["address"])]
+
+
+def positive(value):
+    return type(value) in (float, int) and math.isfinite(value) and value > 0
+
+
+def provenance(row, kind):
+    return {"source": row.get("source", ""), "url": row.get("listing_url", ""), "kind": kind}
+
+
+class Evidence:
+    def __init__(self, card):
+        self.card = card
+        self.origins = {field: provenance(card, "挂牌") for field in ("agent", "phone", "email")
+                        if card.get(field)}
+        self.raw_card = card.get("raw_price") or card.get("price") or ""
+        self.card_price = card.get("price") or ""
+        self.card_agent = card.get("agent") or ""
+        self.detail_price = ""
+        self.terms = {}
+        self.conflicts = []
+        self.comparisons = []
+        self.spaces = []
+        self.contact_warnings = []
+        self.quote_warnings = list(card.get("terms_warnings") or [])
+        self.address_status = "仅挂牌"
+        self.unit = addrutil.unit_key(card.get("address", ""))
+        self.attempts = []
+
+    def merge_detail(self, info):
+        # CBRE 搜索页只列一位联系人，详情页可能由同挂牌另一位经纪人负责。
+        c = self.card
+        if (c.get("source") == "cbre" and info.get("contact_verified_card")
+                and c.get("agent") and not same_agent(c["agent"], info.get("agent"))
+                and not c.get("phone") and not c.get("email")
+                and has_direct_contact(info.get("agent"), info.get("phone"), info.get("email"))):
+            self.contact_warnings.append(f"列表仅列出 {c['agent']}，采用同一挂牌详情页的完整经纪人名片")
+            for key in ("agent", "phone", "email"):
+                c[key] = info.get(key) or ""
+                if c[key]:
+                    self.origins[key] = provenance(c, "挂牌详情")
+            for key in ("profile_url", "broker_url", "brokerage", "company"):
+                c.pop(key, None)
+            return
+        self.merge(info, "挂牌详情", external=False)
+
+    def supplement_public(self, detail, cache, stopped):
+        c = self.card
+        if stopped() or not c.get("agent") or (c.get("phone") and c.get("email")):
+            return
+        query = dict(c)
+        if same_agent(c["agent"], detail.get("agent")):
+            query.update({k: detail[k] for k in ("brokerage", "broker_url", "profile_url", "company")
+                          if detail.get(k)})
+        if not (query.get("source") == "cbre" or any(query.get(k) for k in
+                ("brokerage", "broker_url", "profile_url", "company")) or re.search(r"[（(]", c["agent"])):
+            return
+        try:
+            found = broker_directory.lookup_broker(query, cache=cache)
+            status = "已补充" if found and self.merge(found, "经纪公司官网") else "无可确认的新增联系方式"
+        except Exception as exc:
+            status = f"未完成（{type(exc).__name__}）"
+        self.attempts.append(f"经纪公司官网 {status}")
+
+    def merge(self, info, kind, *, external=True):
+        before = {k: self.card.get(k) for k in ("agent", "phone", "email")}
+        if self.card.get("agent") and info.get("agent") and not cross_lookup.same_agent(
+                self.card["agent"], info["agent"]):
+            self.contact_warnings.append(f"{kind}经纪人不一致，未合并联系方式")
+            return False
+        for key, label in (("phone", "电话"), ("email", "邮箱")):
+            if before[key] and info.get(key) and not cross_lookup.matching_channel(
+                    {key: before[key]}, {key: str(info[key])}):
+                self.contact_warnings.append(f"{kind}{label}与已有值不同，保留原值")
+        if not cross_lookup.merge_contact(self.card, info, cross_source=external):
+            return False
+        for field, value in before.items():
+            if self.card.get(field) and not value:
+                self.origins[field] = provenance(info if external else self.card, kind)
+        return True
+
+    def assess(self, space=None):
+        self.terms = assess_terms(self.card, space)
+        if space:
+            self.unit = self.unit or space_unit(space)
+
+    def record_space(self, space, terms):
+        self.spaces.append({"name": space.get("name"), "raw_price": terms["raw_price"],
+                            "monthly": terms["base_monthly"], "area": terms["area_sf"],
+                            **{k: terms[k] for k in ("available_date", "availability", "office_status",
+                                                     "use_type", "quoted_total_monthly", "total_rate")},
+                            "building_address": space.get("building_address"),
+                            "building_unverified": bool(space.get("building_unverified")),
+                            "conditions": terms["conditions"], "introductory": terms["introductory"],
+                            "issues": terms["issues"]})
+
+    def compare(self, peers):
+        """Never use another listing's price or area to qualify this listing."""
+        base = self.terms.get("base_monthly")
+        area = self.terms.get("area_sf")
+        for peer in peers:
+            identity = provenance(peer, "同套间")
+            if any(all(row[k] == identity[k] for k in identity) for row in self.comparisons):
+                continue
+            saved = peer.get("quality") or {}
+            if peer.get("spaces"):
+                matches = [s for s in peer["spaces"] if self.unit and space_unit(s) == self.unit]
+                if (len(matches) != 1 or not confirmed_building(
+                        matches[0], peer.get("address"), peer.get("is_campus"))):
+                    continue
+                other = assess_terms(peer, matches[0])
+            else:
+                other = saved.get("terms") or assess_terms(peer)
+            monthly, size = other.get("base_monthly"), other.get("area_sf")
+            diffs = []
+            if other.get("conflicts"):
+                self.conflicts.append(f"{identity['source']} 同套间报价待核实：" + "、".join(other["conflicts"]))
+            if positive(base) and positive(monthly) and abs(base - monthly) > 0.01:
+                diffs.append("月租")
+            if positive(area) and positive(size) and area != size:
+                diffs.append("面积")
+            self.comparisons.append(dict(identity, raw_price=other.get("raw_price") or peer.get("price"),
+                                         monthly=monthly, area=size, differences=diffs))
+            if diffs:
+                self.conflicts.append(f"{identity['source']} 同套间{'、'.join(diffs)}不一致")
+            elif (not other.get("conflicts") and not saved.get("conflicts")
+                  and peer.get("agent") and self.card.get("agent")):
+                self.merge(peer, "同套间")
+
+    def supplement(self, detail, stopped):
+        """At most one broker page and one cross-source lookup per qualified record."""
+        c = self.card
+        def missing():
+            return not c.get("phone") or not c.get("email")
+
+        def attempt(kind, lookup):
+            try:
+                found = lookup()
+                status = "已补充" if found and self.merge(found, kind) else "未找到匹配信息"
+            except Exception as exc:
+                status = f"未完成（{type(exc).__name__}）"
+            self.attempts.append(f"{kind} {status}")
+
+        profile = detail.get("profile_url") or c.get("profile_url")
+        agent = detail.get("agent") if detail.get("profile_url") else self.card_agent
+        if not stopped() and missing() and profile and c.get("agent"):
+            attempt("经纪人主页", lambda: cross_lookup.lookup_profile(
+                dict(c, profile_url=profile, profile_agent=agent)))
+        if not stopped() and missing() and c.get("source") != "crexi" and (
+                c.get("agent") or (self.unit and (c.get("phone") or c.get("email")))):
+            attempt("Crexi", lambda: cross_lookup.lookup_contact(
+                c["address"], exclude_source=c["source"],
+                suite_name=f"Suite {self.unit}" if self.unit else c.get("suite_name", "")))
+
+    def snapshot(self):
+        c, t = self.card, self.terms
+        fields = {"挂牌地址": c.get("address"), "可核算月租": positive(t.get("base_monthly")),
+                  "面积": positive(t.get("area_sf")), "经纪人": c.get("agent"),
+                  "电话": c.get("phone"), "邮箱": c.get("email"), "挂牌链接": c.get("listing_url")}
+        missing = [name for name, value in fields.items() if not value]
+        channels = [label for k, label in (("phone", "电话"), ("email", "邮箱")) if c.get(k)]
+        if c.get("contact_form"):
+            channels.append("询盘表单")
+        elif c.get("contact_action") or c.get("inquiry_button"):
+            channels.append("询盘按钮")
+        if c.get("contact_hidden"):
+            channels.append("有联系方式被隐藏")
+        lease = t or lease_fields(c)
+        return dict(checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                    contact_channels=channels, spaces_total=c.get("spaces_total"),
+                    building_source=c.get("building_source"),
+                    spaces_incomplete=bool(c.get("spaces_incomplete")),
+                    building_sf=t.get("building_sf") or c.get("building_sf"),
+                    **{k: lease.get(k) for k in ("available_date", "availability", "office_status", "use_type")},
+                    filled=len(fields) - len(missing), total=len(fields), missing=missing,
+                    spaces=self.spaces, unit=self.unit, address_status=self.address_status, terms=t,
+                    card_price=self.raw_card, detail_price=self.detail_price,
+                    listing=provenance(c, "挂牌"), contacts=self.origins, comparisons=self.comparisons,
+                    conflicts=self.conflicts, quote_warnings=self.quote_warnings, attempts=self.attempts, contact_warnings=self.contact_warnings)

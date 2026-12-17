@@ -1,0 +1,1021 @@
+"""Playwright 浏览器共享层：持久化 Chrome 配置 + 截图 + 重试导航。
+
+使用系统 Chrome（channel="chrome"）+ data/chrome_profile 持久化配置，
+保留登录态/ Cookie，降低 LoopNet、OpenCorporates 的反爬拦截概率。
+"""
+import ctypes
+import queue
+import re
+import subprocess
+import threading
+import time
+
+from playwright.sync_api import sync_playwright
+
+from . import config, proxy_runtime
+
+# 每个线程各自持有 Playwright 驱动与 context：
+#   Playwright Sync API 的对象绑定创建它的线程，跨线程用会直接报错；
+#   而 Chrome 同一个 user-data-dir 不能同时被两个实例打开（实测报
+#   "Opening in existing browser session"）。所以：
+#   - 首个建上下文的线程用主配置目录（保留 LoopNet/Crexi 登录态）；
+#   - 其余线程（如并行的街景）用独立的 _aux 目录。
+_tls = threading.local()
+_lock = threading.Lock()
+_aux = {"lanes": {}}    # 工人池：每个工人命名空间一条独立辅助线程（lane → (thread, queue)）
+
+VIEWPORT = {"width": 1440, "height": 900}
+
+
+def _minimize_chrome_window(pids):
+    """按进程号集合压制本程序启动的 Chrome 窗口（任务栏无图标 + 不接焦点）。
+
+    pids：属于本程序启动的 Chrome 进程号集合（见 _profile_pids）。
+    只按 pid 精确匹配，禁止"找不到 PID 就压所有 Chrome 窗口"的兜底——
+    那会把用户自己开着的浏览器一并压下去。
+    """
+    if not hasattr(ctypes, "windll") or not pids:
+        return
+    user32 = ctypes.windll.user32
+    hwnds = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def callback(hwnd, _):
+        found_pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(found_pid))
+        if found_pid.value in pids:
+            hwnds.append(hwnd)
+        return True
+
+    user32.EnumWindows(callback, 0)
+    _suppress_windows(hwnds)
+
+
+# ---- 窗口压制常量与底层实现（供 pid 路径和"新进程实时路径"共用）----
+_SWP_NOACTIVATE, _SWP_NOZORDER, _SWP_NOSIZE = 0x0010, 0x0004, 0x0001
+_SWP_FRAMECHANGED, _SWP_HIDEWINDOW = 0x0020, 0x0080
+_HWND_BOTTOM = 1
+_GWL_EXSTYLE = -20
+_WS_EX_TOOLWINDOW = 0x00000080    # 工具窗口：不出现在任务栏
+_WS_EX_APPWINDOW = 0x00040000    # 应用窗口：强制显示任务栏按钮
+_WS_EX_NOACTIVATE = 0x08000000    # 不接收键盘焦点（点它也不抢）
+
+
+def _suppress_windows(hwnds) -> None:
+    """把一组顶层窗口压成「任务栏无图标 + 系统层面不接焦点 + 彻底隐藏」。
+
+    * TOOLWINDOW + 清除 APPWINDOW：任务栏按钮彻底消失（只加 TOOLWINDOW
+      不清 APPWINDOW 时 Chrome 的按钮仍会残留）；
+    * SetWindowPos 带 FRAMECHANGED|HIDEWINDOW：样式立即生效、任务栏立即
+      移除按钮，窗口同时移出屏幕（不改变 Z 序、不抢焦点）；
+    * SW_HIDE 兜底：配合"禁用后台渲染节流"参数，隐藏后街景照常渲染。
+    """
+    if not hasattr(ctypes, "windll"):
+        return
+    user32 = ctypes.windll.user32
+    for hwnd in hwnds:
+        try:
+            ex = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+            user32.SetWindowLongW(
+                hwnd, _GWL_EXSTYLE,
+                (ex & ~_WS_EX_APPWINDOW) | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE)
+        except Exception:
+            pass
+        try:
+            user32.SetWindowPos(hwnd, _HWND_BOTTOM, -32000, -32000, 0, 0,
+                                _SWP_NOACTIVATE | _SWP_NOZORDER | _SWP_NOSIZE |
+                                _SWP_FRAMECHANGED | _SWP_HIDEWINDOW)
+        except Exception:
+            pass
+        try:
+            user32.ShowWindow(hwnd, 0)
+        except Exception:
+            pass
+
+
+def _chrome_windows() -> list:
+    """枚举所有 Chrome 主窗口（类名 Chrome_WidgetWin_1），纯 Win32、微秒级。"""
+    if not hasattr(ctypes, "windll"):
+        return []
+    user32 = ctypes.windll.user32
+    out = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def cb(hwnd, _):
+        cls = ctypes.create_unicode_buffer(64)
+        try:
+            user32.GetClassNameW(hwnd, cls, 64)
+            if cls.value == "Chrome_WidgetWin_1":
+                out.append(hwnd)
+        except Exception:
+            pass
+        return True
+
+    user32.EnumWindows(cb, 0)
+    return out
+
+
+_kernel32 = getattr(ctypes, "windll", None) and ctypes.windll.kernel32
+_proc_born_cache: dict = {}
+
+
+def _proc_create_time(pid: int) -> float:
+    """进程创建时间（epoch 秒）：Win32 API 直查，微秒级。
+
+    PowerShell 查一条命令行要 ~1s——这正是窗口"空窗期"的长度；用
+    GetProcessTimes 则毫秒级完成，是消除空窗期的关键。
+    """
+    if not _kernel32 or not pid:
+        return 0.0
+    if pid in _proc_born_cache:
+        return _proc_born_cache[pid]
+    h = _kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return 0.0
+    try:
+        ct, et, kt, ut = (ctypes.c_ulonglong() for _ in range(4))
+        ok = _kernel32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et),
+                                       ctypes.byref(kt), ctypes.byref(ut))
+        t = ((ct.value - 116444736000000000) / 10_000_000) if ok else 0.0
+        _proc_born_cache[pid] = t
+        return t
+    finally:
+        _kernel32.CloseHandle(h)
+
+
+def _profile_pattern(profile_dir):
+    """完整参数边界，避免主目录匹配 _w2 或 _p_cbre 等并行配置。"""
+    return r'(?:^|\s)"?--user-data-dir="?' + re.escape(str(profile_dir)) + r'"?(?=\s|$)'
+
+
+def _kill_stale_profile_chrome(profile_dir: str) -> None:
+    """杀掉仍占用该配置目录的残留 Chrome/Chromium 进程。
+
+    场景：上次任务异常终止后，Chrome 进程还活着并锁着 user-data-dir，
+    下次启动报 "Opening in existing browser session"。只按命令行里的
+    配置目录路径精确匹配，不影响用户自己开着的浏览器。"""
+    if not hasattr(subprocess, "run"):
+        return
+    d = _profile_pattern(profile_dir).replace("'", "''")
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+          f"Where-Object {{ $_.CommandLine -match '{d}' }} | "
+          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                       capture_output=True, timeout=25,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+        time.sleep(1.5)          # 等文件锁释放
+    except Exception:
+        pass
+
+
+def _is_profile_locked_error(e: Exception) -> bool:
+    s = str(e)
+    return "Opening in existing browser session" in s or "user data directory is already in use" in s
+
+
+def _profile_pids(profile_dir: str) -> set:
+    """按命令行里的 --user-data-dir 找出本配置目录的 Chrome 进程号。
+
+    Playwright 的 Browser 对象不暴露 pid（实测 context.browser.pid 直接
+    AttributeError，异常被吞后 pid 恒为 None，看护线程一直在空转）——
+    所以只能从进程命令行反查：Chrome 主进程必带 --user-data-dir 参数。
+    每个 context 只查一次（结果缓存在 context._our_pids 上）。
+    """
+    d = _profile_pattern(profile_dir).replace("'", "''")
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+          f"Where-Object {{ $_.CommandLine -match '{d}' }} | "
+          "Select-Object -ExpandProperty ProcessId")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, timeout=30,
+                             creationflags=subprocess.CREATE_NO_WINDOW).stdout
+        return {int(x) for x in out.split() if x.strip().isdigit()}
+    except Exception:
+        return set()
+
+
+def _all_profile_pids() -> dict:
+    """一条 PowerShell 查出所有 chrome.exe 的 pid+命令行，按配置目录分组。
+
+    旧版 _pid_refresh_loop 每个目录发一条 PowerShell、10s 轮流刷新：目录一多，
+    一轮要十几秒，新开窗口长时间没人压——任务栏图标反复出现、焦点被抢的
+    窗口期就是这么来的。改成一次查全部、按命令行里的 user-data-dir 完整参数归组，
+    3s 一轮，任何新窗口最多 3s 内被压住。查询失败抛异常、由调用方保留旧缓存。
+    """
+    dirs = [str(d) for d in _profile_registry]
+    if not dirs:
+        return {}
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+          "ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }")
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                         capture_output=True, text=True, timeout=30,
+                         creationflags=subprocess.CREATE_NO_WINDOW).stdout
+    mapping: dict = {}
+    for line in out.splitlines():
+        if "|" not in line:
+            continue
+        pid_s, cmd = line.split("|", 1)
+        try:
+            pid = int(pid_s.strip())
+        except ValueError:
+            continue
+        for d in dirs:
+            if re.search(_profile_pattern(d), cmd, re.I):
+                mapping.setdefault(d, set()).add(pid)
+                break
+    return mapping
+
+
+# ---------- 全局常驻看护 ----------
+# 单次 context 只看护 ~20s：Aux 道浏览器可能在任务开始几分钟后才首次启动、
+# Chrome 崩溃后自愈重启、页内弹窗晚出现——这些"晚到的窗口"没人压，实测
+# 仍会抢焦点。改为：登记所有我们用过的配置目录，常驻线程 2s 巡检一次，
+# 窗口出现最多 2 秒内必被压住（工具窗口 + 不激活 + 屏幕外最小化）。
+_profile_registry: set = set()
+_active_edge: set = set()
+_watchdog_lock = threading.Lock()
+_watchdog_started = False
+
+
+def _note_profile(profile_dir) -> None:
+    global _watchdog_started
+    with _watchdog_lock:
+        _profile_registry.add(str(profile_dir))
+        if not _watchdog_started:
+            _watchdog_started = True
+            threading.Thread(target=_watchdog_loop, daemon=True,
+                             name="chrome-focus-watchdog").start()
+            threading.Thread(target=_pid_refresh_loop, daemon=True,
+                             name="chrome-pid-refresher").start()
+
+
+# dir → 该配置目录当前的全部 Chrome 进程号（快循环只读，慢循环写）
+_pid_cache: dict = {}
+
+
+def _watchdog_loop():
+    """快循环：纯 Win32 压制，0.4s 一轮，**绝不在循环里跑 PowerShell**。
+
+    旧版把 PowerShell 进程号刷新和压制串在一个循环里：6 个浏览器实例时
+    光刷新就要 5~10s，新窗口长时间没人压——实测这正是任务栏图标反复出现、
+    焦点被反复抢走的元凶。现在压制用缓存进程号（毫秒级），进程号由
+    _pid_refresh_loop 每 10s 单独刷新。
+    """
+    while True:
+        with _watchdog_lock:
+            snapshot = {d: p for d, p in _pid_cache.items() if p}
+        for _d, pids in snapshot.items():
+            try:
+                _minimize_chrome_window(pids)
+            except Exception:
+                pass
+        time.sleep(0.4)
+
+
+def _pid_refresh_loop():
+    """慢循环：每 3s 用一条 PowerShell 刷新所有配置目录的 Chrome 进程号。
+
+    查询失败（PowerShell 偶发超时/被杀）时保留上一轮缓存，不中断压制——
+    宁可压着旧 pid，也不能让看护空转漏掉新窗口。
+    """
+    while True:
+        try:
+            mapping = _all_profile_pids()
+            with _watchdog_lock:
+                _pid_cache.clear()
+                _pid_cache.update(mapping)
+        except Exception:
+            pass
+        time.sleep(3)
+
+
+def _minimize_context(context, profile_dir=None):
+    """在启动、开页和导航后持续压制 Chrome 抢前台。
+
+    Chrome 新开窗口/弹窗时会把自己提到最前并抢走键盘焦点；启动后前 20 秒
+    最容易反复发生（步骤切换、辅助浏览器弹出）。这里用看护线程在窗口出现
+    的第一时间无激活移出屏幕并最小化 + 设为工具窗口，全程不碰用户的鼠标、
+    焦点和任务栏。同时把配置目录登记进全局常驻看护（_watchdog_loop），
+    20 秒之外的任何新窗口（Aux 道晚启动、Chrome 崩溃重启、歇了的弹窗）
+    也会被 2 秒一次的巡检压住——实测只靠单次 20s 看护仍会漏抢焦点。
+    """
+    def burst_suppress():
+        """launch 后 15s 内 50ms 轮询压制「本次新启动 Chrome」的可见窗口。
+
+        PowerShell 查 pid 要 ~1s，这段空窗期窗口可见、任务栏图标成堆闪现
+        （8 个工人同时启动时任务栏全是 Chrome 图标，正是这批）。改用 Win32
+        直查进程创建时间过滤：只压「启动时间晚于本 context 启动前 10s」的
+        chrome 窗口——毫秒级、不误伤用户自己开着的浏览器（那些进程是几天
+        前启动的）。窗口一冒头 50ms 内即被压回，任务栏图标不再成堆。
+        15s 后全局看护（pid 缓存路径）接管，本线程退出。
+        """
+        born = time.time()
+        deadline = born + 15
+        if not hasattr(ctypes, "windll"):
+            return
+        u32 = ctypes.windll.user32
+        while time.time() < deadline:
+            try:
+                fresh = []
+                for h in _chrome_windows():
+                    if not u32.IsWindowVisible(h):
+                        continue
+                    pid = ctypes.c_ulong()
+                    u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+                    t = _proc_create_time(pid.value)
+                    if t and t >= born - 10.0:
+                        fresh.append(h)
+                if fresh:
+                    _suppress_windows(fresh)
+            except Exception:
+                pass
+            time.sleep(0.05)
+
+    # burst 实时压制必须最先启动：它不依赖 pids（纯 Win32 按进程创建时间
+    # 过滤），若放在 _profile_pids 之后，那 ~1s 的 PowerShell 查询就是
+    # 窗口裸奔在任务栏的空窗期（8 个工人同时启动时图标成堆，用户已截图）。
+    threading.Thread(target=burst_suppress, daemon=True).start()
+
+    pids = getattr(context, "_our_pids", None)
+    if not pids and profile_dir:
+        pids = _profile_pids(str(profile_dir))
+        try:
+            context._our_pids = pids
+        except Exception:
+            pass
+    if profile_dir:
+        _note_profile(profile_dir)
+
+    def minimize_later():
+        # 指数退避看护 ~20s：前 1 秒内 0.05/0.15/0.4 三连压（Chrome 首帧和
+        # 各类气泡都在这窗口里冒头），再 0.1/0.3/0.6/1/1.5/2/3/4/6/8/10
+        for delay in (0.05, 0.15, 0.4, 0.1, 0.3, 0.6, 1.0, 1.5, 2.0, 3.0,
+                      4.0, 6.0, 8.0, 10.0):
+            time.sleep(delay)
+            try:
+                _minimize_chrome_window(pids)
+            except Exception:
+                pass
+
+    threading.Thread(target=minimize_later, daemon=True).start()
+    # 弹出的新标签/新窗口也立即压住（popup 会开新 OS 窗口并抢前台）。
+    # 每个 context 只注册一次，避免 new_page 反复叠加监听。
+    if not getattr(context, "_popup_hook", False):
+        try:
+            context._popup_hook = True
+            context.on("page", lambda _p: _minimize_chrome_window(pids))
+        except Exception:
+            pass
+
+
+def _state():
+    if not hasattr(_tls, "pw"):
+        _tls.pw = None
+        _tls.context = None
+    return _tls
+
+
+def _profile_dir():
+    """按线程命名空间取配置目录：主配置保留 LoopNet/Crexi 登录态，
+    辅助线程用 _aux，工人池每个工人再用 _wN 后缀隔离。
+
+    同一个 user-data-dir 不允许两个 Chrome 实例同时打开
+    （实测报 "Opening in existing browser session"），所以必须分开目录。
+    """
+    name = config.CHROME_PROFILE_DIR.name
+    ns = getattr(_tls, "ns", "") or ""
+    if getattr(_tls, "role", "main") == "aux":
+        return config.CHROME_PROFILE_DIR.parent / f"{name}{ns}_aux"
+    return config.CHROME_PROFILE_DIR.parent / f"{name}{ns}"
+
+
+def set_worker_ns(ns: str):
+    """为当前线程设置工人命名空间（工人池配置目录隔离用）。
+
+    "" = 工人1（沿用主配置 chrome_profile，带 Crexi 登录态）；
+    "_w2"/"_w3"… = 后续工人，各自用 chrome_profile_wN / chrome_profile_wN_aux
+    等独立目录，绝不允许两个 Chrome 同时打开同一个 user-data-dir。
+    """
+    _tls.ns = ns or ""
+
+
+def _stop_pw():
+    """停掉本线程的 Playwright 驱动（node 子进程），失败也不抛。"""
+    st = _state()
+    if st.pw is None:
+        return
+    try:
+        st.pw.stop()
+    except Exception:
+        pass
+    st.pw = None
+
+
+def _launch(profile_dir, **extra):
+    try:
+        ctx = _state().pw.chromium.launch_persistent_context(str(profile_dir), **extra)
+        _harden_context(ctx)
+        return ctx
+    except Exception as e:
+        if _is_profile_locked_error(e):
+            # 上次任务残留的 Chrome 还锁着配置目录 → 精确清理后重试一次
+            _kill_stale_profile_chrome(str(profile_dir))
+            ctx = _state().pw.chromium.launch_persistent_context(str(profile_dir), **extra)
+            _harden_context(ctx)
+            return ctx
+        raise
+
+
+def _launch_hidden(profile_dir, **extra):
+    """launch + 全程实时压制：Chrome 窗口在 launch 阻塞期间一出现即被压。
+
+    launch_persistent_context 阻塞约 1.4s，Chrome 主窗口在 launch 内部就已
+    显示——等 launch 返回再压（旧路径），窗口已在任务栏裸奔约 1s，8 个工人
+    同时启动时图标成堆（用户截图实证）。这里在 launch 前启动预压制线程：
+    50ms 轮询，把「launch 前不存在、且进程创建时间晚于 launch 开始」的可见
+    Chrome 窗口立即压下去（毫秒级，绝不误伤用户自己的浏览器——那些进程是
+    几小时/天前启动的）。launch 返回后停掉预线程，由 _minimize_context 的
+    15s burst 接力处理 Chrome 后续重新拉起的窗口。
+    """
+    born = time.time()
+    before = set(_chrome_windows())
+    stop = threading.Event()
+
+    def pre():
+        if not hasattr(ctypes, "windll"):
+            return
+        u32 = ctypes.windll.user32
+        while not stop.is_set():
+            try:
+                fresh = []
+                for h in _chrome_windows():
+                    if h in before or not u32.IsWindowVisible(h):
+                        continue
+                    pid = ctypes.c_ulong()
+                    u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+                    t = _proc_create_time(pid.value)
+                    if t and t >= born - 2.0:
+                        fresh.append(h)
+                if fresh:
+                    _suppress_windows(fresh)
+            except Exception:
+                pass
+            time.sleep(0.05)
+
+    threading.Thread(target=pre, daemon=True).start()
+    try:
+        return _launch(profile_dir, **extra)
+    finally:
+        stop.set()
+
+
+def _harden_context(ctx):
+    """页面级防弹窗 + 防抢焦点：中和一切会新开窗口/弹对话框/抢焦点的 API。
+
+    商业地产站（CommercialCafe/CommercialSearch/CityFeet 家族）广告弹窗很多，
+    每个弹窗 = 一个新 OS 窗口 = 抢一次前台 + 任务栏闪烁。在页面脚本层直接：
+    * window.open / window.focus / window.blur 废掉（弹窗不产生、页面不抢焦点）；
+    * alert / confirm / prompt / print 废掉（原生模态对话框一弹就抢键盘焦点、
+      阻塞执行，是"任务一跑就打不了字"的主因之一）；
+    * 兜底：若仍有绕过脚本层的原生 dialog，Playwright 层自动 accept 关掉。
+    我们的页面全部用 page.goto 导航，不受影响。"""
+    try:
+        ctx.add_init_script(
+            "window.open = function(){return null;};\n"
+            "window.focus = function(){};\n"
+            "window.blur = function(){};\n"
+            "window.alert = function(){};\n"
+            "window.confirm = function(){return true;};\n"
+            "window.prompt = function(){return null;};\n"
+            "window.print = function(){};\n"
+            # Playwright 驱动会留下 navigator.webdriver=true 痕迹，OpenCorporates /
+            # Cloudflare 的"确认你是有真人浏览器"闸门会因此不放行。这里抹掉它
+            # （只影响检测标记，不改变任何页面行为）。
+            "try{Object.defineProperty(navigator,'webdriver',{get:()=>undefined});}catch(e){}")
+        ctx.on("dialog", lambda d: (d.accept() if d.type != "beforeunload"
+                                    else d.dismiss()))
+    except Exception:
+        pass
+
+
+def _alive() -> bool:
+    """探测本线程连接是否存活：事件循环已关闭或 dispatcher fiber 已死 → 必断。"""
+    ctx = _state().context
+    if ctx is None:
+        return False
+    try:
+        if ctx._loop.is_closed() or ctx._dispatcher_fiber.dead:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _reset():
+    """丢弃本线程失效的 context 与驱动，回到干净状态。
+
+    必须连 st.extra（其它配置目录的 Chrome）一起清掉：pw.stop() 会连带杀掉
+    这些浏览器，Python 侧的 ctx 对象就变成僵尸——再用它 new_page() 会抛
+    "Event loop is closed! Is Playwright already stopped?"（实测任务中途崩过）。
+    """
+    st = _state()
+    for ctx in list((getattr(st, "extra", {}) or {}).values()):
+        try:
+            ctx.close()
+        except Exception:
+            pass
+    st.extra = {}
+    if st.context is not None:
+        try:
+            st.context.close()
+        except Exception:
+            pass
+        st.context = None
+    _stop_pw()
+
+
+def _launch_kw(background=False, **extra):
+    """统一的启动参数（有头 + 关自动翻译 + 关自动化标记）。
+
+    采集任务默认把 Chrome 以最小化窗口启动：保留真实浏览器、Cookie、截图和
+    登录能力，但不会反复弹窗遮挡用户。人工登录工具不传 background，仍会正常显示窗口。
+
+    Translate* 必须关掉：Crexi / CityFeet 等站会被 Chrome 自动翻译成中文，
+    页面文案变成「每平方英尺/月 x 美元」，所有英文标签/价格正则都会失效。
+    """
+    args = ["--disable-blink-features=AutomationControlled",
+            "--lang=en-US",
+            # ChromeWhatsNew：关"Chrome 新功能"弹页；Translate* 关自动翻译
+            # （Crexi/CityFeet 被翻译后英文标签/价格正则全部失效）
+            "--disable-features=Translate,TranslateUI,ChromeWhatsNew",
+            "--disable-translate",
+            "--enable-gpu",
+            "--ignore-gpu-blocklist",
+            "--use-angle=d3d11",
+            # 防焦点窃取：工人池为每个工人/生产者开全新配置目录，Chrome
+            # 首次启动的欢迎页、崩溃恢复气泡、默认浏览器询问都会把自己弹到
+            # 前台抢走键盘焦点——全部关掉（实测抢焦点主因）
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--hide-crash-restore-bubble",
+            "--disable-session-crashed-bubble",
+            "--disable-crash-reporter"]
+    if background:
+        # 保留有头渲染以支持 Google Maps/WebGL；窗口彻底隐藏（SW_HIDE），
+        # 不创建无头窗口，避免街景画布在 headless 下出现黑屏。
+        # 不用 --start-minimized：它是"启动即最小化"，窗口以最小化状态挂在
+        # 任务栏（图标成堆的元凶）。彻底隐藏交给看护线程的 SW_HIDE。
+        args.extend(["--window-position=-32000,-32000",
+                     # 窗口隐藏/移出屏幕后 Chrome 会判定"被遮挡/后台"而暂停
+                     # 渲染与定时器（街景 WebGL 会停 → 截图黑屏）。禁用这些
+                     # 节流/遮挡检测，让隐藏窗口照常渲染，彻底隐藏也不黑屏。
+                     "--disable-background-timer-throttling",
+                     "--disable-backgrounding-occluded-windows",
+                     "--disable-renderer-backgrounding",
+                     "--disable-features=CalculateNativeWinOcclusion"])
+    kw = dict(headless=False, viewport=VIEWPORT, locale="en-US", args=args)
+    proxy_runtime.configure_browser(kw)
+    kw.update(extra)
+    return kw
+
+
+def _sync_route():
+    """只由所属线程关闭旧会话，持久化目录和登录态不变。"""
+    if not proxy_runtime.wait_ready():
+        raise RuntimeError("网络未就绪或任务已停止")
+    st = _state()
+    version = proxy_runtime.generation()
+    if getattr(st, "route_version", version) != version:
+        close_current()
+    st.route_version = version
+    return version
+
+
+def note_navigation_error(exc):
+    if proxy_runtime.network_error(exc):
+        _tls.navigation_error = exc
+        return True
+    return False
+
+
+def read_with_recovery(read):
+    """只重放当前页面的读取，不重放入库、计费或整条候选处理。"""
+    retried_version = None
+    while True:
+        version = _sync_route()
+        _tls.navigation_error = None
+        try:
+            result = read()
+        except Exception as exc:
+            if not proxy_runtime.network_error(exc):
+                raise
+            result = None
+            _tls.navigation_error = exc
+        error = _tls.navigation_error
+        if isinstance(result, dict) and (result.get("blocked") or result.get("status") == "pass"
+                                        or re.search(r"\bHTTP\s*(401|403|429)\b", str(result.get("message", "")))):
+            return result
+        if isinstance(result, list) and result:
+            return result
+        if not error and isinstance(result, dict) and result.get("status") != "pass":
+            error = result.get("message")
+        if not error or not proxy_runtime.network_error(error):
+            return result
+        if not proxy_runtime.recover(error, version):
+            if result is not None and not _tls.navigation_error:
+                return result
+            raise RuntimeError("网络连接失败，未能完成读取") from None
+        # 网络验证仍成功但个别站点持续拒绝连接时，最多额外重读一次。
+        if proxy_runtime.generation() == version:
+            if retried_version == version:
+                raise RuntimeError("网络已验证，但站点连接仍失败")
+            retried_version = version
+
+
+def new_listing_page():
+    """LoopNet 和 CityFeet 使用项目独立的 Edge 会话，不读取个人浏览器数据。"""
+    try:
+        return new_page_in("edge_profile_listings", standard_edge=True)
+    except Exception as exc:
+        # 仅浏览器未安装时兼容原有部署。站点返回拒绝时不更换浏览器重试。
+        if "distribution 'msedge' is not found" not in str(exc).lower():
+            raise
+        return new_page_in("chrome_profile_feeds")
+
+
+def new_page_in(profile_name: str, *, standard_edge: bool = False):
+    """在**指定配置目录**里开一个标签页（同线程可并存多个 Chrome 进程）。
+
+    主配置 data/chrome_profile 带着 Crexi 登录态，其他数据源另用项目配置。
+    同一 user-data-dir 不能被两个 Chrome 打开，因此每个配置目录单独一套。
+    """
+    _sync_route()
+    st = _state()
+    if st.pw is None:
+        st.pw = sync_playwright().start()
+    extra = getattr(st, "extra", None)
+    if extra is None:
+        extra = st.extra = {}
+    ctx = extra.pop(profile_name, None)
+    if ctx is not None:
+        try:
+            ctx.pages                  # 连接已断会抛
+            page = ctx.new_page()      # 驱动被 stop 会抛 Event loop is closed
+            if not standard_edge:
+                block_translate(page)
+            extra[profile_name] = ctx
+            return page
+        except Exception:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+    # 走到这里：没有缓存 / 缓存已死 → 重建（驱动也可能已被 _reset 停掉）
+    # 工人命名空间：feeds 等配置目录也按工人隔离（_w2 → chrome_profile_feeds_w2）
+    d = config.CHROME_PROFILE_DIR.parent / (profile_name + (getattr(_tls, "ns", "") or ""))
+    if standard_edge:
+        # 使用浏览器默认页面行为。只设置语言、后台窗口位置和项目显式配置的代理。
+        kw = dict(channel="msedge", headless=False, viewport=VIEWPORT, locale="en-US", timeout=20000,
+                  args=["--window-position=-32000,-32000", "--start-minimized"])
+        proxy_runtime.configure_browser(kw)
+        ctx = st.pw.chromium.launch_persistent_context(str(d), **kw)
+        with _watchdog_lock:
+            _active_edge.add(str(d))
+        st.edge_dirs = getattr(st, "edge_dirs", set()) | {str(d)}
+        extra[profile_name] = ctx
+        return ctx.new_page()
+    last = None
+    for attempt in range(2):
+        if st.pw is None:
+            st.pw = sync_playwright().start()
+        try:
+            try:
+                ctx = _launch_hidden(d, channel="chrome", **_launch_kw(background=True))
+            except Exception as e:
+                if _is_profile_locked_error(e):
+                    _kill_stale_profile_chrome(str(d))
+                    ctx = _launch_hidden(d, channel="chrome", **_launch_kw(background=True))
+                else:
+                    ctx = _launch_hidden(d, **_launch_kw(background=True))
+            _harden_context(ctx)
+            page = ctx.new_page()
+            extra[profile_name] = ctx
+            _minimize_context(ctx, d)
+            block_translate(page)
+            return page
+        except Exception as e:
+            last = e
+            _stop_pw()                 # 驱动大概率已死，重启后再试一次
+    raise last
+
+
+def _ensure_context():
+    """本线程独享 st（threading.local），所以这里不加锁——
+    启动 Chrome 要数秒，持锁会与 _profile_dir 互相等待（曾因此死锁卡死任务）。"""
+    _sync_route()
+    st = _state()
+    if st.context is not None and _alive():
+        return st.context
+    # 只有「旧连接确实失效」才整体重置。首次创建主 context 时不能调 _reset()：
+    # 那时 pw 往往已被 new_page_in() 启动（feeds 的 Chrome 正跑着），
+    # pw.stop() 会把它一起杀掉，后续再开页就抛 "Event loop is closed"（实测任务中途崩）
+    if st.context is not None:
+        _reset()
+    profile_dir = _profile_dir()
+    if st.pw is None:
+        st.pw = sync_playwright().start()
+    launch_kw = _launch_kw(background=True)
+    try:
+        try:
+            # 优先系统 Chrome（保留真实指纹特征）
+            st.context = _launch_hidden(profile_dir, channel="chrome", **launch_kw)
+        except Exception:
+            # 未装 Chrome 时退回 Playwright 自带 Chromium
+            _stop_pw()
+            st.pw = sync_playwright().start()
+            st.context = _launch_hidden(profile_dir, **launch_kw)
+        _minimize_context(st.context, profile_dir)
+    except Exception:
+        # 彻底失败：清理驱动，下次任务从干净状态重试
+        _stop_pw()
+        raise
+    return st.context
+
+
+def force_kill_all():
+    """强制杀掉本程序启动的所有 Chrome（按配置目录反查进程）。
+
+    用途：任务终止时若有 Playwright 调用僵死（页面挂起、同步调用无超时），
+    协作式终止会永远等不到收尾——杀掉浏览器后，卡死的调用立即抛
+    TargetClosedError，工人线程几秒内退出，任务得以收尾。"""
+    # 仅匹配本程序的自动化进程及完整目录。单次查询避免逐配置等待时误伤下一任务。
+    with _watchdog_lock:
+        dirs = _profile_registry | _active_edge
+    if not dirs:
+        return
+    pattern = "|".join(_profile_pattern(d) for d in dirs).replace("'", "''")
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | "
+          "Where-Object { $_.CommandLine -match '--remote-debugging-pipe' -and "
+          f"$_.CommandLine -match '{pattern}' }} | "
+          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                       capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+    except Exception:
+        pass
+
+
+def close_current():
+    """关闭当前线程的 context 与驱动（任务结束时调用，避免残留 Chrome 占住配置目录）。"""
+    st = _state()
+    for ctx in list((getattr(st, "extra", {}) or {}).values()):
+        try:
+            ctx.close()
+        except Exception:
+            pass
+    if getattr(st, "extra", None):
+        st.extra = {}
+    with _watchdog_lock:
+        _active_edge.difference_update(getattr(st, "edge_dirs", set()))
+    st.edge_dirs = set()
+    _reset()
+
+
+def _aux_loop(q, lane: str):
+    """常驻辅助线程：独占一个 Chrome（<主配置><lane>_aux 目录），专供并行步骤使用。
+
+    lane 是工人命名空间（"" = 旧全局道，"_w2"… = 工人2…）：同一工人的街景/
+    查重任务永远走同一条道、同一套配置目录，绝不和别的工人撞 user-data-dir。
+    """
+    _tls.role = "aux"
+    _tls.ns = lane
+    while True:
+        job = q.get()
+        if job is None:
+            break
+        fn, box, ev = job
+        try:
+            box["ok"] = fn()
+        except Exception as e:
+            box["err"] = e
+        finally:
+            ev.set()
+
+
+def _aux_queue(lane: str = ""):
+    with _lock:
+        lanes = _aux["lanes"]
+        t = lanes.get(lane)
+        if t is None or not t[0].is_alive():
+            q = queue.Queue()
+            t = threading.Thread(target=_aux_loop, args=(q, lane), daemon=True,
+                                 name=f"browser-aux{lane or '-global'}")
+            t.start()
+            lanes[lane] = (t, q)
+        return lanes[lane][1]
+
+
+class _Job:
+    def __init__(self, box, ev):
+        self._box, self._ev = box, ev
+
+    def result(self, timeout=None):
+        remaining = timeout
+        while not self._ev.is_set():
+            if stop_requested():
+                remaining = min(remaining if remaining is not None else 20, 20)
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("辅助浏览器线程执行超时")
+            start = time.monotonic()
+            if self._ev.wait(0.25 if remaining is None else min(remaining, 0.25)):
+                break
+            if remaining is not None and (stop_requested() or proxy_runtime.status()["state"]
+                                          not in ("checking", "waiting")):
+                remaining -= time.monotonic() - start
+        if "err" in self._box:
+            raise self._box["err"]
+        return self._box.get("ok")
+
+
+def submit(fn) -> _Job:
+    """把 fn 丢给**当前工人命名空间**的常驻辅助线程执行，立即返回 Job。
+
+    为什么不用普通 Thread：Playwright Sync API 的对象绑定创建它的线程，
+    每开一个新线程就要重启一次 Chrome（数秒），且并发时配置目录容易冲突；
+    常驻线程只启动一次，后续复用。
+
+    工人池语义：调用线程带 _tls.ns（"_w2" 等）→ 任务进对应工人的专属道，
+    用 <配置>_w2_aux 目录；主任务线程（无 ns）走旧的全局道。
+    """
+    q = _aux_queue(getattr(_tls, "ns", "") or "")
+    box, ev = {}, threading.Event()
+    q.put((fn, box, ev))
+    return _Job(box, ev)
+
+
+def run_async(fn, timeout=None):
+    """同步版：在辅助线程执行并直接返回结果。"""
+    return submit(fn).result(timeout)
+
+
+_TRANSLATE_HOSTS = ("translate.goog", "translate-pa.googleapis")
+
+
+def block_translate(page) -> None:
+    """拦截 Google 翻译请求，保证页面保持英文原文。
+
+    为什么必须全局做：Crexi / OpenCorporates 都会按浏览器语言自动把页面翻成中文，
+    翻完文案变成「每平方英尺每月 4 美元」「未找到任何公司」，
+    所有英文正则（价格、Found N companies）全部失效（实测：查重步骤因此误判）。
+
+    注意：**只能用域名窄匹配，不能用 page.route("**/*")**。全局 route 会让所有请求
+    都走 Playwright 的 Fetch 拦截层，跨源资源（CBRE 的 mediaassets.cbre.com 上的
+    CSS/主 JS）会被浏览器按 CORP 重新校验并拒收，报
+    "ERR_BLOCKED_BY_RESPONSE.NotSameOrigin" —— 页面随即退化成只有文字的裸 HTML，
+    SPA 不渲染、卡片和详情链接全都没有（实测 CBRE 列表页首次加载即如此）。
+    """
+    def _handler(route):
+        try:
+            route.abort()
+        except Exception:
+            pass
+
+    for pat in ("**/*translate.goog/**", "**/translate-pa.googleapis.com/**",
+                "**/translate.googleapis.com/**", "**/translate.google.com/**"):
+        try:
+            page.route(pat, _handler)
+        except Exception:
+            pass
+
+
+_exit_ip_cache = {"t": 0.0, "v": ""}
+
+
+def exit_ip() -> str:
+    """当前代理出口 IP（10 分钟缓存）。
+
+    反爬排查用：LoopNet 的 Akamai 认的是出口 IP，机房/脏 IP 会整段被封，
+    把 IP+运营商打进日志，用户才知道该换哪个节点（而不是反复重试同一节点）。
+    """
+    now = time.time()
+    if (_exit_ip_cache.get("version") == proxy_runtime.generation()
+            and _exit_ip_cache["v"] and now - _exit_ip_cache["t"] < 600):
+        return _exit_ip_cache["v"]
+    info = ""
+    try:
+        resp = _ensure_context().request.get("https://ipinfo.io/json", timeout=15000)
+        if resp.status == 200:
+            d = resp.json()
+            seg = [str(d.get("ip") or "?")]
+            org = d.get("org") or d.get("isp") or ""
+            city = d.get("city") or ""
+            if org:
+                seg.append(org)
+            if city:
+                seg.append(city)
+            info = " · ".join(seg)
+    except Exception:
+        info = ""
+    if info:
+        _exit_ip_cache.update(t=now, v=info, version=proxy_runtime.generation())
+    return info
+
+
+def new_page():
+    """新开一个标签页（调用方负责 close）。连接在检查后瞬断时重建并重试一次。"""
+    try:
+        context = _ensure_context()
+        page = context.new_page()
+    except Exception:
+        _reset()
+        context = _ensure_context()
+        page = context.new_page()
+    _minimize_context(context)
+    block_translate(page)
+    return page
+
+
+def safe_close(page) -> None:
+    """关闭页面，失败不抛。连接已断时 finally 里裸 close() 会抛
+    TargetClosedError，顶掉步骤原本的降级返回值、把整个任务带崩。"""
+    try:
+        page.close()
+    except Exception:
+        pass
+
+
+def shot(page, tag: str, *, pending_fonts: bool = False) -> str:
+    """整页截图到 data/screenshots/{tag}_{ms}.png，失败返回空串。
+    毫秒时间戳：多朝向连拍时避免同秒同名互相覆盖。
+    失败必须打日志（2026-12-01：另一台设备步骤4截图成片缺失却无任何线索，
+    本函数静默吞异常导致无从定位——现在打印具体原因）。"""
+    try:
+        from pathlib import Path
+        p = Path(config.SHOTS_DIR) / f"{tag}_{int(time.time() * 1000)}.png"
+        if pending_fonts and page.evaluate("() => document.fonts?.status") == "loading":
+            # CityFeet 的第三方字体可能长时间未完成。直接截取当前可见视口。
+            import base64
+            session = page.context.new_cdp_session(page)
+            try:
+                data = session.send("Page.captureScreenshot", {"format": "png"})
+                p.write_bytes(base64.b64decode(data["data"]))
+            finally:
+                session.detach()
+        else:
+            page.screenshot(path=str(p), full_page=False, timeout=20000)
+        return str(p)
+    except Exception as e:
+        print(f"[截图失败] {tag}: {type(e).__name__}: {e}", flush=True)
+        return ""
+
+
+# 全局任务终止信号：可中断长 sleep、让浏览器操作快速失败。
+# 长时间的请求间隔使用 interruptible_sleep，收到停止信号立即返回。
+_stop_event = threading.Event()
+
+
+def reset_stop() -> None:
+    """新任务启动时清掉上次的终止标记。"""
+    _stop_event.clear()
+
+
+def request_stop() -> None:
+    """置终止信号：所有 interruptible_sleep 立即返回，goto_retry 快速失败。"""
+    _stop_event.set()
+
+
+def stop_requested() -> bool:
+    return _stop_event.is_set()
+
+
+def interruptible_sleep(seconds: float) -> None:
+    """可被 request_stop() 立即打断的 sleep，代替 time.sleep 做长冷却。"""
+    if seconds and seconds > 0:
+        _stop_event.wait(seconds)
+
+
+def goto_retry(page, url: str, timeout: int = 45000, wait: int = 4000, retries: int = 2,
+               *, return_response: bool = False, wait_until: str = "domcontentloaded"):
+    """带重试的导航：反爬/网络抖动时多试几次，成功后静置 wait 毫秒等渲染。
+    任务终止后立即抛异常，不再把时间耗在无意义的重试上。"""
+    last_exc = None
+    for attempt in range(retries + 1):
+        if stop_requested():
+            raise RuntimeError("任务已终止，导航中止")
+        try:
+            response = page.goto(url, timeout=timeout, wait_until=wait_until)
+            if return_response and stop_requested():
+                raise RuntimeError("任务已终止，导航中止")
+            if wait and not (return_response and response and response.status >= 400):
+                page.wait_for_timeout(wait)
+            return response if return_response else page
+        except Exception as e:
+            last_exc = e
+            if note_navigation_error(e):
+                raise
+            if stop_requested():
+                raise
+            if attempt < retries:
+                interruptible_sleep(2)
+    raise last_exc

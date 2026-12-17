@@ -1,0 +1,758 @@
+"""服务入口：uvicorn 启动 FastAPI（端口 8000）。
+
+    .venv\\Scripts\\python.exe run.py
+
+接口：
+  GET  /                      前端页面
+  GET  /api/records           核查记录列表（?conclusion=通过&keyword=xxx 可筛选）
+  POST /api/records           手动新增核查记录
+  PUT  /api/records/{id}      修改核查记录（字段可部分更新；改为"通过"自动写入收录表）
+  DELETE /api/records/{id}    删除核查记录
+  GET  /api/known             收录地址表
+  POST /api/known             批量导入收录地址（{addresses:[...]} 或 {text:"一行一个"}）
+  POST /api/tasks             新建核查任务 → {task_id}
+  GET  /api/tasks/{id}/events SSE 任务日志（含截图事件）
+  POST /api/tasks/{id}/stop   终止任务
+  GET  /api/screenshot?path=  读取 data/screenshots 下的截图
+  GET  /api/export?conclusion=导出核查结果 Excel（默认"通过"，12 列内嵌截图）
+"""
+import asyncio
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from server import store
+from server import excel_export
+from server import proxy_runtime
+from server.steps import smarty
+from server.steps.contact_quality import direct_links
+from server.steps import opencorporates
+from server.pipeline import (FEEDS, RUNNERS, start_task, task_running, active_task,
+                             recheck_status, recheck_steps_34)
+
+BASE = Path(__file__).resolve().parent
+SHOTS = Path(store.config.SHOTS_DIR).resolve()
+
+app = FastAPI(title="地址核查自动化")
+_task_start_lock = threading.Lock()
+
+
+# ---------- 页面 ----------
+
+@app.get("/")
+def index():
+    return FileResponse(BASE / "static" / "index.html")
+
+
+# ---------- 核查记录 ----------
+
+_EDITABLE_FIELDS = ("address", "price", "area", "agent", "phone", "email",
+                    "listing_url", "conclusion", "notes", "reviewed")
+_CONCLUSIONS = ("通过", "不通过", "待人工", "待核查", "待重试", "核查中")
+
+
+@app.get("/api/records")
+def api_records(conclusion: str = "", keyword: str = "", source: str = "",
+                date: str = "", direct_only: bool = False):
+    rows = store.list_records(conclusion=conclusion.strip(), keyword=keyword.strip(),
+                              source=source.strip().lower(), date=date.strip(), direct_only=direct_only)
+    for row in rows:
+        row["direct_links"] = direct_links(row.get("agent"), row.get("phone"), row.get("email"))
+    return rows
+
+
+@app.get("/api/records/dates")
+def api_record_dates(keyword: str = "", source: str = "", direct_only: bool = False):
+    """有记录的日期清单（倒序）+ 每天条数（记录页日期筛选下拉用）。"""
+    return store.record_dates(keyword=keyword.strip(), source=source.strip().lower(), direct_only=direct_only)
+
+
+@app.get("/api/records/stats")
+def api_records_stats(keyword: str = "", source: str = "", date: str = "", direct_only: bool = False):
+    """记录计数：各结论条数 + 总数 + 已人工复核数（不受结论筛选影响）。"""
+    return store.records_stats(keyword=keyword.strip(), source=source.strip().lower(),
+                               date=date.strip(), direct_only=direct_only)
+
+
+@app.post("/api/records/delete-batch")
+def api_records_delete_batch(body: dict):
+    """批量删除勾选的核查记录（{ids:[...]} 或 {id_expr:"1-100", conclusion:"..."}）。
+
+    id_expr 里填的是「显示 ID」——所选结论列表内的独立序号（从 1 开始，
+    删除后大 ID 自动递补），不是物理主键。conclusion 缺省表示全部记录范围。
+    """
+    expr = str(body.get("id_expr") or "").strip()
+    conclusion = str(body.get("conclusion") or "").strip()
+    if expr:
+        try:
+            ids = store.resolve_record_ids(expr, conclusion=conclusion)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    else:
+        ids = body.get("ids") or []
+    n = store.delete_records(ids)
+    if not n:
+        raise HTTPException(400, "没有可删除的记录（请先勾选）")
+    return {"ok": True, "deleted": n}
+
+
+@app.post("/api/email-enrich")
+def api_email_enrich(body: dict):
+    """邮箱旁路反查（手动触发，独立于主线流水线，不占浏览器/Akamai）。
+
+    body: {"limit": 50, "min_conf": 50, "dry_run": false}
+    """
+    if not store.config.APOLLO_API_KEY and not store.config.HUNTER_API_KEY:
+        return {"ok": False, "error": "未配置邮箱反查 key（data/config.json 的 apollo_api_key 或 hunter_api_key）"}
+    from server.email_enrich import find_email, is_missing
+
+    limit = int(body.get("limit") or 50)
+    min_conf = int(body.get("min_conf") or store.config.EMAIL_ENRICH_MIN_CONF)
+    dry_run = bool(body.get("dry_run"))
+
+    recs = store.list_records(conclusion="通过")
+    todo = [r for r in recs if is_missing(r.get("email")) and (r.get("agent") or "").strip()]
+    todo.sort(key=lambda r: r.get("id") or 0)
+    if todo and not proxy_runtime.check_once():
+        return {"ok": False, "error": proxy_runtime.status()["message"]}
+
+    hit = miss = skip = 0
+    done = []
+    for r in todo[:limit]:
+        email, score, status = find_email(r.get("agent"))
+        if status == "hit" and score >= min_conf:
+            hit += 1
+            if not dry_run:
+                store.update_record(r["id"], email=email, quality={})
+            done.append({"id": r["id"], "agent": r.get("agent"), "email": email, "score": score})
+        elif status == "miss":
+            miss += 1
+        else:
+            skip += 1
+    return {"ok": True, "pending": len(todo), "hit": hit, "miss": miss,
+            "skip": skip, "dry_run": dry_run, "done": done}
+
+
+@app.post("/api/records")
+def api_record_create(body: dict):
+    addr = (body.get("address") or "").strip()
+    if not addr:
+        raise HTTPException(400, "地址必填")
+    conclusion = (body.get("conclusion") or "待人工").strip()
+    if conclusion not in _CONCLUSIONS:
+        raise HTTPException(400, f"conclusion 只能是 {'/'.join(_CONCLUSIONS)}")
+    rid = store.insert_record({
+        "address": addr,
+        "price": (body.get("price") or "").strip(),
+        "agent": (body.get("agent") or "").strip(),
+        "phone": (body.get("phone") or "").strip(),
+        "email": (body.get("email") or "").strip(),
+        "area": (body.get("area") or "").strip(),
+        "listing_url": (body.get("listing_url") or "").strip(),
+        "step1": (body.get("step1") or "pass：手动录入"),
+        "screenshots": [],
+        "notes": (body.get("notes") or "").strip(),
+        "conclusion": conclusion,
+    })
+    if not rid:
+        # insert_record 在锁内复查过地址/链接：返回 0 说明库里已有同一栋楼
+        # 或同一挂牌链接，手动新增也必须拦住（昨天只拦了流水线，漏了这里）。
+        raise HTTPException(409, "库内已有该地址/该链接的核查记录，不重复新增")
+    if conclusion == "通过":
+        store.import_known_addresses([addr], source="manual")
+    return {"ok": True, "id": rid}
+
+
+@app.put("/api/records/{record_id}")
+def api_record_update(record_id: int, body: dict):
+    old = store.get_record(record_id)
+    if old is None:
+        raise HTTPException(404, "记录不存在")
+    fields = {}
+    for k in _EDITABLE_FIELDS:
+        if k in body:
+            v = body[k]
+            if v is None:
+                v = ""
+            v = str(v).strip() if k != "reviewed" else int(bool(v))
+            fields[k] = v
+    conclusion = fields.get("conclusion")
+    if conclusion is not None and conclusion not in _CONCLUSIONS:
+        raise HTTPException(400, f"conclusion 只能是 {'/'.join(_CONCLUSIONS)}")
+    addr = fields.get("address", old.get("address", ""))
+    if "address" in fields and not addr:
+        raise HTTPException(400, "地址不能为空")
+    if not fields:
+        raise HTTPException(400, "没有可更新的字段")
+    # 手动改地址/链接时也要守楼栋级唯一：排除自己后仍命中别条就拒绝，
+    # 否则编辑一条旧记录就能造出同一栋楼的第二个核查记录。
+    if "address" in fields or "listing_url" in fields:
+        url = str(fields.get("listing_url", old.get("listing_url", "")) or "").strip()
+        if store.has_record_for_address(addr, url, exclude_id=record_id):
+            raise HTTPException(409, "库内已有该地址/该链接的核查记录，不重复保存")
+    # “通过”本身只是人工标注；是否进入步骤3/4由前端单独询问，
+    # 因此主任务运行时仍可以先标注通过，但不能启动补充核查。
+    # conclusion 手动改为"通过" → 同步写入收录表（与流水线行为一致）；
+    # 未传 address 时用记录现有地址
+    if conclusion == "通过" and addr:
+        store.import_known_addresses([addr], source="manual")
+    if any(k in fields and fields[k] != old.get(k) for k in
+           ("address", "price", "area", "agent", "phone", "email", "listing_url", "source")):
+        fields["quality"] = {}  # 手工改过字段，不能沿用旧的核价及来源。
+    store.update_record(record_id, **fields)
+    return {"ok": True}
+
+
+@app.delete("/api/records/{record_id}")
+def api_record_delete(record_id: int):
+    if not store.delete_record(record_id):
+        raise HTTPException(404, "记录不存在")
+    return {"ok": True}
+
+
+# ---------- 运行状态 / 补充核查 ----------
+
+@app.get("/api/debug/last_task")
+def api_debug_last_task(tid: str = "", keyword: str = "交叉"):
+    """临时调试：返回任务日志历史（排查交叉查询/工人池用）。
+
+    tid 空 = 列出全部任务摘要；keyword 为空返回全部日志尾部，否则只返回匹配行。"""
+    if not tid:
+        return {"tasks": [{"task_id": k, "done": v.done,
+                           "history_len": len(v.history)} for k, v in RUNNERS.items()]}
+    r = RUNNERS.get(tid)
+    if r is None:
+        raise HTTPException(404, "task not found")
+    hist = r.history
+    if keyword:
+        hist = [e for e in hist if keyword in e.get("message", "")]
+    return {"task_id": tid, "done": r.done, "stopped": r.stopped,
+            "history_len": len(r.history), "matches": len(hist),
+            "tail": hist[:60]}
+
+
+@app.get("/api/state-cities/{state}")
+def api_state_cities(state: str):
+    """某州的全量城市清单（state_cities 缓存优先；缓存为空时前端已用内置短清单）。
+
+    超级轮次的勾选框用它展示全部可跑城市，而不只是内置的几个大城市。"""
+    from server import state_cities
+    code = (state or "").strip().upper()
+    if len(code) != 2 or not code.isalpha():
+        raise HTTPException(400, "州缩写不合法")
+    try:
+        cities = state_cities.discover(code)
+    except Exception:
+        cities = []
+    if not cities:
+        raise HTTPException(503, "该州城市清单尚未缓存且现场发现失败，稍后再试")
+    return {"state": code, "cities": cities}
+
+
+@app.get("/api/proxy/status")
+def api_proxy_status():
+    return proxy_runtime.status()
+
+
+@app.post("/api/proxy/recheck")
+def api_proxy_recheck():
+    proxy_runtime.request_recheck()
+    return proxy_runtime.status()
+
+
+@app.get("/api/status")
+def api_status():
+    """主任务与补充核查的运行状态（前端用它禁止任务进行中的人工判定）。
+
+    附带当前任务 id 与步骤：页面刷新后靠它恢复运行界面、重连 SSE。"""
+    st = recheck_status()
+    tid, runner = active_task()
+    return {**_task_snapshot(tid, runner), "task_running": task_running(),
+            "recheck_running": st.get("running", False),
+            "recheck_record_id": st.get("record_id"),
+            "oc_breaker": opencorporates.breaker_status()}
+
+
+def _task_snapshot(tid, runner):
+    """轮询与结束事件使用同一组计数。结束时必须读取原任务，不能查询下一个活动任务。"""
+    p = (getattr(runner, "params", None) or {}) if runner else {}
+    dispatch_status = getattr(runner, "dispatch_status", None)
+    return {"task_id": tid, "stopped": bool(getattr(runner, "stopped", False)),
+            "current_step": getattr(runner, "current_step", "") or "",
+            # ---- 进度面板用：时间 + 计数 + 每个工人的实时状态 ----
+            "started_at": getattr(runner, "started_at", 0.0) or 0.0,
+            "approved": getattr(runner, "approved", 0) or 0,
+            "processed": getattr(runner, "processed", 0) or 0,
+            "target": int(p.get("target") or 0),
+            "workers_n": int(p.get("workers") or 0),
+            "city": p.get("city") or "", "state": p.get("state") or "",
+            "price_min": p.get("price_min") or 0, "price_max": p.get("price_max") or 0,
+            # 全州模式（超级轮次）：城市维度进度
+            "scope": p.get("scope") or "city",
+            "city_index": int(getattr(runner, "city_index", 0) or 0),
+            "city_total": int(getattr(runner, "city_total", 0) or 0),
+            "city_name": getattr(runner, "city_name", "") or "",
+            "dispatch": dispatch_status() if callable(dispatch_status) else None,
+            "workers": {str(k): dict(v) for k, v in dict(getattr(runner, "worker_stats", {}) or {}).items()}}
+
+
+@app.post("/api/records/{record_id}/recheck34")
+def api_record_recheck34(record_id: int):
+    """人工判定后补跑步骤3/4（街景AI对比 + 查重），异步执行。"""
+    with _task_start_lock:
+        if task_running():
+            raise HTTPException(409, "主核查任务进行中，暂不能补充核查，请等任务结束")
+        if not proxy_runtime.check_once():
+            raise HTTPException(503, proxy_runtime.status()["message"])
+        r = recheck_steps_34(record_id)
+    if not r.get("ok"):
+        raise HTTPException(409, r.get("message", "无法开始补充核查"))
+    return r
+
+
+# ---------- 历史清理 ----------
+
+@app.get("/api/history/stats")
+def api_history_stats():
+    """各历史表条数（清空前确认）。"""
+    return store.history_stats()
+
+
+@app.post("/api/history/clear")
+def api_history_clear(body: dict):
+    """清空核查记录 + 失败档案；include_known/include_smarty_cache 可选。"""
+    out = store.clear_history(
+        include_known=bool(body.get("include_known")),
+        include_smarty_cache=bool(body.get("include_smarty_cache")),
+    )
+    return {"ok": True, **out}
+
+
+@app.post("/api/history/backfill-standard-addresses")
+def api_history_backfill_standard_addresses():
+    """把 Smarty 绿卡里已保存的 USPS 标准地址回填到「通过」记录（幂等，可重复执行）。"""
+    return {"ok": True, **store.backfill_standard_addresses()}
+
+
+# ---------- 批量纠正地址（调用 Smarty，后台任务） ----------
+
+_addr_correct_lock = threading.Lock()
+_addr_correct_job = {
+    "running": False, "finished": False, "stop": False,
+    "total": 0, "done": 0, "corrected": 0, "cached": 0, "failed": 0,
+    "error": "", "samples": [],
+}
+
+
+def _addr_correct_snapshot() -> dict:
+    with _addr_correct_lock:
+        return {k: (list(v) if isinstance(v, list) else v)
+                for k, v in _addr_correct_job.items()}
+
+
+def _addr_correct_worker() -> None:
+    """逐条调用 Smarty 拿 USPS 标准地址并写回「通过」记录的 address。
+
+    只处理核查成功记录；保留 address_norm 原值，楼栋去重/缓存 key 不受影响；
+    遇到 402/额度耗尽立即停，避免几百条记录继续白跑。
+    """
+    try:
+        # 只纠正最终核查成功的记录（结论「通过」），不碰淘汰/未完成记录
+        recs = store.list_records(conclusion="通过")
+        if recs and not proxy_runtime.check_once():
+            raise RuntimeError(proxy_runtime.status()["message"])
+        with _addr_correct_lock:
+            _addr_correct_job["total"] = len(recs)
+        for rec in recs:
+            with _addr_correct_lock:
+                if _addr_correct_job["stop"]:
+                    break
+            res = smarty.standardize_address(rec.get("address") or "",
+                                             tag=f"r{rec['id']}")
+            if res.get("status") == "quota":
+                with _addr_correct_lock:
+                    _addr_correct_job["error"] = res.get("message") or "Smarty 额度/订阅不可用"
+                break
+            std = res.get("standard") or ""
+            if std and std != (rec.get("address") or ""):
+                store.set_record_display_address(rec["id"], std)
+                with _addr_correct_lock:
+                    _addr_correct_job["corrected"] += 1
+                    if len(_addr_correct_job["samples"]) < 8:
+                        _addr_correct_job["samples"].append(
+                            {"id": rec["id"], "from": rec.get("address") or "", "to": std})
+            elif res.get("cached"):
+                with _addr_correct_lock:
+                    _addr_correct_job["cached"] += 1
+            else:
+                with _addr_correct_lock:
+                    _addr_correct_job["failed"] += 1
+            with _addr_correct_lock:
+                _addr_correct_job["done"] += 1
+    except Exception as e:
+        with _addr_correct_lock:
+            _addr_correct_job["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        with _addr_correct_lock:
+            _addr_correct_job["running"] = False
+            _addr_correct_job["finished"] = True
+
+
+@app.post("/api/history/correct-addresses")
+def api_history_correct_addresses():
+    """启动一键纠正核查成功（通过）记录地址（后台任务，立即返回进度句柄）。"""
+    with _addr_correct_lock:
+        if _addr_correct_job["running"]:
+            raise HTTPException(409, "地址纠正任务正在运行")
+        _addr_correct_job.update({
+            "running": True, "finished": False, "stop": False,
+            "total": 0, "done": 0, "corrected": 0, "cached": 0, "failed": 0,
+            "error": "", "samples": [],
+        })
+        threading.Thread(target=_addr_correct_worker, daemon=True,
+                         name="address-correct").start()
+    return _addr_correct_snapshot()
+
+
+@app.get("/api/history/correct-addresses/status")
+def api_history_correct_addresses_status():
+    """查询一键纠正地址任务进度。"""
+    return _addr_correct_snapshot()
+
+
+@app.post("/api/history/correct-addresses/stop")
+def api_history_correct_addresses_stop():
+    """请求停止一键纠正地址任务（当前这条处理完后停）。"""
+    with _addr_correct_lock:
+        _addr_correct_job["stop"] = True
+    return {"ok": True}
+
+
+# ---------- 调试 ----------
+
+@app.post("/api/debug/mine-suites")
+def api_debug_mine_suites(body: dict):
+    """调试：测试大楼房间号挖掘（Smarty API → 官网部件，调用生产函数）。"""
+    address = (body.get("address") or "").strip()
+    if not address:
+        raise HTTPException(400, "address 必填")
+    if not proxy_runtime.check_once():
+        raise HTTPException(503, proxy_runtime.status()["message"])
+    api = smarty.api_mine_suites(address, max_suites=6)
+    if api is not None:
+        return {"source": "api", "suites": api}
+    suites = smarty.web_mine_suites(address, max_suites=6)
+    return {"source": "web-widget", "suites": suites,
+            "error": smarty._web_mine_last_error}
+
+
+# ---------- 收录地址表 ----------
+
+@app.get("/api/known")
+def api_known():
+    return store.list_known()
+
+
+@app.post("/api/known")
+def api_known_import(body: dict):
+    items = list(body.get("addresses") or [])
+    text = body.get("text") or ""
+    if text:
+        items += text.replace("\r", "").split("\n")
+    items = [i.strip() for i in items if i and i.strip()]
+    if not items:
+        raise HTTPException(400, "没有可导入的地址")
+    added = store.import_known_addresses(items, source="manual")
+    return {"ok": True, "added": added}
+
+
+@app.put("/api/known/{kid}")
+def api_known_update(kid: int, body: dict):
+    status = store.update_known_address(kid, body.get("address") or "")
+    if status == "empty":
+        raise HTTPException(400, "地址必填")
+    if status == "duplicate":
+        raise HTTPException(400, "该地址已存在于收录表（归一化后重复）")
+    if status == "notfound":
+        raise HTTPException(404, "收录地址不存在")
+    return {"ok": True}
+
+
+@app.delete("/api/known/{kid}")
+def api_known_delete(kid: int):
+    if not store.remove_known_by_id(kid):
+        raise HTTPException(404, "收录地址不存在")
+    return {"ok": True}
+
+
+@app.post("/api/known/batch_delete")
+def api_known_batch_delete(body: dict):
+    deleted = store.remove_known_ids(body.get("ids") or [])
+    if not deleted:
+        raise HTTPException(400, "没有可删除的条目")
+    return {"ok": True, "deleted": deleted}
+
+
+@app.post("/api/known/batch_update")
+def api_known_batch_update(body: dict):
+    r = store.update_known_batch(body.get("items") or [])
+    if r["ok"] == 0 and (r["duplicate"] or r["empty"] or r["notfound"]):
+        detail = []
+        if r["duplicate"]:
+            detail.append(f"{r['duplicate']} 条与其他地址重复")
+        if r["empty"]:
+            detail.append(f"{r['empty']} 条地址为空")
+        if r["notfound"]:
+            detail.append(f"{r['notfound']} 条 ID 不存在")
+        raise HTTPException(400, "；".join(detail))
+    return {"ok": True, **r}
+
+
+@app.post("/api/known/import_excel")
+async def api_known_import_excel(file: UploadFile = File(...)):
+    """导入 Excel 收录地址（.xlsx）。
+
+    解析规则：逐行逐格扫描，凡是像地址的文本（含逗号或数字开头，长度 ≥8）
+    都收进来；表头/备注等非地址文本会被过滤。与流水线同一套归一化去重。"""
+    import io
+    import re as _re
+    import openpyxl
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "文件为空")
+    if len(data) > 4 and data[:4] != b"PK\x03\x04":
+        raise HTTPException(400, "只支持 .xlsx 格式（旧版 .xls 请先另存为 .xlsx）")
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception as e:
+        raise HTTPException(400, f"Excel 读取失败: {type(e).__name__}")
+    addrs = []
+    try:
+        for row in wb.active.iter_rows(values_only=True):
+            for cell in row:
+                if not isinstance(cell, str):
+                    continue
+                s = cell.strip()
+                if len(s) < 8:
+                    continue
+                if _re.match(r"^\d", s) and ("," in s or " " in s):
+                    addrs.append(s)
+                elif _re.match(r"^[A-Z0-9]", s) and s.count(",") >= 2:
+                    addrs.append(s)   # "Ste 302A, 1150 N State St, Chicago, IL" 类倒装
+    finally:
+        wb.close()
+    if not addrs:
+        raise HTTPException(400, "Excel 里没有解析到地址（需要一行一个地址的文本列）")
+    added = store.import_known_addresses(addrs, source="excel")
+    return {"ok": True, "total": len(addrs), "added": added}
+
+
+@app.get("/api/known/export")
+def api_known_export():
+    """导出收录地址表 Excel（编号 + 地址两列，按 ID 倒序与页面一致）。"""
+    import io
+    import urllib.parse
+    import openpyxl
+
+    items = store.list_known()
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "收录地址表"
+    ws.append(["编号", "地址"])
+    for k in items:
+        ws.append([k["id"], k["raw"]])
+    ws.column_dimensions["A"].width = 8
+    ws.column_dimensions["B"].width = 60
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    filename = urllib.parse.quote("收录地址表.xlsx")
+    return StreamingResponse(
+        buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"})
+
+
+# ---------- 任务 ----------
+
+@app.post("/api/tasks")
+def api_task_start(body: dict):
+    # 数据源支持多选："loopnet" 或 "loopnet,crexi,..."（流水线按页轮询汇流）
+    raw = str(body.get("source") or "loopnet")
+    sel = [s.strip().lower() for s in raw.split(",") if s.strip()] or ["loopnet"]
+    bad = [s for s in sel if s not in FEEDS]
+    if bad:
+        raise HTTPException(400, "未知数据源：" + ",".join(bad)
+                            + "（可选：" + " / ".join(FEEDS.keys()) + "）")
+    # 多城市轮次（scope=state）：城市由前端多选勾选，选几个跑几个；
+    # 一个都不选时后端回退为自动发现全州城市。
+    scope = str(body.get("scope") or "city").strip().lower()
+    if scope not in ("city", "state"):
+        raise HTTPException(400, "scope 只能是 city 或 state")
+    cities_in = body.get("cities") or []
+    if not isinstance(cities_in, list):
+        cities_in = [c.strip() for c in str(cities_in).split(",") if c.strip()]
+    cities_in = [str(c).strip() for c in cities_in if str(c).strip()][:400]
+    params = {
+        "city": (body.get("city") or "").strip(),
+        "state": (body.get("state") or "").strip().upper(),
+        "price_min": body.get("price_min") or 0,
+        "price_max": body.get("price_max") or 2000,
+        "target": min(int(body.get("target") or 3), 500),
+        "workers": min(max(int(body.get("workers") or 1), 1), 6),
+        "listing_urls": body.get("listing_urls") or "",
+        "source": ",".join(sel),
+        "scope": scope,
+        "cities": cities_in,
+        "max_hours": min(max(float(body.get("max_hours") or 24), 0.5), 240),
+    }
+    if scope == "state":
+        if not params["state"]:
+            raise HTTPException(400, "多城市轮次请选择州")
+        params["city"] = ""      # 城市 = cities 清单（或自动发现兜底）
+    elif not params["city"] or not params["state"]:
+        raise HTTPException(400, "城市和州缩写必填")
+    task_id = uuid.uuid4().hex[:8]
+    # 同一进程内浏览器目录和网络暂停信号共用，避免第二个任务覆盖首个任务。
+    with _task_start_lock:
+        if task_running() or recheck_status().get("running"):
+            raise HTTPException(409, "已有任务或补充核查正在运行，请等待完成或停止后再启动")
+        start_task(task_id, params)
+    return {"task_id": task_id}
+
+
+@app.get("/api/tasks/last-evidence")
+def api_last_evidence():
+    from server.task_evidence import last_task
+    return last_task()
+
+
+@app.get("/api/tasks/{task_id}/events")
+def api_task_events(task_id: str):
+    runner = RUNNERS.get(task_id)
+    if runner is None:
+        raise HTTPException(404, "任务不存在")
+
+    def done_event():
+        return "event: done\ndata: " + _json(_task_snapshot(task_id, runner)) + "\n\n"
+
+    def gen():
+        # 基于日志历史的游标推送：新连接先回放 history（刷新页面后能看到
+        # 之前的进度），再等新日志；任务完成且日志发完即结束。
+        idx = 0
+        while True:
+            hist = runner.history
+            while idx < len(hist):
+                ev = hist[idx]
+                idx += 1
+                if ev.get("__done__"):
+                    yield done_event()
+                    return
+                if "__evidence__" in ev:
+                    yield "event: evidence\ndata: " + _json(ev["__evidence__"]) + "\n\n"
+                    continue
+                if "__screenshot__" in ev:
+                    yield "event: screenshot\n" + "data: " + _json(ev["__screenshot__"]) + "\n\n"
+                    continue
+                yield "data: " + _json(ev) + "\n\n"
+            if runner.done and idx >= len(runner.history):
+                yield done_event()
+                return
+            time.sleep(0.4)   # 轮询日志历史，事件流低频足够
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache",
+                                      "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/tasks/{task_id}/stop")
+def api_task_stop(task_id: str):
+    runner = RUNNERS.get(task_id)
+    if runner is None:
+        raise HTTPException(404, "任务不存在")
+    runner.stop()
+    return {"ok": True}
+
+
+# ---------- 截图 ----------
+
+@app.get("/api/screenshot")
+def api_screenshot(path: str):
+    p = Path(path).resolve()
+    if not p.is_relative_to(SHOTS) or not p.is_file():
+        raise HTTPException(404, "截图不存在")
+    return FileResponse(p)
+
+
+# ---------- Excel 导出（SOP 输出物） ----------
+
+@app.get("/api/export")
+def api_export(conclusion: str = "通过", sheet: str = "", source: str = "",
+               ids: str = "", date: str = "", id_scope: str = "", by: str = "",
+               keyword: str = "", direct_only: bool = False):
+    """导出核查结果 Excel（12 列 + 数据源列 + 内嵌 smarty/街景/查重截图）。
+
+    by="display"（默认）：ids 是「显示 ID」（"1-100"），按 id_scope 指定的结论列表
+    （通过/不通过/待人工，各自独立从1编号）解析；id_scope=all 时按全部记录编号；
+    by="physical"：ids 是物理主键（行内单条导出按钮用，绕过显示ID翻译）；
+    无 ids：按 conclusion/source/date 筛选导出。
+    """
+    try:
+        picked = store.parse_id_expression(ids)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if picked:
+        if (by or "display").strip().lower() == "physical":
+            physical = picked
+        else:
+            scope = id_scope.strip() or conclusion
+            if scope not in (*_CONCLUSIONS, "all"):
+                scope = ""
+            if scope and scope != "all":
+                physical = store.resolve_record_ids(ids, conclusion=scope)
+            else:
+                physical = store.resolve_record_ids(ids)
+        by_id = {r["id"]: r for r in store.list_records(direct_only=direct_only)}
+        recs = [by_id[i] for i in physical if i in by_id]
+        if not recs:
+            raise HTTPException(404, "所选记录不存在（可能已被删除）")
+        default_sheet = "核查记录" if len(recs) > 1 else "核查记录1条"
+    else:
+        src = source.strip().lower()
+        d = date.strip()
+        recs = [r for r in store.list_records(source=src, date=d, keyword=keyword.strip(), direct_only=direct_only)
+                if r.get("conclusion") == conclusion]
+        if not recs:
+            who = {"crexi": "（Crexi 线）", "loopnet": "（LoopNet 线）"}.get(src, "")
+            raise HTTPException(404, f"没有结论为「{conclusion}」的核查记录{who}"
+                                     f"（{d}）" if d else
+                                     f"没有结论为「{conclusion}」的核查记录{who}")
+        recs.reverse()  # list_records 为倒序，导出按时间正序
+        default_sheet = f"核查{conclusion}记录" + (f" {d}" if d else "")
+    path = excel_export.export_records(recs, sheet_name=sheet or default_sheet)
+    return FileResponse(path, filename=Path(path).name,
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+@app.get("/api/photo-backfill-status")
+def api_photo_backfill_status():
+    """后台补图进度（导出时缺照片的记录在后台补，前端轮询提示用户）。"""
+    return excel_export.backfill_status()
+
+
+def _json(obj) -> str:
+    import json
+    return json.dumps(obj, ensure_ascii=False)
+
+
+app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")

@@ -1,0 +1,1349 @@
+"""SQLite 数据存取：records / known_addresses / smarty_cache / quota。
+
+表结构以线上 app.db 为准（勿改动已有列，只做 IF NOT EXISTS 兜底建表）。
+"""
+import json
+import re
+import sqlite3
+import threading
+from datetime import date, datetime
+
+from . import addrutil, config
+from .steps.contact_quality import has_direct_contact
+
+_lock = threading.Lock()
+
+# ID 表达式最多展开多少个 ID，避免误输入超大范围拖垮页面/导出。
+_ID_EXPR_LIMIT = 100000
+
+
+def parse_id_expression(expr: str) -> list[int]:
+    """解析记录 ID 表达式：逗号/空格分隔，支持 "1-100"、"1,3,5-8"。
+
+    范围两端可倒写（100-1 会按 1-100 处理）；重复 ID 去重并保持出现顺序。
+    非法片段直接抛 ValueError，交给接口层转 400，避免静默漏选。
+    """
+    out: list[int] = []
+    seen: set[int] = set()
+    for part in re.split(r"[,，\s]+", str(expr or "").strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)\s*[-~—至]\s*(\d+)", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > b:
+                a, b = b, a
+            if b - a + 1 > _ID_EXPR_LIMIT:
+                raise ValueError(f"ID 范围 {part} 超过 {_ID_EXPR_LIMIT} 条上限")
+            values = range(a, b + 1)
+        elif part.isdigit():
+            values = (int(part),)
+        else:
+            raise ValueError(f"无法识别的 ID：{part}（示例：1-100 或 1,3,5-8）")
+        for v in values:
+            if v not in seen:
+                seen.add(v)
+                out.append(v)
+    if len(out) > _ID_EXPR_LIMIT:
+        raise ValueError(f"ID 数量超过 {_ID_EXPR_LIMIT} 条上限")
+    return out
+
+
+def _compact_record_ids(con: sqlite3.Connection) -> None:
+    """把 records.id 连续重排为 1..N（调用方必须已持有 _lock 并处于同一事务）。
+
+    两阶段更新，先挪到负数临时 ID，避免 UPDATE 到尚未腾空的 id 撞主键。
+    同步重置 sqlite_sequence，保证下一条新记录从 N+1 开始。
+    """
+    rows = con.execute("SELECT id FROM records ORDER BY id").fetchall()
+    moves = [(row["id"], new) for new, row in enumerate(rows, 1) if row["id"] != new]
+    for old, new in moves:
+        con.execute("UPDATE records SET id=? WHERE id=?", (-new, old))
+    for old, new in moves:
+        con.execute("UPDATE records SET id=? WHERE id=?", (new, -new))
+    con.execute("DELETE FROM sqlite_sequence WHERE name='records'")
+    con.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('records', ?)", (len(rows),))
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    address TEXT NOT NULL,
+    address_norm TEXT NOT NULL,
+    price TEXT DEFAULT '',
+    agent TEXT DEFAULT '',
+    phone TEXT DEFAULT '',
+    listing_url TEXT DEFAULT '',
+    step1 TEXT DEFAULT '',
+    step2 TEXT DEFAULT '',
+    step3 TEXT DEFAULT '',
+    step4 TEXT DEFAULT '',
+    conclusion TEXT DEFAULT '待人工',
+    screenshots TEXT DEFAULT '[]',
+    notes TEXT DEFAULT '',
+    reviewed INTEGER DEFAULT 0,
+    area TEXT DEFAULT '',
+    email TEXT DEFAULT '',
+    quality TEXT NOT NULL DEFAULT '{}',
+    source TEXT DEFAULT ''       -- 步骤1 数据源：loopnet / crexi（两条线各自独立，互不替代）
+);
+CREATE TABLE IF NOT EXISTS known_addresses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    address_norm TEXT NOT NULL UNIQUE,
+    raw TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS smarty_cache (
+    address_norm TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    standard TEXT DEFAULT '',
+    checked_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quota (
+    day TEXT PRIMARY KEY,
+    count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS failed_addresses (
+    address_norm TEXT PRIMARY KEY,
+    level TEXT NOT NULL,          -- exact=精确地址(含Suite) / building=楼栋级(去Suite)
+    step TEXT DEFAULT '',
+    reason TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS searched_pages (
+    search_key TEXT NOT NULL,     -- city|state|价格区间
+    page INTEGER NOT NULL,
+    visited_at TEXT NOT NULL,
+    PRIMARY KEY (search_key, page)
+);
+CREATE TABLE IF NOT EXISTS mined_suites (
+    address_norm TEXT PRIMARY KEY,   -- 楼栋级归一化地址
+    suites TEXT NOT NULL,            -- JSON 数组：挖到的房号级完整地址
+    note TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS page_limits (
+    search_key TEXT PRIMARY KEY,     -- 与 searched_pages 同一套 key
+    total_pages INTEGER NOT NULL,    -- 实测出来的真实末页（列表页文案的条数估值不可信）
+    checked_at TEXT NOT NULL
+);
+"""
+
+# 允许 update_record 更新的列
+_UPDATABLE = {
+    "address", "price", "agent", "phone", "email", "listing_url",
+    "step1", "step2", "step3", "step4", "conclusion", "notes",
+    "reviewed", "area", "screenshots", "quality",
+}
+
+
+# 街道后缀归一表：把缩写统一成全称。
+# 根因（2026-11-18 实测）：同一栋楼因为写法差异被当成多栋楼重复入库——
+# "501 Garasches Ln / 501 Garasches Lane"、"800 N King St / 800 N King Street"、
+# "2700 Silverside Rd" 带不带 ZIP 等，records 里 26 个桶出现同楼多条。
+# 归一必须消除这些写法差异，否则"一楼只要一个"的规则落不了地。
+_SUFFIX_MAP = addrutil.STREET_SUFFIXES
+# 判定“街道后缀后紧跟的是裸房号”用：缩写和全称都在里面。
+_STREET_SUFFIX_WORDS = set(_SUFFIX_MAP) | set(_SUFFIX_MAP.values()) | {"broadway"}
+
+
+def normalize(address: str) -> str:
+    """地址归一化（楼栋级）：去房间号/楼层/ZIP + 街道后缀归一 + 去标点小写。
+
+    用于查重比对——同一栋楼的不同写法（St/Street、Ln/Lane、带不带 ZIP+4、
+    带不带楼层）必须归成同一个 key，否则一楼会被当成多楼重复入库。
+
+    2026-12-03 补：OfficeSpace URL slug 会产出「7621 N Del Mar Ave 102」、
+    「... Kirkwood Highway 1st」这种**不带 Ste/Floor 关键字的裸房号/楼层号**，
+    以前只有显式关键字才删，导致同楼一个 key 带 102、一个不带，去重漏网。
+    """
+    s = str(address)
+    # 1) 去套间/房间/单元号（"Ste 302A"、"Unit 5"、"#12"）
+    s = re.sub(r"\b(suite|ste|room|rm|unit|apt|#)\s*\.?\s*#?\s*[\w-]+", " ", s, flags=re.I)
+    # 2) 去楼层表达（"10th Floor"、"2nd Fl"、"Floor 3"）
+    s = re.sub(r"\b\d+(?:st|nd|rd|th)?\s*(?:floor|fl)\b", " ", s, flags=re.I)
+    s = re.sub(r"\b(?:floor|fl)\s*\d+", " ", s, flags=re.I)
+    # 3) 去末尾 ZIP / ZIP+4（"19801"、"19801-5524"）——必须在标点清理前做
+    s = re.sub(r"\s+\d{5}(?:-\d{4})?\s*$", " ", s.strip())
+    # 4) 标点 → 空格、小写；街道后缀归一（St→street、Ln→lane…）
+    tokens = [_SUFFIX_MAP.get(t, t) for t in re.sub(r"[^a-z0-9]+", " ", s.lower()).split()]
+    # 5) 去街道后缀后紧跟的裸房号/楼层号（"Avenue 102" / "Highway 1st" / "Street 12A"）
+    #    只删紧跟后缀的第一个 token：城市/州/街道名本身不会被误删。
+    suffix_pos = [i for i, t in enumerate(tokens) if t in _STREET_SUFFIX_WORDS]
+    if suffix_pos:
+        i = suffix_pos[-1] + 1
+        if i < len(tokens) and re.fullmatch(r"\d{1,5}(?:st|nd|rd|th)?[a-z]?", tokens[i]):
+            tokens.pop(i)
+    return " ".join(tokens)
+
+
+def listing_key(address: str) -> str:
+    """按明确房号隔离新挂牌和验证缓存，保留路号。收录表仍沿用 normalize。"""
+    unit = addrutil.unit_key(address)
+    # 多个套间/区间属于未能唯一定位的挂牌，不能复用整栋的验证结果。
+    if not unit and addrutil.without_unit(address) != str(address or "").strip(" ,"):
+        return "ambiguous:" + normalize_precise(address)
+    parts = addrutil.listing_parts(address)
+    if parts:
+        street, city, state, _ = parts
+        key = " ".join((*street, city, state))
+    else:
+        key = normalize(addrutil.without_unit(address) if unit else address)
+    return key + "|unit:" + unit if unit else key
+
+
+def _record_norm(address: str) -> str:
+    """与原楼栋键兼容，额外处理独立 #A 及置于邮编后的房号。"""
+    return normalize(addrutil.without_unit(address) if addrutil.unit_key(address) else address)
+
+
+def canonical_listing_url(url: str) -> str:
+    """挂牌链接的比对键：去查询串/锚点、去末尾斜杠、统一小写。
+
+    同一条房源被复制两次只差 ?utm=... 或末尾斜杠时，不能当成两条记录。
+    """
+    s = re.sub(r"[?#].*$", "", str(url or "").strip().lower())
+    return s.rstrip("/")
+
+
+def normalize_precise(address: str) -> str:
+    """精确归一化：保留房间号（Ste/Suite/Room），仅去标点小写。
+    失败档案的 exact 级键——"123 Main St Ste 100" 失败只拉黑该 Suite，
+    不影响同楼栋 Ste 200（用户要求：区分楼和房，不要杀错）。"""
+    s = re.sub(r"[^a-z0-9]+", " ", str(address).lower())
+    return " ".join(s.split())
+
+
+def add_failed_address(address: str, step: str = "", reason: str = "",
+                       building: bool = False) -> None:
+    """登记失败档案。building=False 只记精确级（含 Suite 的地址，
+    同楼其他 Suite 不受影响）；building=True 额外记楼栋级（无房号
+    候选下次快速跳过，带房号候选仍放行）。"""
+    with _lock:
+        con = _con()
+        try:
+            rows = [(normalize_precise(address), "exact", step, reason)]
+            if building:
+                rows.append((normalize(address), "building", step, reason))
+            for norm, level, st, rs in rows:
+                if not norm:
+                    continue
+                con.execute(
+                    "INSERT OR REPLACE INTO failed_addresses"
+                    " (address_norm, level, step, reason, created_at) VALUES (?,?,?,?,?)",
+                    (norm, level, st, rs, datetime.now().isoformat(timespec="seconds")))
+            con.commit()
+        finally:
+            con.close()
+
+
+def is_failed_address(address: str):
+    """候选是否命中失败档案。返回 (是否跳过, 原因)。
+    规则：精确级命中任何候选都跳过；楼栋级只跳过"无房号"候选
+    （带 Ste/Suite 的新候选不受楼栋失败牵连——不杀错）。"""
+    exact = normalize_precise(address)
+    con = _con()
+    try:
+        row = con.execute("SELECT reason, step FROM failed_addresses"
+                          " WHERE address_norm=? AND level='exact'", (exact,)).fetchone()
+        if row:
+            return True, row["reason"] or row["step"] or "此前验证失败"
+        if not addrutil.unit_key(address):
+            row = con.execute("SELECT reason, step FROM failed_addresses"
+                              " WHERE address_norm=? AND level='building'",
+                              (normalize(address),)).fetchone()
+            if row:
+                return True, row["reason"] or row["step"] or "此前验证失败"
+        return False, ""
+    finally:
+        con.close()
+
+
+def _con() -> sqlite3.Connection:
+    con = sqlite3.connect(config.DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.create_function("has_direct_contact", 3, has_direct_contact, deterministic=True)
+    return con
+
+
+_SEQ_COL = {"通过": "seq_pass", "不通过": "seq_fail", "待人工": "seq_manual"}
+
+
+def _renumber_list(con: sqlite3.Connection, conclusion: str) -> None:
+    """把某结论列表内的固定显示 ID 重排为连续 1..N（调用方须持锁且在事务内）。"""
+    col = _SEQ_COL.get(conclusion)
+    if not col:
+        return
+    con.execute(f"UPDATE records SET {col}=NULL WHERE conclusion!=?", (conclusion,))
+    rows = con.execute(
+        f"SELECT id FROM records WHERE conclusion=? ORDER BY id", (conclusion,)
+    ).fetchall()
+    for new, row in enumerate(rows, 1):
+        con.execute(f"UPDATE records SET {col}=? WHERE id=?", (new, row["id"]))
+
+
+def _assign_list_seq(con: sqlite3.Connection, record_id: int, conclusion: str) -> None:
+    """把一条记录编入某结论列表：取该列表当前最大固定ID+1（新增记录用）。"""
+    col = _SEQ_COL.get(conclusion)
+    if not col:
+        return
+    con.execute(f"UPDATE records SET {col}=NULL WHERE id=?", (record_id,))
+    mx = con.execute(f"SELECT MAX({col}) FROM records WHERE conclusion=?",
+                     (conclusion,)).fetchone()[0] or 0
+    con.execute(f"UPDATE records SET {col}=? WHERE id=?", (mx + 1, record_id))
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """轻量迁移：只加列，不动既有数据（线上 app.db 已存在，不能靠建表语句）。"""
+    cols = {r["name"] for r in con.execute("PRAGMA table_info(records)")}
+    if "source" not in cols:
+        con.execute("ALTER TABLE records ADD COLUMN source TEXT DEFAULT ''")
+    for col, default in (("price_check", ""), ("price_history", "[]"), ("quality", "{}")):
+        if col not in cols:
+            con.execute(f"ALTER TABLE records ADD COLUMN {col} TEXT NOT NULL DEFAULT '{default}'")
+    # 三套独立显示 ID（通过/不通过/待人工各自从1编号、删除递补、平时固定不漂移）
+    for col in _SEQ_COL.values():
+        if col not in cols:
+            con.execute(f"ALTER TABLE records ADD COLUMN {col} INTEGER")
+    # normalize 规则升级后把存量 address_norm 重新归一（以旧 norm 为源，
+    # 不用展示地址，保住 Smarty 缓存 key 的原始挂牌地址语义）。
+    # 2026-12-03：裸房号（"Ave 102" / "Highway 1st"）不再残留。
+    for row in con.execute("SELECT id, address_norm FROM records").fetchall():
+        new_norm = normalize(row["address_norm"] or "")
+        if new_norm and new_norm != row["address_norm"]:
+            con.execute("UPDATE records SET address_norm=? WHERE id=?",
+                        (new_norm, row["id"]))
+    # 清理历史残留：结论是"待人工"但没有任何证据（无备注、无截图、非流水线记录）
+    # 的行——多为任务中断/异常时留下的半成品，人工无从看起，统一改为不通过。
+    # 流水线记录有 source 标记且转人工时必带 notes，不会被误伤。
+    con.execute(
+        """UPDATE records SET conclusion='不通过',
+               notes='历史残留：核查未完成，无人工可看的信息，自动清理'
+           WHERE conclusion='待人工' AND notes='' AND screenshots='[]'
+             AND IFNULL(source,'')=''"""
+    )
+    # 仅恢复未结束的流水线记录，不从历史结论或备注推断重试资格。
+    _finish_interrupted(con)
+    # 流水线半成品：任务中断时还没跑到判定步骤（无备注/无截图/步骤2都没到），
+    # 挂着"待人工"却没有任何可看的信息，同样自动清理。
+    con.execute(
+        """UPDATE records SET conclusion='不通过',
+               notes='历史残留：核查未完成（任务中断），自动清理'
+           WHERE conclusion='待人工' AND notes='' AND screenshots='[]'
+             AND step2='' AND IFNULL(source,'')!=''"""
+    )
+    # 启动时不要按物理 ID 重新洗牌。只有旧库缺号、重号或断号才需要补排。
+    for conclusion, col in _SEQ_COL.items():
+        n, distinct, first, last = con.execute(
+            f"SELECT COUNT(*), COUNT(DISTINCT {col}), MIN({col}), MAX({col}) "
+            "FROM records WHERE conclusion=?", (conclusion,)).fetchone()
+        if n and (distinct != n or first != 1 or last != n):
+            _renumber_list(con, conclusion)
+
+
+def init_db() -> None:
+    with _lock:
+        con = _con()
+        try:
+            con.executescript(_SCHEMA)
+            _migrate(con)
+            con.commit()
+        finally:
+            con.close()
+
+
+def _finish_interrupted(con, record_id=None, note="任务结束，该地址未完成核查") -> int:
+    sql = """UPDATE records SET conclusion='待重试', notes=?
+             WHERE conclusion='核查中' AND IFNULL(source,'')!=''"""
+    if record_id is not None:
+        return con.execute(sql + " AND id=?", (note, record_id)).rowcount
+    return con.execute(sql, (note,)).rowcount
+
+
+def flush_running_records(record_id=None, note="任务结束，该地址未完成核查") -> int:
+    """仅标记仍在核查的流水线记录，保留已经完成的判定。"""
+    with _lock:
+        con = _con()
+        try:
+            count = _finish_interrupted(con, record_id, note)
+            con.commit()
+            return count
+        finally:
+            con.close()
+
+
+def _quality_dict(raw) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _quality_json(value) -> str:
+    if value is not None and not isinstance(value, dict):
+        raise TypeError("quality must be a dictionary")
+    return json.dumps(value or {}, ensure_ascii=False, allow_nan=False)
+
+
+def _qualified_address(address: str, quality: dict) -> str:
+    """仅当挂牌地址与已选套间一致时，才允许用该套间补充其他来源。"""
+    unit = str(quality.get("unit") or "").strip().casefold()
+    if not unit:
+        return address
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", unit):
+        return ""
+    if addrutil.without_unit(address) != address.strip(" ,"):
+        return address if unit == addrutil.unit_key(address) else ""
+    return f"{address}, Suite {unit}"
+
+
+def matching_listing_records(address: str, source: str, *, exclude_id=0, limit=10) -> list[dict]:
+    """只读查询同一套间的其他来源，拒绝无房号、地址不完整和正在核查的记录。"""
+    number = re.match(r"^\s*(\d+)", address or "")
+    if not number or not source or not addrutil.unit_key(address) or limit <= 0:
+        return []
+    con = _con()
+    try:
+        # 显示地址可能经 USPS 更正，历史 address_norm 不保证与当前地址一致。
+        rows = con.execute(
+            """SELECT * FROM records WHERE id!=? AND source!='' AND lower(source)!=lower(?)
+               AND conclusion!='核查中' AND ltrim(address) LIKE ? ORDER BY created_at DESC, id DESC""",
+            (exclude_id, source, number[1] + "%"))
+        matches = []
+        for row in rows:
+            other = _qualified_address(row["address"], _quality_dict(row["quality"]))
+            if addrutil.same_listing(address, other):
+                matches.append(_row_to_dict(row))
+                if len(matches) >= limit:
+                    break
+        return matches
+    finally:
+        con.close()
+
+
+def _find_existing_record_id(con: sqlite3.Connection, address: str,
+                             listing_url: str = "", exclude_id: int = 0) -> int:
+    """同一链接可展示同栋的多个套间，不能凭链接吞掉另一条明确的挂牌。"""
+    norm = normalize(address)
+    unit = addrutil.unit_key(address)
+    if norm:
+        rows = con.execute(
+            "SELECT id,address,quality FROM records WHERE address_norm IN (?,?) AND id!=?",
+            (norm, normalize(addrutil.without_unit(address)), exclude_id))
+        for row in rows:
+            # 无房号的旧卡片仍可按原楼栋地址重试；有明确房号的候选须核对已选套间。
+            other = (_qualified_address(row["address"], _quality_dict(row["quality"]))
+                     if unit else row["address"])
+            if unit != addrutil.unit_key(other):
+                continue
+            if unit and addrutil.listing_parts(address) and addrutil.listing_parts(other):
+                if not addrutil.same_listing(other, address):
+                    continue
+            return int(row["id"])
+    url = canonical_listing_url(listing_url)
+    if not url:
+        return 0
+    for row in con.execute("SELECT id,address,quality,listing_url FROM records WHERE id!=? AND "
+                           "instr(lower(listing_url),?)>0", (exclude_id, url)):
+        if canonical_listing_url(row["listing_url"]) != url:
+            continue
+        other_unit = addrutil.unit_key(_qualified_address(row["address"], _quality_dict(row["quality"])))
+        if not (unit and other_unit and unit != other_unit):
+            return int(row["id"])
+    return 0
+
+
+# 旧记录没有结构化的筛选条件。只认流水线步骤一产生的价格淘汰文案。
+_OLD_RANGE = re.compile(r"要求\s*\$([\d,]+)\s*[-–—]\s*\$([\d,]+)\s*/月")
+_OLD_LIMIT = re.compile(r"(?:要求\s*≤|是否\s*≤|也已超)\s*\$([\d,]+)\s*/月")
+_UNKNOWN_PRICE = re.compile(
+    r"^(?:全部 \d+ 个套间均未报价|价格面议/未披露|价格无法换算成月租|套间无有效报价或无法换算成月租|"
+    r"单价栏数据异常|套间单价异常|套间报价单位、范围或面积无法核实|报价单位、范围或对应面积无法确认|"
+    r"预算内套间缺少有效面积|详情页被反爬拦截，(?:价格字段缺失|整栋折算))")
+
+
+def _can_retry_price(row, budget) -> bool:
+    if not budget or not row["source"] or row["reviewed"]:
+        return False
+    check = json.loads(row["price_check"] or "{}")
+    if check.get("manual"):
+        return False
+    if row["conclusion"] == "待重试":
+        return True
+    if (row["conclusion"] not in ("不通过", "待核查")
+            or any(row[k] for k in ("step2", "step3", "step4"))):
+        return False
+    low, high = budget
+    if check:
+        if check.get("pending"):
+            return (row["notes"] or "").startswith(("任务结束，该地址未完成核查", "处理异常：",
+                                                    "历史残留：核查未完成", "任务中止/异常，未完成验证",
+                                                    "采用套间 "))
+        if check["budget"] == [low, high]:
+            return False
+        # 价格缺失时，预算变化后允许重新采集。确知报价时只复查新范围能覆盖的房源。
+        return not check["monthly"] or any(low <= m <= high for m in check["monthly"])
+    note = row["notes"] or ""
+    match = _OLD_RANGE.search(note)
+    if match:
+        old_low, old_high = (int(n.replace(",", "")) for n in match.groups())
+    else:
+        limit = _OLD_LIMIT.search(note)
+        old_low, old_high = None, int(limit[1].replace(",", "")) if limit else None
+    if _UNKNOWN_PRICE.match(note):
+        # 老版本有时连上限也没保存。允许首轮补采，之后按结构化预算去重。
+        return old_high is None or high != old_high or (old_low is not None and low != old_low)
+    if not note.startswith(("所有套间均超预算", "已报价套间均不在预算内", "价格超区间")):
+        return False
+    if old_high is not None:
+        return high > old_high or (old_low is not None and low < old_low)
+    return False
+
+
+def _can_claim_price(con, rid, address, listing_url, budget) -> bool:
+    """同链接仍须核实楼栋，且地址与链接不能分别指向两条记录。"""
+    row = con.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
+    if not row or not _can_retry_price(row, budget):
+        return False
+    other = (_qualified_address(row["address"], _quality_dict(row["quality"]))
+             if addrutil.unit_key(address) else row["address"])
+    if addrutil.unit_key(other) != addrutil.unit_key(address):
+        return False
+    # 与流水线核对详情地址的规则一致，允许卡片多写街区，拒绝邮编或路号冲突。
+    from .steps import crexi
+    if addrutil.unit_key(address):
+        if not addrutil.same_listing(other, address) and (
+                normalize_precise(other) != normalize_precise(address)):
+            return False
+    elif crexi._building_parts(row["address"]) and crexi._building_parts(address):
+        if not crexi.same_building(row["address"], address):
+            return False
+    elif row["address_norm"] != normalize(address):
+        return False
+    if _find_existing_record_id(con, address, listing_url, exclude_id=rid):
+        return False
+    return True
+
+
+def _claim_price_retry(con, rid: int, d: dict) -> int:
+    """在同一个写事务内保存完整旧快照并复用 ID。其他工人只会看到核查中。"""
+    old = dict(con.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone())
+    old["quality"] = _quality_dict(old["quality"])
+    history = json.loads(old.pop("price_history") or "[]")
+    history.append(old)
+    con.execute(
+        """UPDATE records SET created_at=?,address=?,address_norm=?,listing_url=?,source=?,
+           price=?,area=?,agent=?,phone=?,email=?,step1=?,step2='',step3='',step4='',
+           conclusion='核查中',notes='',reviewed=0,screenshots='[]',price_check='{"pending":true}',price_history=?,quality=?
+           WHERE id=?""",
+        (datetime.now().isoformat(timespec="seconds"), d["address"], _record_norm(d["address"]),
+         d.get("listing_url", ""), d.get("source", ""), d.get("price", ""), d.get("area", ""),
+         d.get("agent", ""), d.get("phone", ""), d.get("email", ""), d.get("step1", ""),
+         json.dumps(history, ensure_ascii=False), _quality_json(d.get("quality")), rid))
+    _renumber_list(con, old["conclusion"])
+    return rid
+
+
+def city_listing_addresses(city: str, budget=None) -> list:
+    """不读取截图和联系信息。核价任务另外标明可重查的旧地址。"""
+    con = _con()
+    try:
+        if budget:
+            rows = con.execute(
+                "SELECT address,source,conclusion,reviewed,step2,step3,step4,price_check,notes FROM records "
+                "WHERE instr(lower(address),lower(?))>0", (city,))
+            entries = [(r["address"], r["source"], _can_retry_price(r, budget)) for r in rows]
+            entries.extend((r[0], "", False) for r in con.execute(
+                "SELECT raw FROM known_addresses WHERE instr(lower(raw),lower(?))>0", (city,)))
+            return entries
+        return con.execute(
+            "SELECT address, source FROM records WHERE instr(lower(address), lower(?)) > 0 "
+            "UNION ALL SELECT raw, '' FROM known_addresses WHERE instr(lower(raw), lower(?)) > 0",
+            (city, city)).fetchall()
+    finally:
+        con.close()
+
+
+def has_record_for_address(address: str, listing_url: str = "",
+                           exclude_id: int = 0, *, budget=None, previous_address="") -> bool:
+    """默认任何结论都去重。采集任务明确传入预算时，允许单独重查价格淘汰项。
+
+    为什么必须有这道闸：收录表只在「通过」时写入，待人工/不通过/核查中的
+    记录不进收录表——手动重贴链接或任务重跑时，同一地址会再次走全流程
+    重复入库（2026-12-01 用户实证：导出表同一地址出现两行）。records 表
+    先按楼栋和明确的套间号查重，链接变体也兼容，但不合并不同明确套间。
+    """
+    con = _con()
+    try:
+        rid = _find_existing_record_id(con, previous_address or address, listing_url, exclude_id)
+        if not rid:
+            return bool(previous_address)
+        return not (budget and _can_claim_price(con, rid, address, listing_url, budget))
+    finally:
+        con.close()
+
+
+def insert_record(d: dict, *, budget=None, previous_address="", attempted_ids=None) -> int:
+    """插入或原子领取复核。持锁登记本任务已处理的 ID，避免重复调用付费接口。"""
+    addr = d.get("address", "")
+    quality = d.get("quality")
+    identity = (_qualified_address(addr, quality) or addr) if isinstance(quality, dict) else addr
+    # 新记录默认"核查中"：流水线跑到判定步骤才会写终局结论。
+    # 不再把"待人工"当默认值——否则任务运行中/中断时，半成品记录全堆进人工队列。
+    conclusion = d.get("conclusion", "核查中")
+    with _lock:
+        con = _con()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            url = d.get("listing_url", "")
+            rid = _find_existing_record_id(con, previous_address or identity, url)
+            if previous_address or rid:
+                if attempted_ids is not None and rid in attempted_ids:
+                    return 0
+                if not budget or conclusion != "核查中" or not _can_claim_price(con, rid, identity, url, budget):
+                    return 0
+                old_addr = con.execute("SELECT address FROM records WHERE id=?", (rid,)).fetchone()[0]
+                for key in {addr, old_addr}:
+                    if is_known_address(key) or is_failed_address(key)[0]:
+                        return 0
+                _claim_price_retry(con, rid, d)
+                con.commit()
+                if attempted_ids is not None:
+                    attempted_ids.add(rid)
+                return rid
+            cur = con.execute(
+                """INSERT INTO records (created_at, address, address_norm, price, agent,
+                     phone, email, listing_url, step1, screenshots, area, source, conclusion, quality)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    datetime.now().isoformat(timespec="seconds"),
+                    addr, _record_norm(addr),
+                    d.get("price", ""), d.get("agent", ""), d.get("phone", ""),
+                    d.get("email", ""), d.get("listing_url", ""),
+                    d.get("step1", ""), json.dumps(d.get("screenshots") or [], ensure_ascii=False),
+                    d.get("area", ""), d.get("source", ""), conclusion, _quality_json(d.get("quality")),
+                ),
+            )
+            new_id = int(cur.lastrowid)
+            # 新记录入列即分配所属列表的固定显示 ID（末尾号+1）
+            _assign_list_seq(con, new_id, conclusion)
+            con.commit()
+            if attempted_ids is not None:
+                attempted_ids.add(new_id)
+            return new_id
+        finally:
+            con.close()
+
+
+def update_record(record_id: int, *, price_check=None, **fields) -> None:
+    old = get_record(record_id)
+    old_conclusion = (old or {}).get("conclusion") or ""
+    cols, vals = [], []
+    if (price_check is None and old_conclusion in ("不通过", "待核查", "待重试")
+            and (old.get("price_check") or old["notes"])
+            and any(k in fields and fields[k] != old[k] for k in
+                    ("address", "listing_url", "price", "area", "notes", "conclusion", "reviewed",
+                     "step2", "step3", "step4"))):
+        # 人工修改过的淘汰决定优先，不能让旧预算标记再次覆盖。
+        price_check = {"manual": True}
+    if price_check is not None:
+        cols.append("price_check")
+        vals.append(json.dumps(price_check))
+    for k, v in fields.items():
+        if k not in _UPDATABLE:
+            continue
+        if k == "screenshots":
+            v = json.dumps(v or [], ensure_ascii=False)
+        if k == "quality":
+            v = _quality_json(v)
+        if k == "address" and v:
+            cols.append("address_norm")
+            vals.append(_record_norm(v))
+        cols.append(k)
+        vals.append(v)
+    if not cols:
+        return
+    with _lock:
+        con = _con()
+        try:
+            con.execute(f"UPDATE records SET {', '.join(f'{c}=?' for c in cols)} WHERE id=?",
+                        (*vals, record_id))
+            con.commit()
+        finally:
+            con.close()
+    # 结论变化时维护三套固定 ID：新列表分配末尾号，旧列表重排递补
+    new_conclusion = str(fields.get("conclusion") or "")
+    if new_conclusion and new_conclusion != old_conclusion and (new_conclusion in _SEQ_COL or old_conclusion in _SEQ_COL):
+        with _lock:
+            con = _con()
+            try:
+                _assign_list_seq(con, record_id, new_conclusion)
+                if old_conclusion in _SEQ_COL:
+                    _renumber_list(con, old_conclusion)
+                con.commit()
+            finally:
+                con.close()
+
+
+def set_record_display_address(record_id: int, address: str) -> None:
+    """只改 records.address（列表/导出显示的 USPS 标准地址），不动 address_norm。
+
+    address_norm 是楼栋级去重和 Smarty 缓存的 key，必须继续指向原始挂牌地址，
+    否则换成标准地址后会再次调用 Smarty、也会破坏既有去重结果。
+    """
+    if not address:
+        return
+    with _lock:
+        con = _con()
+        try:
+            con.execute("UPDATE records SET address=? WHERE id=?", (address, record_id))
+            con.commit()
+        finally:
+            con.close()
+
+
+def _row_to_dict(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    d["quality"] = _quality_dict(d.get("quality"))
+    d["price_history"] = json.loads(d.get("price_history") or "[]")
+    d["retry34"] = bool(d.get("conclusion") == "待重试" and d.get("reviewed")
+                        and json.loads(d.get("price_check") or "{}").get("retry34"))
+    try:
+        d["screenshots"] = json.loads(d.get("screenshots") or "[]")
+    except Exception:
+        d["screenshots"] = []
+    return d
+
+
+def records_stats(keyword: str = "", source: str = "", date: str = "", direct_only: bool = False) -> dict:
+    """记录计数（给页面顶部的统计条用）。
+
+    故意不吃 conclusion 过滤：点了「通过」之后其它数字仍要显示真实值，
+    否则每点一次筛选，别的分类全变 0，看不出总量。keyword/source/date 跟着变。
+    """
+    conds, args = [], []
+    if direct_only:
+        conds.append("has_direct_contact(agent, phone, email)")
+    if source:
+        conds.append("source=?")
+        args.append(source.strip().lower())
+    if date:
+        conds.append("substr(created_at,1,10)=?")
+        args.append(date)
+    if keyword:
+        like = f"%{keyword}%"
+        conds.append("(address LIKE ? OR agent LIKE ? OR phone LIKE ? OR email LIKE ?"
+                     " OR listing_url LIKE ? OR notes LIKE ?)")
+        args += [like] * 6
+    where = (" WHERE " + " AND ".join(conds)) if conds else ""
+    con = _con()
+    try:
+        out = {"通过": 0, "不通过": 0, "待人工": 0, "待重试": 0, "待核查": 0, "核查中": 0}
+        for k, n in con.execute(
+                "SELECT conclusion, COUNT(*) FROM records" + where + " GROUP BY conclusion",
+                args).fetchall():
+            out[k or "其他"] = n
+        out["total"] = sum(out.values())
+        out["reviewed"] = con.execute(
+            "SELECT COUNT(*) FROM records" + where
+            + (" AND " if where else " WHERE ") + "reviewed=1", args).fetchone()[0]
+        return out
+    finally:
+        con.close()
+
+
+def list_records(conclusion: str = "", keyword: str = "",
+                 source: str = "", date: str = "", direct_only: bool = False) -> list[dict]:
+    """核查记录列表（倒序）。conclusion 精确过滤；keyword 模糊匹配地址/中介/电话/邮箱/网址；
+    source 按步骤1 数据源过滤（loopnet / crexi，两条线分开查看）；
+    date 为 YYYY-MM-DD，只返回当天创建的记录（按日期导出用）。
+
+    返回的每条记录带 seq：所属结论列表的固定显示 ID（存库，1..N 连续）。
+    通过/不通过/待人工各自独立编号；删除时该列表重排递补；平时切筛选/刷新不漂移。
+    "全部结论"视图用物理 id 在全部记录中的时间正序序号（仅展示用，不用于选择）。
+    """
+    sql, args = "SELECT * FROM records", []
+    conds = []
+    if direct_only:
+        conds.append("has_direct_contact(agent, phone, email)")
+    if conclusion:
+        conds.append("conclusion=?")
+        args.append(conclusion)
+    if source:
+        conds.append("source=?")
+        args.append(source.strip().lower())
+    if date:
+        conds.append("substr(created_at,1,10)=?")
+        args.append(date)
+    if keyword:
+        like = f"%{keyword}%"
+        conds.append("(address LIKE ? OR agent LIKE ? OR phone LIKE ? OR email LIKE ?"
+                     " OR listing_url LIKE ? OR notes LIKE ?)")
+        args += [like] * 6
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
+    con = _con()
+    try:
+        rows = con.execute(sql + " ORDER BY id DESC", args).fetchall()
+        out = [_row_to_dict(r) for r in rows]
+        if conclusion:
+            # 有明确结论范围：直接用存库的固定显示 ID
+            for d in out:
+                d["seq"] = d.get(_SEQ_COL.get(conclusion, "")) or d["id"]
+        else:
+            # 全部记录视图：物理 id 时间正序序号（仅展示）
+            n = len(out)
+            for i, d in enumerate(out):
+                d["seq"] = n - i
+        return out
+    finally:
+        con.close()
+
+
+def record_dates(source: str = "", keyword: str = "", direct_only: bool = False) -> list[dict]:
+    """有记录的日期清单（倒序）+ 每天条数，给记录页的日期筛选下拉。"""
+    conds, args = [], []
+    if direct_only:
+        conds.append("has_direct_contact(agent, phone, email)")
+    if source:
+        conds.append("source=?")
+        args.append(source.strip().lower())
+    if keyword:
+        like = f"%{keyword}%"
+        conds.append("(address LIKE ? OR agent LIKE ? OR phone LIKE ? OR email LIKE ?"
+                     " OR listing_url LIKE ? OR notes LIKE ?)")
+        args += [like] * 6
+    where = " WHERE " + " AND ".join(conds) if conds else ""
+    con = _con()
+    try:
+        rows = con.execute(
+            "SELECT substr(created_at,1,10) AS date, COUNT(*) AS n"
+            " FROM records" + where + " GROUP BY date ORDER BY date DESC", args).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def resolve_record_ids(seq_expr: str, conclusion: str = "") -> list[int]:
+    """把用户输入的显示 ID 表达式解析成物理主键 id 列表。
+
+    显示 ID 是存库的固定编号：通过/不通过/待人工三套独立（seq_pass/seq_fail/
+    seq_manual），删除才递补、平时不漂移。conclusion 为空时按"全部记录"的
+    时间正序序号解析（仅兼容旧行为，前端固定传 conclusion）。
+    """
+    seqs = parse_id_expression(seq_expr)
+    if not seqs:
+        return []
+    con = _con()
+    try:
+        col = _SEQ_COL.get(conclusion)
+        if col:
+            marks = ",".join("?" * len(seqs))
+            rows = con.execute(
+                f"SELECT id, {col} AS s FROM records WHERE conclusion=?"
+                f" AND {col} IN ({marks})", (conclusion, *seqs)).fetchall()
+            id_by_seq = {r["s"]: r["id"] for r in rows}
+        elif conclusion:
+            # 与 list_records 一致，临时状态展示物理 ID，不能套用全部列表的序号。
+            rows = con.execute("SELECT id FROM records WHERE conclusion=?", (conclusion,))
+            id_by_seq = {r["id"]: r["id"] for r in rows}
+        else:
+            rows = con.execute("SELECT id FROM records ORDER BY id").fetchall()
+            id_by_seq = {i: r["id"] for i, r in enumerate(rows, 1)}
+        return [id_by_seq[s] for s in seqs if s in id_by_seq]
+    finally:
+        con.close()
+
+
+def records_by_ids(ids):
+    """按本次任务的物理主键读回图片和核查结果，兼容 SQLite 参数数量限制。"""
+    con = _con()
+    rows = {}
+    try:
+        for start in range(0, len(ids), 500):
+            group = ids[start:start + 500]
+            marks = ",".join("?" for _ in group)
+            for row in con.execute(f"SELECT * FROM records WHERE id IN ({marks})", group):
+                rows[row["id"]] = _row_to_dict(row)
+        return rows
+    finally:
+        con.close()
+
+
+def get_record(record_id: int):
+    con = _con()
+    try:
+        row = con.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
+        return _row_to_dict(row) if row else None
+    finally:
+        con.close()
+
+
+def delete_record(record_id: int) -> bool:
+    """删除单条记录；和批量删除一样，删除后把剩余 ID 连续递补。"""
+    return delete_records([record_id]) > 0
+
+
+def delete_records(ids: list) -> int:
+    """按 id 批量删除核查记录（记录页「删除选中」用）。返回实际删除条数。
+
+    删除和 ID 递补在同一个事务/同一把锁里完成：大 ID 往小 ID 补，
+    剩余记录始终保持 1..N 连续，下一条新增记录从 N+1 开始。
+    """
+    raw_ids = ids or []
+    ids, seen = [], set()
+    for item in raw_ids:
+        s = str(item).strip()
+        if s.isdigit():
+            v = int(s)
+            if v > 0 and v not in seen:
+                seen.add(v)
+                ids.append(v)
+    if not ids:
+        return 0
+    marks = ",".join("?" * len(ids))
+    with _lock:
+        con = _con()
+        try:
+            # 先记住被删记录所属的结论列表，删完后各自重排递补
+            affected = [r[0] for r in con.execute(
+                f"SELECT DISTINCT conclusion FROM records WHERE id IN ({marks})",
+                ids).fetchall()]
+            cur = con.execute(f"DELETE FROM records WHERE id IN ({marks})", ids)
+            deleted = cur.rowcount
+            if deleted:
+                _compact_record_ids(con)
+                for conclusion in affected:
+                    _renumber_list(con, conclusion)
+            con.commit()
+            return deleted
+        finally:
+            con.close()
+
+
+# ---------- 已检查页记忆（同一搜索条件不重复翻同一页） ----------
+
+def page_key(city: str, state: str, price_min: int, price_max: int,
+             source: str = "loopnet") -> str:
+    """翻页记忆按「数据源」隔离：LoopNet 与 Crexi 的总页数/页码互不相干。"""
+    src = str(source or "loopnet").strip().lower()
+    return (f"{src}|{str(city).strip().lower()}|{str(state).strip().lower()}"
+            f"|{int(price_min)}-{int(price_max)}")
+
+
+def page_seen_set(key: str) -> set:
+    """该搜索条件下已经翻过的页码（跨任务持久化）。"""
+    con = _con()
+    try:
+        rows = con.execute("SELECT page FROM searched_pages WHERE search_key=?", (key,)).fetchall()
+        return {r[0] for r in rows}
+    finally:
+        con.close()
+
+
+def page_mark(key: str, page_no: int) -> None:
+    with _lock:
+        con = _con()
+        try:
+            con.execute(
+                "INSERT OR REPLACE INTO searched_pages (search_key, page, visited_at) VALUES (?,?,?)",
+                (key, int(page_no), datetime.now().isoformat(timespec="seconds")))
+            con.commit()
+        finally:
+            con.close()
+
+
+def mark_completed_pages(pages):
+    """多源并行时整批提交断点，避免跨源同址证据只记住了其中一页。"""
+    with _lock:
+        con = _con()
+        try:
+            now = datetime.now().isoformat(timespec="seconds")
+            con.executemany("INSERT OR REPLACE INTO searched_pages (search_key, page, visited_at)"
+                            " VALUES (?,?,?)", [(key, int(number), now) for key, number in pages])
+            con.commit()
+        finally:
+            con.close()
+
+
+def page_reset(key: str) -> int:
+    """把该条件的翻页记录清空（所有页都查过时重置一轮）。"""
+    with _lock:
+        con = _con()
+        try:
+            cur = con.execute("DELETE FROM searched_pages WHERE search_key=?", (key,))
+            con.commit()
+            return cur.rowcount
+        finally:
+            con.close()
+
+
+# ---------- 真实末页探测结果（列表页条数估值靠不住，实测一次就记住） ----------
+
+def page_limit_get(key: str, max_age_days: int = 7) -> int:
+    """该搜索条件实测的末页页码；超过 max_age_days 视为过期（房源会增减）→ 返回 0。"""
+    con = _con()
+    try:
+        row = con.execute(
+            "SELECT total_pages, checked_at FROM page_limits WHERE search_key=?", (key,)).fetchone()
+    finally:
+        con.close()
+    if not row:
+        return 0
+    try:
+        age = (datetime.now() - datetime.fromisoformat(row[1])).total_seconds() / 86400
+    except Exception:
+        return 0
+    return int(row[0]) if age <= max_age_days else 0
+
+
+def page_limit_set(key: str, total_pages: int) -> None:
+    with _lock:
+        con = _con()
+        try:
+            con.execute(
+                "INSERT OR REPLACE INTO page_limits (search_key, total_pages, checked_at) "
+                "VALUES (?,?,?)",
+                (key, int(total_pages), datetime.now().isoformat(timespec="seconds")))
+            con.commit()
+        finally:
+            con.close()
+
+
+# ---------- 历史清理 ----------
+
+def history_stats() -> dict:
+    """各历史表当前条数（给前端清空前确认用）。"""
+    con = _con()
+    try:
+        return {
+            "records": con.execute("SELECT COUNT(*) FROM records").fetchone()[0],
+            "failed": con.execute("SELECT COUNT(*) FROM failed_addresses").fetchone()[0],
+            "known": con.execute("SELECT COUNT(*) FROM known_addresses").fetchone()[0],
+            "smarty_cache": con.execute("SELECT COUNT(*) FROM smarty_cache").fetchone()[0],
+        }
+    finally:
+        con.close()
+
+
+def clear_history(include_known: bool = False, include_smarty_cache: bool = False) -> dict:
+    """清空历史查验痕迹：核查记录 + 失败档案（可选 收录地址表 / Smarty 缓存）。
+
+    失败档案不跟着清的话，历史淘汰过的地址仍会被快速跳过，随机抽页拿到
+    的候选依旧跑不动；收录表默认保留（那是已通过的成果），要一起清需显式传参。
+    """
+    with _lock:
+        con = _con()
+        try:
+            out = {
+                "records": con.execute("DELETE FROM records").rowcount,
+                "failed": con.execute("DELETE FROM failed_addresses").rowcount,
+                "searched_pages": con.execute("DELETE FROM searched_pages").rowcount,
+                "known": 0,
+                "smarty_cache": 0,
+            }
+            if include_known:
+                out["known"] = con.execute("DELETE FROM known_addresses").rowcount
+            if include_smarty_cache:
+                out["smarty_cache"] = con.execute("DELETE FROM smarty_cache").rowcount
+            # 记录自增 ID 归零，清空后重新从 #1 开始归档
+            con.execute("DELETE FROM sqlite_sequence WHERE name='records'")
+            con.commit()
+            return out
+        finally:
+            con.close()
+
+
+# ---------- 收录地址表 ----------
+
+def count_known() -> int:
+    con = _con()
+    try:
+        return con.execute("SELECT COUNT(*) FROM known_addresses").fetchone()[0]
+    finally:
+        con.close()
+
+
+def is_known_address(address: str) -> bool:
+    con = _con()
+    try:
+        row = con.execute("SELECT 1 FROM known_addresses WHERE address_norm=?",
+                          (normalize(address),)).fetchone()
+        return row is not None
+    finally:
+        con.close()
+
+
+def import_known_addresses(addresses, source: str = "") -> int:
+    """批量收录（source 参数保留兼容旧调用，如 'auto'/'manual'）。返回新增条数。"""
+    n = 0
+    with _lock:
+        con = _con()
+        try:
+            for raw in addresses:
+                raw = (raw or "").strip()
+                if not raw:
+                    continue
+                cur = con.execute(
+                    "INSERT OR IGNORE INTO known_addresses (address_norm, raw) VALUES (?,?)",
+                    (normalize(raw), raw))
+                n += cur.rowcount
+            con.commit()
+        finally:
+            con.close()
+    return n
+
+
+def remove_known_address(address: str) -> bool:
+    """从收录表移除单条（误收录/误通过时纠错用）。"""
+    with _lock:
+        con = _con()
+        try:
+            cur = con.execute("DELETE FROM known_addresses WHERE address_norm=?",
+                              (normalize(address),))
+            con.commit()
+            return cur.rowcount > 0
+        finally:
+            con.close()
+
+
+def remove_known_by_id(kid: int) -> bool:
+    """按 ID 从收录表移除单条。"""
+    with _lock:
+        con = _con()
+        try:
+            cur = con.execute("DELETE FROM known_addresses WHERE id=?", (int(kid),))
+            con.commit()
+            return cur.rowcount > 0
+        finally:
+            con.close()
+
+
+def remove_known_ids(ids) -> int:
+    """按 ID 批量移除。返回实际删除条数。"""
+    ids = [int(i) for i in (ids or []) if str(i).strip().lstrip("-").isdigit()]
+    if not ids:
+        return 0
+    with _lock:
+        con = _con()
+        try:
+            cur = con.execute(
+                "DELETE FROM known_addresses WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)
+            con.commit()
+            return cur.rowcount
+        finally:
+            con.close()
+
+
+def update_known_batch(items) -> dict:
+    """按 ID 批量修改地址。
+
+    items: [{"id": 1, "address": "新地址"}, ...]
+    先查重再更新（不依赖 IntegrityError，避免整批回滚），
+    返回 {"ok": 成功数, "duplicate": 与其他条目重复数, "notfound": ID 不存在数, "empty": 空地址数}。"""
+    ok = dup = notfound = empty = 0
+    rows = []
+    for it in (items or []):
+        try:
+            kid = int(it.get("id"))
+        except (TypeError, ValueError):
+            notfound += 1
+            continue
+        addr = (it.get("address") or "").strip()
+        if not addr:
+            empty += 1
+            continue
+        rows.append((kid, normalize(addr), addr))
+    if not rows:
+        return {"ok": 0, "duplicate": 0, "notfound": 0, "empty": empty}
+    with _lock:
+        con = _con()
+        try:
+            for kid, norm, addr in rows:
+                clash = con.execute(
+                    "SELECT 1 FROM known_addresses WHERE address_norm=? AND id<>?",
+                    (norm, kid)).fetchone()
+                if clash:
+                    dup += 1
+                    continue
+                cur = con.execute(
+                    "UPDATE known_addresses SET address_norm=?, raw=? WHERE id=?",
+                    (norm, addr, kid))
+                if cur.rowcount:
+                    ok += 1
+                else:
+                    notfound += 1
+            con.commit()
+        finally:
+            con.close()
+    return {"ok": ok, "duplicate": dup, "notfound": notfound, "empty": empty}
+
+
+def update_known_address(kid: int, new_address: str) -> str:
+    """按 ID 修改收录地址（同步重算归一化键）。
+
+    返回 "ok" / "notfound" / "duplicate" / "empty"。"""
+    new_address = (new_address or "").strip()
+    if not new_address:
+        return "empty"
+    with _lock:
+        con = _con()
+        try:
+            try:
+                cur = con.execute(
+                    "UPDATE known_addresses SET address_norm=?, raw=? WHERE id=?",
+                    (normalize(new_address), new_address, int(kid)))
+                con.commit()
+            except sqlite3.IntegrityError:
+                con.rollback()
+                return "duplicate"
+            return "ok" if cur.rowcount > 0 else "notfound"
+        finally:
+            con.close()
+
+
+def list_known() -> list[dict]:
+    con = _con()
+    try:
+        rows = con.execute("SELECT * FROM known_addresses ORDER BY id DESC").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+# ---------- Smarty 缓存与每日额度 ----------
+
+def smarty_cache_key(address: str) -> str:
+    """没有标准地址的失败结果也要隔离邮编，避免影响相同街道的其他投递区。"""
+    parts = addrutil.listing_parts(address)
+    zipcode = parts[3] if parts else ""
+    return f"zip:{zipcode}|{listing_key(address)}"
+
+
+def smarty_cache_get(address_norm: str):
+    con = _con()
+    try:
+        row = con.execute("SELECT status, standard FROM smarty_cache WHERE address_norm=?",
+                          (address_norm,)).fetchone()
+        if row and row["standard"]:
+            # 老缓存没有套间后缀。不能把旧套间的绿卡复用到新楼栋查询。
+            expected = address_norm.partition("|unit:")[2]
+            if expected != addrutil.unit_key(row["standard"]):
+                return None
+        return dict(row) if row else None
+    finally:
+        con.close()
+
+
+def smarty_cache_put(address_norm: str, status: str, standard: str = "") -> None:
+    with _lock:
+        con = _con()
+        try:
+            con.execute(
+                "INSERT OR REPLACE INTO smarty_cache (address_norm, status, standard, checked_at)"
+                " VALUES (?,?,?,?)",
+                (address_norm, status, standard, datetime.now().isoformat(timespec="seconds")))
+            con.commit()
+        finally:
+            con.close()
+
+
+def backfill_standard_addresses() -> dict:
+    """把 Smarty 绿卡里已保存的 USPS 标准地址回填到 records.address。
+
+    只处理最终结论为「通过」的核查记录，且只取 smarty_cache.status='pass'
+    且 standard 非空的记录，按 address_norm 对应；
+    故意不改 address_norm —— 它是楼栋级去重和 Smarty 缓存 key，必须继续指向原始挂牌地址。
+    可重复执行：已经一致的行会跳过。
+    """
+    with _lock:
+        con = _con()
+        try:
+            rows = []
+            for row in con.execute("SELECT id,address,quality FROM records WHERE conclusion='通过'"):
+                address = _qualified_address(row["address"], _quality_dict(row["quality"]))
+                if not address:
+                    continue
+                key = smarty_cache_key(address)
+                hit = con.execute("SELECT standard, status FROM smarty_cache WHERE address_norm IN (?,?) "
+                                  "ORDER BY address_norm=? DESC LIMIT 1", (key, listing_key(address), key)).fetchone()
+                if hit and hit["status"] != "pass":
+                    continue
+                if not hit or not hit["standard"] or hit["standard"] == row["address"]:
+                    continue
+                # 旧版缓存只有楼栋键，严禁将一个房号的绿卡回填到另一套间。
+                if (addrutil.unit_key(address) != addrutil.unit_key(hit["standard"])
+                        or not addrutil.same_building(address, hit["standard"])):
+                    continue
+                rows.append({**dict(row), "standard": hit["standard"]})
+            for row in rows:
+                con.execute("UPDATE records SET address=? WHERE id=?",
+                            (row["standard"], row["id"]))
+            con.commit()
+            return {
+                "updated": len(rows),
+                "samples": [{"id": r["id"], "from": r["address"], "to": r["standard"]}
+                            for r in rows[:5]],
+            }
+        finally:
+            con.close()
+
+
+def mined_get(address: str):
+    """取该楼栋已挖到的房号（跨任务缓存，避免反复消耗免费通道的调用次数）。
+    返回 (suites列表, note) 或 None。"""
+    con = _con()
+    try:
+        row = con.execute("SELECT suites, note FROM mined_suites WHERE address_norm=?",
+                          (normalize(address),)).fetchone()
+        if not row:
+            return None
+        try:
+            suites = json.loads(row["suites"])
+        except Exception:
+            suites = []
+        return list(suites or []), (row["note"] or "")
+    finally:
+        con.close()
+
+
+def mined_put(address: str, suites: list, note: str = "") -> None:
+    with _lock:
+        con = _con()
+        try:
+            con.execute(
+                "INSERT OR REPLACE INTO mined_suites (address_norm, suites, note, created_at)"
+                " VALUES (?,?,?,?)",
+                (normalize(address), json.dumps(suites, ensure_ascii=False), note,
+                 datetime.now().isoformat(timespec="seconds")))
+            con.commit()
+        finally:
+            con.close()
+
+
+def quota_today() -> int:
+    con = _con()
+    try:
+        row = con.execute("SELECT count FROM quota WHERE day=?", (date.today().isoformat(),)).fetchone()
+        return row[0] if row else 0
+    finally:
+        con.close()
+
+
+def quota_incr() -> int:
+    with _lock:
+        con = _con()
+        try:
+            con.execute(
+                "INSERT INTO quota (day, count) VALUES (?,1)"
+                " ON CONFLICT(day) DO UPDATE SET count=count+1",
+                (date.today().isoformat(),))
+            con.commit()
+            return con.execute("SELECT count FROM quota WHERE day=?",
+                               (date.today().isoformat(),)).fetchone()[0]
+        finally:
+            con.close()
+
+
+init_db()

@@ -1,0 +1,465 @@
+"""通过经纪公司公开人员页核对具名联系人。不跟随任意链接，不提交表单。"""
+from concurrent.futures import Future, TimeoutError
+from html.parser import HTMLParser
+import re
+from threading import Lock
+import unicodedata
+from urllib.parse import urlsplit
+
+import httpx
+
+from ..addrutil import CITY_STATE_ZIP
+from .contact_quality import (_People, _phone_key, _read_public_profile, _site,
+                              has_direct_contact, identity, personal_name, sanitize_contact)
+
+
+# 仅可访问下列固定主机、人员目录及单个路径段。链接和姓名都不是联系方式的证据。
+_SITES = {
+    "CBRE": ("cbre.com", "/people/"),
+    "Newmark": ("nmrk.com", "/people/"),
+    "JLL": ("jll.com", "/en-us/people/bio-broker/"),
+    "Cushman & Wakefield": ("cushmanwakefield.com", "/en/united-states/people/"),
+    "Colliers": ("colliers.com", "/en/experts/"),
+    "LevRose": ("levrose.com", "/team"),
+    "Kidder Mathews": ("kidder.com", "/professionals/"),
+}
+_ALIASES = {
+    "cbre": "CBRE", "cbre inc": "CBRE", "cbre group": "CBRE",
+    "newmark": "Newmark", "newmark knight frank": "Newmark",
+    "jll": "JLL", "jones lang lasalle": "JLL", "jones lang lasalle americas": "JLL",
+    "cushman wakefield": "Cushman & Wakefield", "cushman and wakefield": "Cushman & Wakefield",
+    "colliers": "Colliers", "colliers international": "Colliers",
+    "kidder mathews": "Kidder Mathews",
+    "levrose real estate": "LevRose", "levrose commercial real estate": "LevRose", "levrose": "LevRose",
+}
+_CREDENTIALS = re.compile(r"(?i)(?:[, ]+\s*(?:SIOR|CCIM|CPM|MBA|MAI|LEED AP))+$")
+
+
+def _name(value):
+    return _CREDENTIALS.sub("", re.split(r"[（(]", str(value or ""))[0].strip())
+
+
+def _key(value):
+    return identity(_name(value))[0]
+
+
+def _company(value, city=""):
+    value = str(value or "").strip()
+    if re.search("[（(]", value):
+        if not city or not re.search(rf"(?i)[（(]{re.escape(city)}[）)]$", value):
+            return ""
+        value = re.split("[（(]", value)[0].strip()
+    # Crexi 有时同时列出办公室和总部，例如 "Newmark - Phoenix, Newmark"。
+    if city:
+        value = re.sub(rf"(?i)\s+(?:-\s*)?{re.escape(city)}(?=,|$)", "", value)
+    key = identity(value)[0]
+    if key in _ALIASES:
+        return _ALIASES[key]
+    parts = [_ALIASES.get(identity(s)[0]) for s in value.split(",")]
+    return parts[0] if parts and len(set(parts)) == 1 else ""
+
+
+def extract_brokerage(text, agent, source):
+    """只认联系人所属名片上相邻、已知的公司，不在整页搜索公司名。"""
+    lines = [s.strip() for s in (text or "").splitlines() if s.strip()]
+    name = _key(agent)
+    firms = set()
+    for i, line in enumerate(lines):
+        if not name or not line.casefold().startswith(_name(agent).casefold()):
+            continue
+        firm = ""
+        if source == "loopnet" and _key(line.split(",", 1)[0]) == _key(_name(agent).split(",", 1)[0]):
+            j = i - 1 if i and lines[i - 1] == "Power Broker" else i
+            if j >= 2 and lines[j - 2] in ("Leasing Team", "Leasing Agent"):
+                firm = lines[j - 1]
+        elif _key(line) == name and i + 2 < len(lines):
+            if (source == "cityfeet" and (_phone_key(lines[i + 1]) or lines[i + 1] == "Call")
+                    and lines[i + 3:i + 4] == ["First Name"]):
+                firm = lines[i + 2]
+            elif source in ("commercialcafe", "commercialsearch") and lines[i + 2] == "Contact Broker":
+                firm = lines[i + 1]
+        if firm:
+            firms.add(firm)
+    return firms.pop() if len(firms) == 1 else ""
+
+
+def _official_url(value):
+    """返回已核对主机、路径的原始 HTTPS 链接和公司。拒绝凭据、端口和编码路径。"""
+    if not isinstance(value, str) or not value or re.search(r"[\s\\%?#@]", value):
+        return "", ""
+    try:
+        u = urlsplit(value)
+    except ValueError:
+        return "", ""
+    for firm, (host, prefix) in _SITES.items():
+        if u.scheme != "https" or u.netloc.lower() not in (host, "www." + host):
+            continue
+        suffix = "" if firm == "LevRose" else r"[a-z0-9]+(?:[.-][a-z0-9]+){1,8}"
+        if len(u.path) < 180 and re.fullmatch(re.escape(prefix) + suffix + r"/?", u.path, re.I):
+            return firm, value
+    return "", ""
+
+
+def extract_broker_url(page, agent, listing_url):
+    """仅采信原挂牌页面中链接文字与当前姓名相同的唯一官网人员链接。"""
+    try:
+        site = _site(listing_url)
+        if not site or _site(page.url) != site or not _key(agent):
+            return ""
+        if urlsplit(page.url).path.rstrip("/") != urlsplit(listing_url).path.rstrip("/"):
+            return ""
+        links = page.evaluate("""() => [...document.querySelectorAll('a[href]')]
+            .filter(a => a.getClientRects().length && a.innerText.trim() &&
+                !a.closest('footer,nav,[hidden],[aria-hidden=true],[class*=similar],[class*=related]'))
+            .slice(0,400).map(a => [a.innerText.trim(), a.href])""")
+        urls = {_official_url(url)[1] for text, url in links if _key(text) == _key(agent)} - {""}
+        return urls.pop() if len(urls) == 1 else ""
+    except Exception:
+        return ""
+
+
+class BrokerCache:
+    """单次任务内按官网 URL 合并并发请求，失败结果也复用。"""
+    def __init__(self, limit=64):
+        self._lock = Lock()
+        self._pages = {}
+        self.limit = limit
+
+    def read(self, url):
+        if not _official_url(url)[0]:
+            return ""
+        with self._lock:
+            future = self._pages.get(url)
+            first = future is None
+            if first:
+                if len(self._pages) >= self.limit:
+                    return ""
+                future = self._pages[url] = Future()
+        if first:
+            result = ""
+            try:
+                result = _read_public_profile(url)
+            except (httpx.HTTPError, OSError, ValueError):
+                pass
+            finally:
+                future.set_result(result)
+        try:
+            return future.result(timeout=8)
+        except TimeoutError:
+            return ""
+
+
+class _PublicPage(HTMLParser):
+    """保留可见文本及其顺序；仅从具名区域采信电话或邮件，排除导航、脚本和隐藏区域。"""
+    _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+             "param", "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__()
+        self.rows, self.hidden = [], []
+        self.heading = ""
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if (self.hidden or tag in ("script", "style", "template", "footer", "nav", "noscript", "form")
+                or "hidden" in a or a.get("aria-hidden") == "true"
+                or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", a.get("style") or "", re.I)):
+            if tag not in self._VOID:
+                self.hidden.append(tag)
+            return
+        if tag in ("h1", "h2", "h3", "title"):
+            self.heading = tag
+            self.rows.append((tag, ""))
+        if tag == "a":
+            href = a.get("href") or ""
+            if href.lower().startswith(("tel:", "mailto:")):
+                self.rows.append(("link", href))
+
+    def handle_endtag(self, tag):
+        if self.hidden:
+            if self.hidden[-1] == tag:
+                self.hidden.pop()
+        elif self.heading == tag:
+            self.heading = ""
+
+    def handle_data(self, data):
+        value = " ".join(data.split())
+        if self.hidden or not value:
+            return
+        if self.heading and self.rows and self.rows[-1][0] == self.heading:
+            self.rows[-1] = (self.heading, (self.rows[-1][1] + " " + value).strip())
+        else:
+            self.rows.append(("text", value))
+
+
+def _region(lines, city, state):
+    # CBRE 的 Associated Office 和 JLL 的 “Phoenix | United States” 有不同排版。
+    for i, s in enumerate(lines):
+        line = s.strip()
+        match = re.fullmatch(rf"{re.escape(city)},?\s+([a-z]{{2}})(?:\s+\d{{5}}(?:-\d{{4}})?)?"
+                             r"(?:\s+United States)?", line, re.I)
+        if match:
+            return match[1].upper() == state
+        if line.casefold() == city.casefold():
+            following = lines[i + 1] if i + 1 < len(lines) else ""
+            if re.fullmatch(r"[A-Z]{2}(?: \d{5})?", following):
+                return following[:2] == state
+            return True
+        if re.fullmatch(rf"{re.escape(city)}\s*\|\s*United States", line, re.I):
+            return True
+    return False
+
+
+def _email_matches_person(email, name):
+    """仅校验已公开地址的署名，不能仅因同名、同姓或同公司就认领。"""
+    def letters(value):
+        return re.sub("[^a-z]", "", unicodedata.normalize("NFKD", value.casefold()))
+
+    words = _name(name).split()
+    if len(words) < 2:
+        return False
+    first, last = letters(words[0]), letters(words[-1])
+    if not first or not last:
+        return False
+    local = letters(email.partition("@")[0])
+    return local in {first + last, first[0] + last, first + last[0], last + first,
+                     letters(_name(name)), first + "".join(letters(w)[:1] for w in words[1:-1]) + last}
+
+
+def _channels(lines, domain, name):
+    phones, emails = {}, set()
+    for item in lines:
+        value = re.sub(r"^(?:Phone|Direct|Mobile|Email|P|E)[:\s]+\s*", "", item, flags=re.I)
+        row = {"phone": value, "email": value}
+        sanitize_contact(row)
+        email = row["email"].casefold()
+        if row["phone"]:
+            phones[_phone_key(row["phone"])] = row["phone"]
+        if email.endswith("@" + domain) and has_direct_contact(name, "", email):
+            # 人员区也可能列出助理或同组成员，不能只靠公司域名认领。
+            if not _email_matches_person(email, name):
+                return {}
+            emails.add(email)
+    if len(emails) > 1:
+        return {}
+    phone = next(iter(phones.values())) if len(phones) == 1 else ""
+    return {"phone": phone, "email": next(iter(emails), "")} if phone or emails else {}
+
+
+def _cushman_mobile(rows, heads, person, city, state):
+    """同名页首名片与下方履历共用 H1 时，要求 JSON-LD 的办公号码也匹配名片。"""
+    start = heads[0] + 1
+    end = heads[1] if len(heads) == 2 else start + 30
+    if len(heads) == 2:
+        # 第二段应是履历而非另一张同名名片。
+        for _, value in rows[end + 1:end + 14]:
+            if value.casefold() == "about":
+                break
+            if value in ("Office:", "Mobile:", "Local Office:") or value.startswith(("tel:", "mailto:")):
+                return ""
+    block = [v for _, v in rows[start:end]]
+    if "Local Office:" not in block or "Download VCard" not in block:
+        return ""
+    block = block[block.index("Local Office:") + 1:block.index("Download VCard")]
+    if not _region(block, city, state) or block.count("Office:") != 1 or block.count("Mobile:") != 1:
+        return ""
+    office, mobile = block.index("Office:"), block.index("Mobile:")
+    if (office >= mobile or not _phone_key(str(person.get("telephone") or ""))
+            or any("assistant" in s.casefold() for s in block)):
+        return ""
+
+    def number(values):
+        # 不跨标签查找，且 tel: 和可见号码同时存在时必须一致。
+        numbers = {}
+        for value in values:
+            phone = value.removeprefix("tel:")
+            key = _phone_key(phone)
+            if not key:
+                return ""
+            numbers[key] = phone
+        return next(iter(numbers.values())) if len(numbers) == 1 else ""
+
+    if _phone_key(number(block[office + 1:mobile])) != _phone_key(person["telephone"]):
+        return ""
+    return number(block[mobile + 1:])
+
+
+def _kidder_card(rows, head, person, name, city, state):
+    """官网人员页按 T（直线）、C（手机）、邮件排列，须与同一 Person 及办公室地址相符。"""
+    if not head or rows[head - 1][1].casefold() != f"{city}, {state}".casefold():
+        return {}
+    panel = [value for _, value in rows[head + 1:head + 21]]
+    if "Contact" not in panel[:3]:
+        return {}
+    panel = panel[panel.index("Contact") + 1:]
+    numbers = {}
+    while panel and panel[0] in ("T", "C"):
+        if len(panel) < 3 or panel[0] in numbers or not panel[1].startswith("tel:"):
+            return {}
+        label, link, visible = panel[:3]
+        if not _phone_key(visible) or _phone_key(link[4:]) != _phone_key(visible):
+            return {}
+        numbers[label] = visible
+        panel = panel[3:]
+    if (len(panel) < 3 or not panel[0].startswith("mailto:") or
+            not _region(panel[2:6], city, state)):
+        return {}
+    email = panel[1].lower()
+    if (email != panel[0][7:].lower() or email != str(person.get("email") or "").lower()
+            or not email.endswith("@kidder.com") or not _email_matches_person(email, name)
+            or not numbers.get("T") or _phone_key(numbers["T"]) != _phone_key(str(person.get("telephone") or ""))):
+        return {}
+    return _channels([numbers.get("C") or numbers["T"], email], "kidder.com", name)
+
+
+def _profile_parts(name):
+    return re.findall("[a-z0-9]+", unicodedata.normalize("NFKD", name).encode(
+        "ascii", "ignore").decode().lower().replace("'", ""))
+
+
+def _parse_page(html, firm, name, city, state, profile_url=""):
+    domain = _SITES[firm][0]
+    page = _PublicPage()
+    page.feed(html)
+    rows = page.rows
+    if firm == "LevRose":
+        # 该区域团队目录按姓名、直线、邮箱、Bio 排列；绝不跨到下一张名片。
+        matches = [i for i, (_, s) in enumerate(rows) if _key(s) == _key(name)]
+        if (len(matches) != 1 or state != "AZ" or city.casefold() not in ("phoenix", "scottsdale")
+                or not any(k == "title" and "Arizona" in v for k, v in rows)):
+            return {}
+        card = []
+        for _, value in rows[matches[0] + 1:matches[0] + 7]:
+            if value.lower() == "bio":
+                return _channels(card, domain, name)
+            if not (value.startswith(("tel:", "mailto:")) or _phone_key(value) or "@" in value):
+                break
+            card.append(value)
+        return {}
+
+    heads = [i for i, (k, _) in enumerate(rows) if k == "h1"]
+    if (len(heads) > (2 if firm == "Cushman & Wakefield" else 1)
+            or any(_key(rows[i][1]) != _key(name) for i in heads)):
+        return {}
+    data = _People()
+    data.feed(html)
+    if firm == "Kidder Mathews" and (not heads or not data.people):
+        return {}
+    if data.people:
+        if len(data.people) != 1 or _key(data.people[0].get("name")) != _key(name):
+            return {}
+        person = data.people[0]
+        employer = person.get("worksFor")
+        if isinstance(employer, dict):
+            employer_url = employer.get("@id")
+            if employer_url and urlsplit(employer_url).netloc.lower() not in (domain, "www." + domain):
+                return {}
+            employer = employer.get("name")
+        if employer and _company(employer, city) != firm:
+            return {}
+        location = person.get("address") or person.get("workLocation") or {}
+        if isinstance(location, dict):
+            location = location.get("address", location)
+        if isinstance(location, dict):
+            if (str(location.get("addressLocality") or city).strip().casefold() != city.casefold()
+                    or str(location.get("addressRegion") or state).upper() != state):
+                return {}
+        if firm == "Kidder Mathews":
+            company, canonical = _official_url(person.get("url"))
+            parts = _profile_parts(name)
+            if not employer or company != firm or len(parts) < 2 or not isinstance(location, dict):
+                return {}
+            expected = f"https://kidder.com/professionals/{parts[-1]}-{parts[0]}"
+            if canonical.rstrip("/") != expected or (profile_url and profile_url.rstrip("/") != expected):
+                return {}
+            return _kidder_card(rows, heads[0], person, name, city, state)
+        if isinstance(location, dict) and location.get("addressLocality"):
+            phone = str(person.get("telephone") or "")
+            if firm == "Cushman & Wakefield" and heads:
+                mobile = _cushman_mobile(rows, heads, person, city, state)
+                if len(heads) == 2 and not mobile:
+                    return {}
+                phone = mobile or phone
+            return _channels([phone, str(person.get("email") or "")], domain, name)
+
+    if len(heads) != 1:
+        return {}
+    block = rows[heads[0] + 1:heads[0] + 37]
+    local, channels = [], []
+    contact_end = False
+    for tag, value in block:
+        if re.match(r"(?i)^(?:related|other (?:people|contacts)|meet (?:the|our) team|"
+                    r"(?:executive )?assistant|(?:our |my )?team\b|our people|colleagues|similar|"
+                    r"about(?: me)?$|bio(?:graphy)?$)", value):
+            break
+        if re.search(r"(?i)\b(?:professional experience|office|switchboard|main (?:line|number|phone)|"
+                     r"reception|location$|get directions|front desk|fax|headquarters)\b", value):
+            contact_end = True
+        if len(value) > 140 or _key(value) == _key(name):
+            break
+        if tag in ("h2", "h3") and not contact_end and not re.search(
+                r"(?i)\b(?:associate|vice|president|director|partner|chairman|advisor|broker|contact|manager)\b", value):
+            break
+        # 普通 div/span 也可能开启另一位经纪人的名片，不能依赖标题标签分隔。
+        if (not contact_end and _key(value) != _key(city)
+                and re.fullmatch(r"[^\W\d_][^\W\d_.'’-]*(?:[. '’-]+[^\W\d_]+){1,5}\.?", value)
+                and not re.search(r"(?i)\b(?:president|director|partner|chairman|advisor|broker|contact|"
+                                  r"manager|associate|leasing|representation|logistics|license|"
+                                  r"united states|real estate|investment|specialist)\b", value)):
+            break
+        local.append(value)
+        if not contact_end:
+            channels.append(value)
+    if not _region(local, city, state):
+        return {}
+    return _channels(channels, domain, name)
+
+
+def lookup_broker(cand, *, cache=None):
+    """一次公开 GET。由公司及姓名找到人员页，再按页面实名、所在地和公司域名复核。"""
+    try:
+        agent = cand.get("agent") or ""
+        name = _name(agent)
+        if not personal_name(name) or (cand.get("phone") and cand.get("email")):
+            return {}
+        location = CITY_STATE_ZIP.search(cand.get("address") or "")
+        city = (location[1] if location else cand.get("city") or "").strip()
+        state = (location[2] if location else cand.get("state") or "").strip().upper()
+        if (not city or not re.fullmatch("[A-Z]{2}", state)
+                or (cand.get("state") and cand["state"].strip().upper() != state)
+                or (cand.get("city") and cand["city"].strip().casefold() != city.casefold())):
+            return {}
+        named_link = cand.get("broker_url") or ""
+        linked, url = _official_url(named_link or cand.get("profile_url"))
+        if named_link and not linked:
+            return {}
+        companies = [s for s in (cand.get("brokerage"), cand.get("company")) if s]
+        company = re.search(r"[（(]([^）)]+)[）)]\s*$", agent)
+        if company:
+            companies.append(company[1])
+        firms = {_company(value, city) for value in companies}
+        if linked:
+            firms.add(linked)
+        if cand.get("source") == "cbre" and _site(cand.get("listing_url", "")) == "cbre":
+            firms.add("CBRE")
+        if len(firms) != 1 or not (firm := firms.pop()):
+            return {}
+        domain, prefix = _SITES[firm]
+        if not url:
+            parts = _profile_parts(name)
+            if not 2 <= len(parts) <= 6:
+                return {}
+            slug = ("." if firm == "JLL" else "-").join(parts)
+            url = f"https://www.{domain}{prefix}" + ("" if firm == "LevRose" else slug)
+            if firm == "Kidder Mathews":
+                url = f"https://{domain}{prefix}{parts[-1]}-{parts[0]}/"
+        html = (cache or BrokerCache()).read(url)
+        if not html:
+            return {}
+        found = _parse_page(html, firm, name, city, state, profile_url=url)
+        if not found or (cand.get("email") and found["email"] and
+                         cand["email"].casefold() != found["email"].casefold()):
+            return {}
+        return dict(found, agent=agent, source=domain, listing_url=url)
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return {}

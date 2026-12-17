@@ -1,0 +1,12 @@
+{
+  "smarty_auth_id": "REPLACE_WITH_SMARTY_AUTH_ID",
+  "smarty_auth_token": "REPLACE_WITH_SMARTY_AUTH_TOKEN",
+  "smarty_demo_key": "",
+  "deepseek_api_key": "REPLACE_WITH_DEEPSEEK_API_KEY",
+  "deepseek_base_url": "REPLACE_WITH_DEEPSEEK_BASE_URL",
+  "deepseek_model": "deepseek-v4.1-flash",
+  "proxy_mode": "auto",
+  "proxy_url": "",
+  "hunter_api_key": "",
+  "apollo_api_key": ""
+}
