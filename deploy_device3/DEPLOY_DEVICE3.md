@@ -1,7 +1,7 @@
 # 设备三部署说明（address-check）
 
 本目录是设备三专用配置包。目标机器路径下文统一写作 `D:\checkforCommercialhouse`，请按实际替换。
-此版本独立发布在 luokami/luokami 的 codex/commercial-house-proxy 分支。
+此版本独立发布在 luokami/luokami 的 comp/项目 分支。
 
 ## 1. 环境准备
 
@@ -10,7 +10,7 @@
 3. 拉取代码：
 
 ```powershell
-git clone --single-branch --branch codex/commercial-house-proxy https://github.com/luokami/luokami.git D:\checkforCommercialhouse
+git clone --single-branch --branch comp/项目 https://github.com/luokami/luokami.git D:\checkforCommercialhouse
 cd D:\checkforCommercialhouse
 git pull
 ```
