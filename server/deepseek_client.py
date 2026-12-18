@@ -25,6 +25,9 @@ _AI_SEM = threading.Semaphore(max(1, int(os.getenv("DEEPSEEK_CONCURRENCY", "4"))
 _PROMPT = """你是商业地产核查专家。前面几张图是【同一地址】的 Google 街景（多个不同朝向视角，
 可能有树木遮挡、只拍到局部墙面、或拍摄年代不同），之后几张是房源详情页（LoopNet/Crexi）的建筑照片。
 请判断街景中是否出现房源照片里的同一栋建筑。
+街景从地址方向开始顺时针拍摄，第一张是预计的目标方向，其他方向可能包含路面、对街楼房和相邻建筑。只比较可能属于目标的建筑，
+不得因其他朝向出现不同建筑而拒绝。best_view 填最清楚展示目标外立面的街景编号（从1开始），
+优先能看到门头、窗户和建筑主体的正面图。只有道路、室内、模糊或目标不明时填0并判 suspect。
 
 严格按以下步骤执行：
 
@@ -51,6 +54,7 @@ _PROMPT = """你是商业地产核查专家。前面几张图是【同一地址�
 
 只输出 JSON（不要多余文本）：
 {"conclusion": "pass|reject|suspect",
+ "best_view": 1,
  "confidence": 0.0到1.0,
  "reason": "一句话中文结论",
  "matched_features": ["吻合的特征1", "吻合的特征2"],
@@ -155,8 +159,9 @@ def check_office_photos(image_paths: list) -> dict:
     return result
 
 
-_PICK_VIEW_PROMPT = """你是商业地产照片筛选员。下面是一处美国商业房源的 4 张 Google 街景，朝向不同。
-请挑出最能看清【目标建筑本身】的照片：建筑占比大、主体居中、清晰、无大面积天空/马路/空地/停车位。
+_PICK_VIEW_PROMPT = """你是商业地产照片筛选员。以下街景从路边同一点环顾四周，按地址方向开始顺时针排列。
+优先第一个朝向的目标楼面，挑出主体居中、清晰、能看见门窗或门头的建筑外观。
+排除室内、路面、空地、停车位和对街无关建筑。若无法确认目标或都不合适，返回空数组。
 只输出 JSON，不要多余文字：
 {"best": [1, 2], "reason": "一句话中文理由"}
 其中 best 是照片序号（从 1 开始），按质量从好到差排序，数量不超过要求数量。"""
@@ -165,17 +170,19 @@ _PICK_VIEW_PROMPT = """你是商业地产照片筛选员。下面是一处美国
 def pick_best_streetviews(image_paths: list, limit: int = 1) -> list:
     """从多朝向街景里挑建筑占比最高、最清晰的一张或几张（1-based 序号）。
 
-    接在街景采集之后、DeepSeek 外观对比之前：固定四朝向里常有马路/天空/空地
-    占满的画面，直接按顺序取前两张会把这种废图当展示图。失败时返回空列表，
-    调用方回退到原来的「按顺序取」。"""
-    if not config.DEEPSEEK_API_KEY or not image_paths:
+    无房源原图时用于选展示图。无合适视角时返回空列表。"""
+    if not image_paths:
         return []
+    if not config.DEEPSEEK_API_KEY:
+        raise RuntimeError("未配置 DEEPSEEK_API_KEY")
     content = [{"type": "text", "text": _PICK_VIEW_PROMPT}]
+    valid = set()
     for i, p in enumerate(image_paths[:4], 1):
         try:
             url = _data_url(p)
         except Exception:
             continue
+        valid.add(i)
         content.append({"type": "text", "text": f"（第 {i} 张街景）"})
         content.append({"type": "image_url", "image_url": {"url": url}})
     if len(content) == 1:
@@ -189,13 +196,13 @@ def pick_best_streetviews(image_paths: list, limit: int = 1) -> list:
                 idx = int(raw)
             except Exception:
                 continue
-            if 1 <= idx <= len(image_paths) and idx not in picked:
+            if idx in valid and idx not in picked:
                 picked.append(idx)
             if len(picked) >= limit:
                 break
         return picked
-    except Exception:
-        return []
+    except Exception as exc:
+        raise RuntimeError(f"街景选图失败（{type(exc).__name__}）") from exc
 
 
 def _post_chat(payload: dict, headers: dict):
@@ -262,24 +269,30 @@ def compare_images(street_views: list, listing_photos: list) -> dict:
         raise RuntimeError(
             "未配置 DEEPSEEK_API_KEY（请在环境变量或 data/config.json 中配置后重启服务）")
     content = [{"type": "text", "text": _PROMPT}]
+    valid_views = set()
     for label, paths in (("街景视角{}，朝向可能不同", street_views),
                          ("房源照片{}", listing_photos)):
         n = 0
-        for p in paths:
+        for index, p in enumerate(paths, 1):
             try:             # 跳过脏图，避免整次对比因一张占位图 400
                 url = _data_url(p)
             except Exception:
                 continue
             n += 1
-            content.append({"type": "text", "text": "（" + label.format(n) + "）"})
+            if paths is street_views:
+                valid_views.add(index)
+            content.append({"type": "text", "text": "（" + label.format(index) + "）"})
             content.append({"type": "image_url", "image_url": {"url": url}})
-    if len(content) == 1:
-        raise ValueError("没有可用于对比的有效图片")
+        if not n:
+            raise ValueError("街景和房源照片必须各有至少一张有效图片")
     text = _chat_content(content, 3000)
     if not text.strip():
         raise ValueError("模型返回空内容（推理 token 耗尽限额，已重试仍失败）")
     result = _extract_json(text)
     result.setdefault("conclusion", "suspect")
+    best = result.get("best_view")
+    if type(best) is not int or best not in valid_views:
+        result.update(conclusion="suspect", best_view=0, reason="未选出可确认的目标建筑外观")
     result.setdefault("confidence", 0)
     result.setdefault("reason", "")
     result.setdefault("matched_features", [])

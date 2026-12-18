@@ -66,6 +66,26 @@
   .btn.sm { padding: 6px 14px; font-size: 13px; }
   .note { margin-top: 16px; font-size: 13px; color: var(--muted); line-height: 1.7; }
 
+  /* 超级轮次城市选择 */
+  .city-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px;
+                margin-bottom: 8px; font-size: 13px; color: var(--ink-2); }
+  #cityPickHint { color: var(--brand-dark); font-weight: 600; }
+  #cityCheckField label { display: inline-flex; align-items: center; gap: 6px; margin: 0; cursor: pointer; }
+  #cityCheckField input { width: 15px; height: 15px; cursor: pointer; accent-color: var(--brand); }
+  #cityClear { border: 1px solid var(--border-strong); border-radius: 6px; padding: 4px 10px;
+               font-size: 13px; background: white; color: var(--brand-dark); cursor: pointer; }
+  #cityClear:hover:enabled { background: var(--brand-soft); }
+  #cityClear:disabled { color: var(--muted-2); cursor: default; }
+  #cityChecks { position: relative; display: flex; flex-wrap: wrap; gap: 4px 6px; padding: 8px;
+                max-height: 180px; overflow-y: auto; border: 1px solid var(--border);
+                border-radius: 8px; user-select: none; cursor: crosshair; }
+  #cityChecks label { padding: 3px 5px; border-radius: 5px; white-space: nowrap; }
+  #cityChecks label:hover { background: var(--bg); }
+  #cityChecks label:has(:checked) { background: var(--brand-soft); color: var(--brand-dark); }
+  .city-rect { position: absolute; pointer-events: none; border: 1px solid var(--brand);
+               background: rgba(79,70,229,.10); }
+  .city-rect.remove { border-color: var(--bad); background: rgba(192,40,29,.08); }
+
   /* 日志 */
   .log { margin-top: 16px; background: #0b1220; color: #e2e8f0; border-radius: 10px; padding: 14px;
          font-family: Consolas, Menlo, monospace; font-size: 13px; height: 340px; overflow-y: auto;
@@ -85,10 +105,20 @@
   a.evidence-address { color: var(--brand-dark); }
   .evidence-photos { display: grid; gap: 6px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .evidence-photos img { width: 100%; min-width: 0; height: 96px; border-radius: 6px; object-fit: cover; cursor: zoom-in; }
-  .evidence-empty { padding: 12px; border-radius: 6px; background: #f8fafc; color: var(--muted);
-                    font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
-  #platformScreens { margin-top: 14px; color: var(--muted); font-size: 13px; }
-  #platformScreens summary { cursor: pointer; }
+  .evidence-list:empty { display: none; }
+  #noPhotoGroup, #platformScreens { margin-top: 14px; color: var(--muted); font-size: 13px; }
+  #taskEvidence summary { cursor: pointer; }
+  #noPhotoRecords { margin-top: 6px; max-height: 260px; overflow-y: auto; }
+  #noPhotoRecords .evidence-card { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    gap: 3px 14px; padding: 8px 0; border: 0; border-top: 1px solid var(--border);
+    border-radius: 0; contain-intrinsic-size: auto 48px; }
+  #noPhotoRecords .evidence-meta { grid-column: 1; }
+  #noPhotoRecords .evidence-address { margin: 0; font-size: 13px; }
+  #noPhotoRecords .evidence-photos { display: none; }
+  .evidence-empty { grid-area: 1 / 2 / 3 / 3; align-self: center; line-height: 1.5; overflow-wrap: anywhere; }
+  @media (max-width: 640px) {
+    #noPhotoRecords .evidence-card { display: block; }
+  }
 
   /* 表格 */
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -176,6 +206,19 @@
   .pg-dispatch { margin-top: 14px; padding: 10px 12px; background: var(--brand-soft);
                  border-radius: 8px; color: var(--ink-2); font-size: 13px; line-height: 1.7; }
   .pg-dispatch b { color: var(--brand-dark); margin-right: 12px; }
+  .source-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px;
+                 color: var(--muted); font-size: 13px; }
+  .source-head h3 { color: var(--ink); font-size: 15px; }
+  #sourceSync { margin-left: auto; font-size: 12px; }
+  .source-scroll { overflow-x: auto; margin-top: 12px; }
+  .source-scroll table { font-variant-numeric: tabular-nums; }
+  .source-scroll td { white-space: nowrap; vertical-align: middle; }
+  .source-scroll .qty { text-align: right; }
+  .source-scroll .issue { min-width: 140px; max-width: 260px; white-space: normal;
+                          overflow-wrap: anywhere; color: var(--warn); font-size: 12px; }
+  .source-scroll .live { background: var(--brand-soft); color: var(--brand-dark); }
+  .source-scroll .muted { background: var(--bg); color: var(--muted); }
+  .source-caption { margin-top: 10px; color: var(--muted); font-size: 12px; }
   .pg-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
   .pg-val { font-size: 21px; font-weight: 700; color: #111827; font-variant-numeric: tabular-nums; }
   .pg-val.ok { color: var(--ok); }
@@ -242,19 +285,18 @@
             <span style="font-size:12px;color:var(--muted-2)">到点自动收尾；已翻的页会记住，下次接着跑</span>
           </div>
           <div style="font-size:12px;color:var(--muted-2);margin-top:6px">
-            勾选后下方出现城市勾选框，点方框即可勾选多个城市；所有勾选城市的累计通过数
-            达到下方「目标通过地址数」即自动结束。一个都不选则自动跑全州城市。
+            选州后可指定多个城市。累计通过数达到「目标通过地址数」时自动结束。未勾选城市时自动跑全州。
           </div>
         </div>
         <div class="field" id="cityCheckField" style="display:none; grid-column:1/-1">
-          <div style="display:flex; align-items:center; gap:16px; flex-wrap:wrap">
-            <label>城市勾选（点方框多选） <span id="cityPickHint" style="color:var(--accent);font-weight:600"></span></label>
-            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
-              <input type="checkbox" id="cityAll" style="width:15px;height:15px;cursor:pointer">全选
-            </label>
+          <div class="city-tools">
+            <strong>城市选择</strong>
+            <label><input type="checkbox" id="cityAll" disabled>全选</label>
+            <button type="button" id="cityClear" disabled>全部取消</button>
+            <span id="cityPickHint" role="status"></span>
+            <span style="color:var(--muted)">单击切换，按住鼠标左键拖动框选。从已选城市开始拖动可批量取消。</span>
           </div>
-          <div id="cityChecks" style="display:flex; flex-wrap:wrap; gap:6px 14px; max-height:180px;
-               overflow-y:auto; border:1px solid var(--border); border-radius:8px; padding:10px 12px"></div>
+          <div id="cityChecks"></div>
         </div>
         <div class="field" id="citySelectField">
           <label>城市 / City</label>
@@ -326,6 +368,25 @@
         <div class="pg-foot"><span id="pgFoot"></span><span id="pgRate"></span></div>
       </div>
 
+      <section class="panel" id="sourcePanel" aria-labelledby="sourceTitle">
+        <div class="source-head">
+          <h3 id="sourceTitle">数据源实时状态</h3>
+          <span id="sourceContext">开始核查后显示所选来源的列表和详情页状态</span>
+          <span id="sourceSync"></span>
+        </div>
+        <div id="sourceContent" hidden>
+          <div class="source-scroll">
+            <table aria-label="各数据源核查进度">
+              <thead><tr><th>数据源</th><th>列表页</th><th>详情页</th><th>当前核查</th>
+                <th class="qty">候选</th><th class="qty">开始核查</th><th class="qty">待重试</th>
+                <th class="qty">通过</th><th class="qty">通过率</th><th>本市最近异常</th><th>最近动态</th></tr></thead>
+              <tbody id="sourceRows"></tbody>
+            </table>
+          </div>
+          <p class="source-caption">列表和详情页显示当前城市的读取情况。数量按整轮累计，候选按来源去重前统计，通过率按已开始核查的条数计算。</p>
+        </div>
+      </section>
+
       <!-- 每个工人一块独立面板：当前地址 + 自己的日志 + 计数 -->
       <div class="wk-grid" id="workerGrid"></div>
 
@@ -340,6 +401,10 @@
           <span id="evidenceCounts" aria-live="polite"></span>
         </div>
         <div class="evidence-list" id="evidenceRecords"></div>
+        <details id="noPhotoGroup" hidden>
+          <summary>无原图记录（<span id="noPhotoCount">0</span> 条）</summary>
+          <div id="noPhotoRecords"></div>
+        </details>
         <details id="platformScreens" hidden>
           <summary>平台列表截图（仅供排查，<span id="platformCount">0</span> 张）</summary>
           <div class="shots" id="shots"></div>
@@ -544,46 +609,127 @@ $("#stateScope").onchange = () => {
   // 轮次模式默认目标调大些，否则第一两个城市就跑完了
   $("#target").value = on ? Math.max(+$("#target").value || 3, 30) : 3;
 };
+const cityBox = $("#cityChecks"), cityAll = $("#cityAll");
+let cityVersion = 0, cityDrag = null, includeNewCities = false;
 function buildCityChecks() {
-  const box = $("#cityChecks"), hint = $("#cityPickHint");
-  if (!box) return;
-  const on = $("#stateScope").checked;
-  box.innerHTML = "";
-  hint.textContent = "";
-  if (!on) return;
+  const version = ++cityVersion;
+  finishCityDrag();
+  cityBox.replaceChildren();
+  cityBox.scrollTop = 0;
+  updateCityPickHint();
+  if (!$("#stateScope").checked) return;
   const st = $("#state").value;
   const cities = STATE_CITIES[st] || [];
   if (!cities.length) {
-    box.innerHTML = '<span style="color:var(--muted-2)">请先选择州</span>';
+    cityBox.innerHTML = '<span style="color:var(--muted)">请先选择州</span>';
     return;
   }
-  // 先用内置短清单立即渲染，再异步换全量清单（后端 sitemap 缓存，约 275 城）
+  // 先显示内置清单。全量清单到达时保留勾选，避免打断正在进行的框选。
   const render = (list) => {
-    box.innerHTML = list.map(c => `<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
-        <input type="checkbox" class="cityChk" value="${esc(c)}" style="width:15px;height:15px;cursor:pointer">${esc(c)}</label>`).join("");
-    box.querySelectorAll(".cityChk").forEach(chk => chk.onchange = updateCityPickHint);
+    if (version !== cityVersion) return;
+    if (cityDrag) {
+      cityDrag.after = () => render(list);
+      return;
+    }
+    const selected = new Set([...cityBox.querySelectorAll(":checked")].map(b => b.value));
+    // 只有明确点击“全选”才自动勾选新加载的城市，框选短清单只保留框内的城市。
+    const names = includeNewCities ? list : [...new Set([...list, ...selected])];
+    cityBox.innerHTML = names.map(c => `<label><input type="checkbox" class="cityChk"
+      value="${esc(c)}" ${includeNewCities || selected.has(c) ? "checked" : ""}>${esc(c)}</label>`).join("");
     updateCityPickHint();
   };
   render(cities);
   fetch("/api/state-cities/" + st).then(r => r.ok ? r.json() : null).then(d => {
-    if (on && d && d.cities && d.cities.length) render(d.cities);
+    if (d?.cities?.length) render(d.cities);
   }).catch(() => {});
 }
 function updateCityPickHint() {
-  const all = $("#cityAll");
-  if (all) {                                     // 全选框跟随子项状态
-    const boxes = [...document.querySelectorAll(".cityChk")];
-    all.checked = boxes.length > 0 && boxes.every(b => b.checked);
-    all.indeterminate = !all.checked && boxes.some(b => b.checked);
-  }
-  const n = [...document.querySelectorAll(".cityChk:checked")].length;
-  const hint = $("#cityPickHint");
-  if (hint) hint.textContent = n ? "已选 " + n + " 个" : "";
+  const total = cityBox.querySelectorAll(".cityChk").length;
+  const n = cityBox.querySelectorAll(":checked").length;
+  cityAll.disabled = !total;
+  cityAll.checked = total > 0 && n === total;
+  if (!cityAll.checked) includeNewCities = false;
+  cityAll.indeterminate = n > 0 && n < total;
+  $("#cityClear").disabled = !n;
+  $("#cityPickHint").textContent = !total ? "" : n ? `已选 ${n} / ${total} 个` : "未选城市，启动时跑全州";
 }
-$("#cityAll") && ($("#cityAll").onchange = () => {
-  document.querySelectorAll(".cityChk").forEach(b => b.checked = $("#cityAll").checked);
+function setAllCities(checked) {
+  includeNewCities = checked;
+  cityBox.querySelectorAll(".cityChk").forEach(b => b.checked = checked);
   updateCityPickHint();
-});
+}
+cityBox.onchange = updateCityPickHint;
+cityAll.onchange = () => setAllCities(cityAll.checked);
+$("#cityClear").onclick = () => setAllCities(false);
+
+// 用列表内容坐标记录起点，滚动后仍能向任意方向扩展或缩小选框。
+function cityPoint(e) {
+  const bounds = cityBox.getBoundingClientRect();
+  return {x: e.clientX - bounds.left - cityBox.clientLeft,
+          y: e.clientY - bounds.top - cityBox.clientTop + cityBox.scrollTop};
+}
+cityBox.onpointerdown = e => {
+  if (cityDrag || cityAll.disabled || e.button !== 0 || e.pointerType === "touch") return;
+  const start = cityPoint(e);
+  if (start.x >= cityBox.clientWidth) return; // 保留滚动条操作
+  const first = e.target.closest("label")?.querySelector("input");
+  cityDrag = {id: e.pointerId, start, checked: !first?.checked};
+  e.target.setPointerCapture(e.pointerId);
+};
+cityBox.onpointermove = e => {
+  const d = cityDrag;
+  if (!d || e.pointerId !== d.id) return;
+  if (!d.rect) {
+    const p = cityPoint(e);
+    if (Math.hypot(p.x - d.start.x, p.y - d.start.y) < 4) return;
+    // 超过拖动阈值才转移捕获，避免松开时再次触发原复选框的单击。
+    cityBox.setPointerCapture(d.id);
+    d.items = [...cityBox.querySelectorAll(".cityChk")].map(input => {
+      const label = input.parentElement, x = label.offsetLeft, y = label.offsetTop;
+      return {input, initial: input.checked, x, y, right: x + label.offsetWidth, bottom: y + label.offsetHeight};
+    });
+    d.rect = document.createElement("div");
+    d.rect.className = d.checked ? "city-rect" : "city-rect remove";
+    cityBox.append(d.rect);
+  }
+  d.pointer = e;
+  drawCitySelection();
+};
+function drawCitySelection() {
+  const d = cityDrag;
+  const bounds = cityBox.getBoundingClientRect();
+  const speed = d.pointer.clientY > bounds.bottom ? 8 : d.pointer.clientY < bounds.top ? -8 : 0;
+  if (speed) cityBox.scrollTop += speed;
+
+  const p = cityPoint(d.pointer);
+  const x = Math.max(0, Math.min(cityBox.clientWidth, p.x));
+  const y = Math.max(0, Math.min(cityBox.scrollHeight, p.y));
+  const left = Math.min(d.start.x, x), top = Math.min(d.start.y, y);
+  const right = Math.max(d.start.x, x), bottom = Math.max(d.start.y, y);
+  Object.assign(d.rect.style, {left: left + "px", top: top + "px",
+    width: right - left + "px", height: bottom - top + "px"});
+  for (const item of d.items) {
+    const hit = item.x <= right && item.right >= left && item.y <= bottom && item.bottom >= top;
+    const checked = hit ? d.checked : item.initial;
+    if (item.input.checked !== checked) item.input.checked = checked;
+  }
+  updateCityPickHint();
+}
+// 滚轮和越界自动滚动都会改变鼠标对应的内容坐标。到达边界后滚动事件自动停止。
+cityBox.onscroll = () => {
+  if (cityDrag?.rect) drawCitySelection();
+};
+function finishCityDrag() {
+  const d = cityDrag;
+  if (!d) return;
+  cityDrag = null;
+  d.rect?.remove();
+  if (d.after) setTimeout(d.after, 0); // 等单击原生切换完成再刷新清单
+}
+cityBox.onpointerup = cityBox.onpointercancel = e => {
+  if (e.pointerId === cityDrag?.id) finishCityDrag();
+};
+window.addEventListener("blur", finishCityDrag);
 
 /* ---------- 标签页 ---------- */
 document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
@@ -620,6 +766,13 @@ const srcChip = s => s === "crexi" ? '<span class="src crexi">Crexi</span>'
 /* 截图加载失败（文件缺失）→ 优雅降级为占位块，不显示破图图标 */
 document.addEventListener("error", e => {
   const t = e.target;
+  if (t.tagName === "IMG" && t.closest("#reviewShots")) {
+    const tile = t.parentElement;
+    // 旧服务改名后会同时返回已失效的原路径和有效的展示图。
+    if (tile.dataset.legacyAlias) tile.remove();
+    else tile.textContent = "图片加载失败，请重新打开复核查看";
+    return;
+  }
   if (t.tagName === "IMG" && (t.classList.contains("thumb") || t.closest("#shots"))) {
     const s = document.createElement("span");
     s.className = "shot-missing";
@@ -635,6 +788,8 @@ function resetEvidence(taskId, previous = false) {
   $("#taskEvidence").hidden = false;
   $("#evidenceTitle").textContent = (previous ? "上次任务" : "本次任务") + " · 房源原图";
   $("#evidenceRecords").replaceChildren();
+  $("#noPhotoRecords").replaceChildren();
+  $("#noPhotoGroup").open = false;
   $("#shots").replaceChildren();
   $("#platformScreens").open = false;
   $("#platformScreens").hidden = true;
@@ -645,7 +800,9 @@ function resetEvidence(taskId, previous = false) {
 function updateEvidenceCounts() {
   const {records, withPhotos, photos} = gallery;
   $("#evidenceCounts").textContent = "核查记录 " + records.size + " 条 · 有图 " + withPhotos
-    + " 条 · 原图 " + photos + " 张 · 无图 " + (records.size - withPhotos) + " 条";
+    + " 条 · 原图 " + photos + " 张";
+  $("#noPhotoCount").textContent = records.size - withPhotos;
+  $("#noPhotoGroup").hidden = records.size === withPhotos;
 }
 
 function addPlatformScreen(item) {
@@ -673,7 +830,6 @@ function updateEvidenceRecord(row) {
       '<div class="evidence-photos"></div><div class="evidence-empty"></div>';
     card = {el, images: new Map(), failed: new Set(), count: 0};
     owner.records.set(row.id, card);
-    $("#evidenceRecords").appendChild(el);
   }
   const {el, images, failed} = card;
   const address = document.createElement(/^https?:\/\//i.test(row.listing_url || "") ? "a" : "span");
@@ -715,8 +871,10 @@ function showPhotoCount(card) {
   gallery.photos += images.size - count;
   gallery.withPhotos += Number(images.size > 0) - Number(count > 0);
   card.count = images.size;
+  const list = images.size ? $("#evidenceRecords") : $("#noPhotoRecords");
+  if (el.parentNode !== list) list.appendChild(el);
   const meta = el.querySelector(".evidence-meta");
-  meta.textContent = ["#" + row.id, row.source, row.conclusion, images.size + " 张原图"].filter(Boolean).join(" · ");
+  meta.textContent = ["#" + row.id, row.source, row.conclusion, images.size && images.size + " 张原图"].filter(Boolean).join(" · ");
   const note = el.querySelector(".evidence-empty");
   note.hidden = images.size > 0;
   if (!images.size) note.textContent = card.failed.size && row.photos?.length
@@ -871,6 +1029,47 @@ function renderBreaker(bk) {
     + "只是这轮的查重先跳过），到期自动恢复。";
 }
 
+function sourceBadge(text) {
+  let cls = "muted";
+  if (/受限|异常/.test(text)) cls = "badge-fail";
+  else if (/未核实|未完成|失效|未解析/.test(text)) cls = "badge-pending";
+  else if (/读取中/.test(text)) cls = "live";
+  else if (/已读/.test(text)) cls = "badge-pass";
+  return `<span class="badge-pass ${cls}">${esc(text || "—")}</span>`;
+}
+
+function renderSources(snapshot, ended = false) {
+  const rows = Object.values(snapshot?.rows || {});
+  const now = Date.now() / 1000;
+  const clock = ts => new Date(ts * 1000).toLocaleTimeString("zh-CN", {hour12:false});
+  $("#sourceTitle").textContent = ended ? "上次任务 · 数据源状态" : "数据源实时状态";
+  $("#sourceContent").hidden = !rows.length;
+  $("#sourceSync").textContent = ended ? "已停止更新" : "每 3 秒更新 · " + clock(now);
+  if (!rows.length) {
+    $("#sourceContext").textContent = ended ? "未开始采集" : "等待采集数据…";
+    return;
+  }
+  const last = snapshot.last_pass;
+  $("#sourceContext").textContent = [snapshot.city, rows.length + " 个来源",
+    last ? "上次通过 " + clock(last) + (ended ? "" : "（距今 " + fmtDur(now - last) + "）") : "本轮暂无通过"
+  ].filter(Boolean).join(" · ");
+  $("#sourceRows").innerHTML = rows.map(row => {
+    const listing = ended && /读取中|等待采集/.test(row.listing) ? "已停止" : row.listing;
+    const detail = !ended && row.reading ? `读取中 × ${row.reading}` : row.detail;
+    const rate = row.processed ? (100 * row.approved / row.processed).toFixed(1) + "%" : "—";
+    const busy = !ended && row.busy;
+    const slow = (busy || listing.includes("读取中")) && row.updated && now - row.updated >= 180;
+    const update = !row.updated ? "—" : slow ? `<span class="badge-pending">${fmtDur(now - row.updated)} 无更新</span>` : clock(row.updated);
+    return `<tr><td><strong>${esc(row.name)}</strong></td>
+      <td>${sourceBadge(listing)}${row.page ? " · 第 " + row.page + " 页" : ""}</td>
+      <td>${sourceBadge(detail)}</td><td>${busy ? busy + " 人" : "—"}</td>
+      <td class="qty">${row.candidates}</td><td class="qty">${row.processed}</td>
+      <td class="qty">${row.retry ? '<span class="badge-pending">' + row.retry + '</span>' : 0}</td>
+      <td class="qty" style="color:var(--ok)"><b>${row.approved}</b></td><td class="qty">${rate}</td>
+      <td class="issue">${esc(row.issue || "—")}</td><td>${update}</td></tr>`;
+  }).join("");
+}
+
 /* 每秒刷新已用时，每 3 秒拉一次服务端计数与工人状态 */
 function startTimers() {
   stopTimers();
@@ -896,10 +1095,14 @@ async function refreshRunStatus() {
     if (request !== statusRequest || !running || es !== stream || !st.task_running ||
         st.task_id !== stream?._taskId) return;
     showTaskStatus(st);
-  } catch {}
+  } catch {
+    if (request === statusRequest && running && es === stream)
+      $("#sourceSync").textContent = "状态更新失败，等待重试";
+  }
 }
 
 function showTaskStatus(st) {
+  renderSources(st.source_status);
   if (st.started_at) startedAt = st.started_at;
   stat.approved = st.approved || 0; stat.target = st.target || stat.target;
   stat.processed = st.processed || 0;
@@ -981,6 +1184,7 @@ $("#startBtn").onclick = async () => {
     + " · " + (body.price_min || 0) + "-" + (body.price_max || 0) + "$/月 · "
     + body.workers + " 个工人 · 目标 " + body.target + " 条通过";
   resetWorkerPanel(body.workers);
+  renderSources(null);
   renderProgress("运行中");
   listen(task_id);
   startTimers();
@@ -1025,6 +1229,8 @@ function listen(taskId) {
     if (final?.task_id && final.task_id !== taskId) return;
     // 旧版结束事件仅发送 {}，保留最后一次轮询值。
     if (final?.task_id === taskId) showTaskStatus(final);
+    if (final?.source_status) renderSources(final.source_status, true);
+    else $("#sourceSync").textContent = disconnected ? "连接中断，显示最后一次状态" : "已停止更新";
     es.close(); running = false;
     stopTimers();
     $("#startBtn").disabled = false; $("#stopBtn").style.display = "none";
@@ -1052,6 +1258,7 @@ async function restoreRunningTask() {
     const st = await (await fetch("/api/status")).json();
     if (running || es) return;
     if (!st.task_running || !st.task_id) {
+      if (st.last_sources) renderSources(st.last_sources, true);
       await restoreLastEvidence();
       return;
     }
@@ -1448,15 +1655,16 @@ async function loadRecords(reset = true) {
         📅 ${rdate}${rdate === today ? "（今天）" : ""} · ${esc(String((recs.filter(x => (x.created_at || "").slice(0, 10) === rdate)).length))} 条</td></tr>`;
     }
     const badge = r.conclusion === "通过" ? "badge-pass" : r.conclusion === "不通过" ? "badge-fail" : "badge-pending";
-    // 只展示三类：双绿验证卡 / 数据源房源照片（不用 Google 街景图）/ 查重截图
+    // 原图和选出的街景分开显示，其他方向留在复核页。
     const allShots = r.screenshots || [];
     const low = p => String(p).toLowerCase();
     const pick = pred => allShots.find(p => pred(low(p)));
     const shots = [pick(p => p.includes("smarty")),                    // 双绿验证卡
-                   pick(p => p.includes("_photo")),                    // 数据源房源照片
+                   pick(p => /_photo(?:_capture)?\d+\./.test(p)),
+                   pick(p => p.includes("_photo_sv")),
                    pick(p => p.includes("opencorp"))]                  // 查重截图
                   .filter(Boolean)
-                  .map(p => `<img class="thumb" src="${shotUrl(p)}" data-full="${shotUrl(p)}" loading="lazy">`)
+                  .map(p => `<img class="thumb" title="${esc(reviewLabel(p))}" src="${shotUrl(p)}" data-full="${shotUrl(p)}" loading="lazy">`)
                   .join("");
     html += `<tr data-date="${rdate}">
       <td><input type="checkbox" class="recPick" value="${r.id}"></td>
@@ -1543,10 +1751,20 @@ async function loadReviewQueue() {
     </div>`).join("") : `<div class="empty">暂无待人工记录</div>`;
 }
 let reviewingRecord = null;
+function panoramaLink(path) {
+  const v = String(path).match(/_(?:maps|photo_sv)_(-?[\d.]+)_(-?[\d.]+)_(\d+)_([\w-]+)_\d+\.png$/);
+  if (!v) return "";
+  const url = new URL("https://www.google.com/maps/@");
+  url.search = new URLSearchParams({api: 1, map_action: "pano", viewpoint: v[1]+","+v[2],
+    pano: v[4], heading: v[3], pitch: 6, fov: 90});
+  return ` · <a href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">打开 360° 街景（${v[3]}°）</a>`;
+}
 function reviewLabel(path) {
   const p = String(path).toLowerCase();
+  if (p.includes("_photo_sv")) return "Google 街景 · 展示图";
+  if (p.includes("_maps_error")) return "Google Maps 访问异常";
   if (p.includes("photo")) return "数据源房源照片";
-  if (p.includes("maps") || p.includes("streetview")) return "Google 街景外部视角（仅核查过程存档）";
+  if (p.includes("maps") || p.includes("streetview")) return "Google 街景 · 核查存档";
   if (p.includes("smarty")) return "Smarty 地址验证";
   if (p.includes("opencorp")) return "OpenCorporates 查重";
   return "核查截图";
@@ -1558,11 +1776,21 @@ window.openReview = async id => {
   $("#reviewTitle").textContent = `人工复核 #${r.id}：${r.address || ""}`;
   $("#reviewSummary").innerHTML = `来源：${esc(r.source || "—")}　价格：${esc(r.price || "—")}　面积：${esc(r.area || "—")}<br>`
     + `步骤3：${esc(r.step3 || "")}<br>备注：${esc(r.notes || "—")}`;
-  const pics = (r.screenshots || []).filter(Boolean);
-  $("#reviewShots").innerHTML = pics.length ? pics.map(p =>
-    `<div><div class="steps" style="margin-bottom:4px">${esc(reviewLabel(p))}</div>`
+  const pics = [...new Set((r.screenshots || []).filter(Boolean))];
+  const legacy = pics.some(p => p.endsWith(`r${r.id}_photo_sv0.png`));
+  const otherViews = pics.filter(p => p.includes("_maps_") && panoramaLink(p));
+  const main = pics.filter(p => !otherViews.includes(p));
+  const tiles = items => items.map(p =>
+    `<div${legacy && /_(maps|streetview)_\d+\.png$/.test(p) ? ' data-legacy-alias="1"' : ''}><div class="steps" style="margin-bottom:4px">${esc(reviewLabel(p))}${panoramaLink(p)}</div>`
     + `<img src="${shotUrl(p)}" data-full="${shotUrl(p)}" style="width:100%; max-height:360px; object-fit:contain; background:#111; border-radius:6px"></div>`
-  ).join("") : `<div class="empty">没有可展示的截图</div>`;
+  ).join("");
+  $("#reviewShots").innerHTML = pics.length ? tiles(main) : `<div class="empty">没有可展示的截图</div>`;
+  if (otherViews.length) {
+    const selected = main.some(p => p.includes("_photo_sv_"));
+    $("#reviewShots").insertAdjacentHTML("beforeend",
+      `<details style="grid-column:1/-1" ${selected ? "" : "open"}><summary style="cursor:pointer">Google 街景 · ${selected ? "其他方向" : "待确认视角"}（${otherViews.length} 张）</summary>
+       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:10px">${tiles(otherViews)}</div></details>`);
+  }
   $("#reviewModal").style.display = "flex";
 };
 $("#reviewClose").onclick = () => { $("#reviewModal").style.display = "none"; reviewingRecord = null; };

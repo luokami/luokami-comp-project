@@ -9,6 +9,7 @@ import threading
 from datetime import date, datetime
 
 from . import addrutil, config
+from .shot_paths import repair_renamed_views
 from .steps.contact_quality import has_direct_contact
 
 _lock = threading.Lock()
@@ -313,6 +314,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         if new_norm and new_norm != row["address_norm"]:
             con.execute("UPDATE records SET address_norm=? WHERE id=?",
                         (new_norm, row["id"]))
+    repair_renamed_views(con, config.SHOTS_DIR)
     # 清理历史残留：结论是"待人工"但没有任何证据（无备注、无截图、非流水线记录）
     # 的行——多为任务中断/异常时留下的半成品，人工无从看起，统一改为不通过。
     # 流水线记录有 source 标记且转人工时必带 notes，不会被误伤。

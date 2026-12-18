@@ -273,7 +273,10 @@ def api_status():
     附带当前任务 id 与步骤：页面刷新后靠它恢复运行界面、重连 SSE。"""
     st = recheck_status()
     tid, runner = active_task()
+    latest = next(reversed(RUNNERS.values()), None) if not runner else None
+    last_progress = getattr(latest, "source_progress", None)
     return {**_task_snapshot(tid, runner), "task_running": task_running(),
+            "last_sources": last_progress.snapshot() if last_progress and latest.done else None,
             "recheck_running": st.get("running", False),
             "recheck_record_id": st.get("record_id"),
             "oc_breaker": opencorporates.breaker_status()}
@@ -283,6 +286,7 @@ def _task_snapshot(tid, runner):
     """轮询与结束事件使用同一组计数。结束时必须读取原任务，不能查询下一个活动任务。"""
     p = (getattr(runner, "params", None) or {}) if runner else {}
     dispatch_status = getattr(runner, "dispatch_status", None)
+    progress = getattr(runner, "source_progress", None)
     return {"task_id": tid, "stopped": bool(getattr(runner, "stopped", False)),
             "current_step": getattr(runner, "current_step", "") or "",
             # ---- 进度面板用：时间 + 计数 + 每个工人的实时状态 ----
@@ -299,6 +303,7 @@ def _task_snapshot(tid, runner):
             "city_total": int(getattr(runner, "city_total", 0) or 0),
             "city_name": getattr(runner, "city_name", "") or "",
             "dispatch": dispatch_status() if callable(dispatch_status) else None,
+            "source_status": progress.snapshot() if progress else None,
             "workers": {str(k): dict(v) for k, v in dict(getattr(runner, "worker_stats", {}) or {}).items()}}
 
 

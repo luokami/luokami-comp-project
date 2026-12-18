@@ -12,10 +12,12 @@ from datetime import datetime
 from . import browser, campus, config, deepseek_client, proxy_runtime, state_cities, store, task_evidence
 from .addrutil import CITY_STATE_ZIP, clean_address, listing_parts, matches_location, same_building, unit_key
 from .candidate_dispatch import parallel_batches
+from .source_progress import SourceProgress
 from .browser import read_with_recovery
 from .listing_quality import Evidence, Observations, space_unit, standard_matches
 from .lease_policy import office_use
 from .quote_review import quote_review_reason
+from .shot_paths import listing_photos
 from .terms_quality import assess_terms
 from .steps import (cbre, commercialcafe, commercialsearch, crexi, cityfeet, loopnet,
                     officespace, smarty, streetview, opencorporates)
@@ -319,6 +321,7 @@ class TaskRunner:
         self._busy = set()
         self._dispatch_queue = None
         self._dispatched = 0
+        self.source_progress = SourceProgress()
         # ---- 全州模式（超级轮次）----
         # 一次任务遍历整州多个城市：当前城市在清单里的位置 / 总数 / 名字，
         # 已完成城市的累计通过数（每个城市内部计数从 0 开始，对外显示累计值）。
@@ -333,11 +336,13 @@ class TaskRunner:
                         queued=self._dispatch_queue.qsize() if self._dispatch_queue is not None else 0,
                         dispatched=self._dispatched)
 
-    def _record_evidence(self, record_id):
+    def _record_evidence(self, record_id, *, final=False):
         try:
             row = store.get_record(record_id)
             if not row:
                 return
+            if final and row.get("conclusion") == "待重试":
+                self.source_progress.update(row["source"], add={"retry": 1})
             with self._stats_lock:
                 self._evidence_entries[record_id] = {
                     k: row[k] for k in ("id", "created_at", "listing_url")}
@@ -583,6 +588,8 @@ class TaskRunner:
                   f"（列表并发上限 {min(n_workers, len(sources))}）；收录表共 {known_count} 条")
 
         manual_urls = [u for u in (p.get("listing_urls") or "").replace("\r", "").split("\n") if u.strip()]
+        progress = self.source_progress
+        progress.begin_city(city, {key: feed_of(key)[1] for key in ([source] if manual_urls else sources)})
         approved = 0
         seen_addrs: set = set()
         round_addrs: set = set()
@@ -604,8 +611,10 @@ class TaskRunner:
             return self.stopped or approved >= target
         incomplete = {}
 
-        def _incomplete(key, reason):
+        def _incomplete(key, reason, blocked=False):
             label = feed_of(key)[1] if key in FEEDS else key
+            if key in FEEDS:
+                progress.list_issue(key, reason, blocked)
             with self._stats_lock:
                 incomplete[key] = f"{label} {reason}"
             self.emit(f"{label} 采集未完成，{reason}", "warn")
@@ -766,11 +775,13 @@ class TaskRunner:
                     used.add(page_no)
                     visits += 1
                     self.current_step = f"步骤1 {_label} 采集第{page_no}页"
+                    progress.update(source_key, listing="读取中", page=page_no)
                     self.emit(f"步骤1：{_label} 采集候选（第 {page_no}/{total_pages or '?'} 页，"
                               f"已访问 {visits} 页）...")
                     if hasattr(_feed, "search_pages"):
                         r1 = read_with_recovery(lambda: _next_page(page_no))
                         if r1 is None:
+                            progress.update(source_key, listing="已读完")
                             return
                     else:
                         r1 = _read_page(page_no)
@@ -786,9 +797,13 @@ class TaskRunner:
                     if (r1.get("blocked") or r1.get("bad_city") or r1["status"] == "fail"
                             or (not end and (r1.get("page_ok") is False
                                             or not (r1["candidates"] or filtered)))):
-                        _incomplete(source_key, f"第 {page_no} 页未记为已检查。{r1['message']}")
+                        _incomplete(source_key, f"第 {page_no} 页未记为已检查。{r1['message']}", r1.get("blocked"))
                         return
                     if end and (sequential or page_no == 1 or not total_pages):
+                        if visits == 1 and re.search(r"HTTP\s*(404|410)", r1["message"]):
+                            progress.list_issue(source_key, r1["message"])
+                        else:
+                            progress.update(source_key, listing="已读完" if visits > 1 else "无结果")
                         return
                     if sequential:
                         # 按页面原始挂牌去重，不能把「全是历史地址」误判为首页回落。
@@ -817,6 +832,8 @@ class TaskRunner:
                             if r1.get("page_ok") is False:  # 确定性信号才写缓存
                                 store.page_limit_set(skey, total_pages)
                         continue
+                    progress.update(source_key, listing="已读取" if r1["candidates"] else "无匹配",
+                                    add={"candidates": len(r1["candidates"])})
                     deferred = 0
                     if not sequential and not total_pages and r1.get("total_pages"):
                         est = int(r1["total_pages"])
@@ -927,6 +944,7 @@ class TaskRunner:
                         label = feed_of(key)[1]
                         if batch is None:
                             if key not in incomplete:
+                                progress.list_finished(key)
                                 self.emit(f"{label} 搜索结束，退出轮询")
                         elif batch:
                             self.emit(f"{label} 产出 {len(batch)} 个候选，开始去重派发")
@@ -1016,7 +1034,10 @@ class TaskRunner:
 
         if manual_urls:
             self.emit(f"检测到 {len(manual_urls)} 条手动房源链接，跳过自动搜索（反爬兜底模式）...")
+            progress.update(source, listing="手动读取中")
             r1 = read_with_recovery(lambda: _manual_candidates(manual_urls, source))
+            progress.update(source, listing="手动链接" if r1["candidates"] else "未解析",
+                            add={"candidates": len(r1["candidates"])})
             self.emit(f"步骤1结果：{r1['message']}", "pass" if r1["status"] == "pass" else "warn")
             if r1["screenshot"]:
                 self._push({"__screenshot__": {"step": "step1", "path": r1["screenshot"]}})
@@ -1072,6 +1093,7 @@ class TaskRunner:
             self._wstat(wid)["started_at"] = time.time()
             with self._stats_lock:
                 self.processed += 1
+            progress.update(c_source, add={"processed": 1})
 
             # 查重前置：与收录表比对
             if store.is_known_address(addr):
@@ -1161,8 +1183,14 @@ class TaskRunner:
             if cand.get("listing_url") and need_detail:
                 self.current_step = "补抓详情页"
                 self.emit("补抓详情页（价格/经纪人/面积/套间表）...")
-                info = (self._loopnet_detail(cand["listing_url"]) if c_source == "loopnet"
-                        else read_with_recovery(lambda: c_feed.fetch_broker_info(cand["listing_url"])))
+                progress.update(c_source, add={"reading": 1})
+                try:
+                    info = (self._loopnet_detail(cand["listing_url"]) if c_source == "loopnet"
+                            else read_with_recovery(lambda: c_feed.fetch_broker_info(cand["listing_url"])))
+                except Exception:
+                    progress.update(c_source, detail="读取异常", issue="详情页读取异常", add={"reading": -1})
+                    raise
+                progress.detail_result(c_source, info)
                 # 详情失效不能靠卡片放行。临时故障下仅保留独立的 Crexi API 套间证据。
                 unavailable = (info.get("blocked") or info.get("status") == "fail"
                                or info.get("unverified_address") or (
@@ -1190,6 +1218,7 @@ class TaskRunner:
                         card_unit and det_unit and card_unit.casefold() != det_unit.casefold()
                 )):
                     self.emit("  详情页地址缺失或与列表不一致，忽略该页数据", "warn")
+                    progress.update(c_source, detail="未核实", issue="详情页地址与挂牌不一致")
                     rejected_detail = True
                     info = {}
                 if rejected_detail and not strict_listing:
@@ -1713,6 +1742,7 @@ class TaskRunner:
                 self.worker_stats.setdefault(
                     wid, {"addr": addr, "last": "", "level": "", "ts": 0.0, "pass": 0,
                           "started_at": 0.0})["pass"] += 1
+            progress.update(c_source, add={"approved": 1})
             self.emit(f"✓ 地址核查通过并归档：{addr}", "pass")
             inflight.pop(wid, None)
 
@@ -1799,6 +1829,8 @@ class TaskRunner:
                         return
                     with self._stats_lock:
                         self._busy.add(wid)
+                    worker_source = (cand.get("source") or source).strip().lower()
+                    progress.update(worker_source, add={"busy": 1})
                     self._wid_tls.record_id = None
                     self._wstat(wid).update(addr=cand.get("address", ""), ts=time.time(),
                                             started_at=time.time(), last="接收候选", level="info")
@@ -1824,7 +1856,8 @@ class TaskRunner:
                         if rid:
                             if self.stopped or approved >= target:
                                 store.flush_running_records(rid)
-                            self._record_evidence(rid)
+                            self._record_evidence(rid, final=True)
+                        progress.update(worker_source, add={"busy": -1})
                         with self._stats_lock:
                             self._busy.discard(wid)
             finally:
@@ -1970,7 +2003,7 @@ def recheck_steps_34(record_id: int) -> dict:
             tag = f"r{record_id}"
             shots = [s for s in (rec.get("screenshots") or []) if s]
             # 房源照片：优先复用已下载的，没有再抓一次（给 AI 做外观比对用）
-            photos = [s for s in shots if "photo" in s.lower()][:3]
+            photos = listing_photos(record_id, shots)[:3]
             if url and not photos:
                 try:
                     photos = streetview.grab_listing_photos(url, tag=tag) or []
@@ -1990,6 +2023,10 @@ def recheck_steps_34(record_id: int) -> dict:
                       "message": f"街景步骤异常: {type(e).__name__}: {e}"}
             r3 = _check_response(r3, "街景")
             r4 = _check_response(r4, "查重")
+            if "_photo_sv_" in (r3.get("screenshot") or ""):
+                # 成功补拍后只展示本次全景。失败时仍保留原记录的街景。
+                shots = [p for p in shots if not re.search(
+                    rf"(?:^|[\\/])r{record_id}_(?:photo_sv|maps_|streetview_)", p, re.I)]
             for s in [r3.get("screenshot", ""), *(r3.get("extra_shots") or []),
                       r4.get("screenshot", ""),
                       *(r3.get("photos") or [])]:  # 补抓的房源照片一并入档

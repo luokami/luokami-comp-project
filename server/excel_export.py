@@ -9,7 +9,6 @@
   _photo_sv* 是已裁好的街景兜底展示图，照常计入房源照片。
 """
 import mimetypes
-import os
 import re
 import time
 from pathlib import Path
@@ -77,13 +76,13 @@ def _classify_shots(screenshots: list) -> tuple:
     只排除未裁剪的原始核查截图（_maps_时间戳 / _streetview_时间戳，
     带网页元素不能进展示）。不再只取第一张/前两张。"""
     smarty, photos, oc = [], [], []
-    raw_sv = re.compile(r"_(?:maps|streetview)(?:_\d+)?\.(?:png|jpe?g|webp)$", re.I)
+    raw_sv = re.compile(r"^r\d+_(?:maps|streetview)(?:_|\.|$)", re.I)
     for p in screenshots or []:
         if not p:
             continue
         name = Path(p).name
         low = name.lower()
-        if raw_sv.search(name):
+        if raw_sv.search(name) or not Path(p).is_file():
             continue
         if "smarty" in low:
             smarty.append(p)
@@ -210,74 +209,20 @@ def _backfill_one(r: dict, mode: str) -> list:
         return []
 
 
+def _has_photo(record):
+    return any("_photo" in Path(p).name.lower() and Path(p).is_file()
+               for p in record.get("screenshots") or [] if p)
+
+
 def _backfill_parallel(records: list) -> None:
-    """并行后台补图（2026-11-30 用户指正：核查步骤3早已抓过街景截图，
-    文件就在 data/screenshots——先直接复用磁盘现成图（零浏览器秒级），
-    磁盘真没有的才开浏览器抓 Google 街景当展示图；多工人并行）。"""
+    """旧版按文件名捡最后两张，可能导出黑屏、街道或旧地址。只用已筛选的展示图。"""
     import queue as _queue
-    import re as _re
-    import shutil
     import threading
 
-    from . import config
-
-    need = []
-    for r in records:
-        shots = r.get("screenshots") or []
-        if not any("photo" in Path(p or "").name.lower() for p in shots):
-            if (r.get("address") or "").strip() or (r.get("listing_url") or "").strip():
-                need.append(r)
-    _BACKFILL_STATE["total"] = len(need)
-    if not need:
-        return
-
-    total = len(need)
-
-    # ---- 第 0 步：挂磁盘现成街景图（核查步骤3的 r{id}_maps_*/_streetview_*），零浏览器 ----
-    shots_dir = Path(config.SHOTS_DIR)
-    sv_re = _re.compile(r"^(r\d+)_(?:maps|streetview)(?:_\d+)?\.(?:png|jpe?g|webp)$", _re.I)
-    by_tag: dict = {}
-    try:
-        names = sorted(os.listdir(shots_dir))
-    except OSError:
-        names = []
-    for f in names:
-        m = sv_re.match(f)
-        if m:
-            by_tag.setdefault(m.group(1).lower(), []).append(f)
-
-    remaining = []
-    mounted = 0
-    for r in need:
-        rid = r["id"]
-        files = by_tag.get(f"r{rid}") or []
-        if not files:
-            remaining.append(r)
-            continue
-        # 取最后两张（时间戳命名，越后越新；正对建筑的朝向通常在后面）
-        picked = files[-2:]
-        new_paths = []
-        for i, f in enumerate(picked):
-            dst = shots_dir / f"r{rid}_photo_sv_imp{i}{Path(f).suffix or '.png'}"
-            try:
-                shutil.copyfile(shots_dir / f, dst)
-                new_paths.append(str(dst))
-            except OSError:
-                pass
-        if new_paths:
-            _backfill_write_back(rid, new_paths)
-            _BACKFILL_STATE["done"] += 1
-            _BACKFILL_STATE["ok"] += 1
-            mounted += 1
-            _bprint(f"  [复用] #{rid} ✓ 挂载核查时已有街景图 {len(new_paths)} 张"
-                    f"（{_BACKFILL_STATE['done']}/{total}）")
-        else:
-            remaining.append(r)
-    if mounted:
-        _bprint(f"[导出兜底] 复用磁盘现成街景图完成：{mounted} 条（"
-                f"{len(remaining)} 条磁盘无图需现抓）。")
-
-    if not remaining:
+    remaining = [r for r in records if not _has_photo(r) and (r.get("address") or "").strip()]
+    total = len(remaining)
+    _BACKFILL_STATE["total"] = total
+    if not total:
         return
 
     n_workers = 3
@@ -285,7 +230,7 @@ def _backfill_parallel(records: list) -> None:
     for r in remaining:
         q.put(r)
     lock = threading.Lock()
-    _bprint(f"[导出兜底] {len(remaining)} 条记录磁盘无现成街景，后台并行补抓开始"
+    _bprint(f"[导出兜底] {len(remaining)} 条记录无可用展示图，后台并行补抓开始"
             f"（{n_workers} 线程直出 Google 街景）...")
 
     def worker(wid: int) -> None:
@@ -361,8 +306,7 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
     缺照片的记录不在本次导出里等（导出立即完成）；后台线程补图写库，
     下次导出就带上。前端在导出后轮询 /api/photo-backfill-status 提示用户。"""
     missing = [r for r in records
-               if not any("photo" in Path(p or "").name.lower()
-                          for p in (r.get("screenshots") or []))
+               if not _has_photo(r)
                and ((r.get("address") or "").strip()
                     or (r.get("listing_url") or "").strip())]
     if missing:
@@ -372,8 +316,7 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
             if r["id"] in fresh:
                 r["screenshots"] = fresh[r["id"]].get("screenshots") or r.get("screenshots")
         still = [r for r in records
-                 if not any("photo" in Path(p or "").name.lower()
-                            for p in (r.get("screenshots") or []))
+                 if not _has_photo(r)
                  and ((r.get("address") or "").strip()
                       or (r.get("listing_url") or "").strip())]
         if still:

@@ -2,16 +2,17 @@
 import hashlib
 import json
 import math
-import os
 import re
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, quote_plus, urlsplit
 
 import httpx
 
 from .. import config, deepseek_client, proxy_runtime
-from ..browser import goto_retry as _goto_retry, new_page, read_with_recovery, safe_close, shot
+from ..browser import (goto_retry as _goto_retry, interruptible_sleep, new_page,
+                       read_with_recovery, safe_close, shot, stop_requested)
 
 # 站点通用占位图（默认城市天际线插图、logo 等）在几十个房源里字节完全相同。
 # 按内容哈希登记：同一张图出现在 ≥3 个不同房源 → 判为占位图，后续直接丢弃。
@@ -88,7 +89,8 @@ def _is_shared_photo(body: bytes, tag: str) -> bool:
 
 def _strip_unit(address: str) -> str:
     """SOP：街景搜索前去掉房间号 Ste/Suite/Room。"""
-    return re.sub(r"\b(suite|ste|room|rm|unit|#)\s*\w+", " ", address, flags=re.I).strip(" ,")
+    return re.sub(r"(?:\b(?:suite|ste|room|rm|unit)\b\.?|\s#)\s*[\w-]+", " ",
+                  address, flags=re.I).strip(" ,")
 
 
 def _save_photo(body: bytes, tag: str, idx: int) -> str | None:
@@ -298,11 +300,7 @@ def _usable_street_image(path: str) -> bool:
 
 
 def _crop_clean(path: str) -> str:
-    """裁掉街景 UI，并自动把裁切框对准建筑带（不是固定 y 范围）。
-
-    旧框 y:90-760 把下半屏整条马路都裁进去，导出图主体变成天空+马路+电线杆。
-    建筑立面在图像里垂直边缘最密集：按行统计 x:450-1400 的横向灰度差，
-    取 420px 窗口内边缘能量最大的一段作为建筑带，自动避开上方天空和下方路面。"""
+    """保留镜头中心的建筑，减少天空、地面和侧边控件。"""
     try:
         import numpy as np
         from PIL import Image
@@ -310,15 +308,15 @@ def _crop_clean(path: str) -> str:
         img = Image.open(path)
         w, h = img.size
         sx, sy = w / 1440.0, h / 900.0
-        x0, x1 = int(450 * sx), int(1400 * sx)
-        win = int(420 * sy)
+        x0, x1 = int(230 * sx), int(1210 * sx)
+        win = int(520 * sy)
         if x1 <= x0 or win >= h - 80:
             return path
         gray = np.asarray(img.convert("L").crop((x0, 0, x1, h)), dtype=np.float32)
         energy = np.abs(np.diff(gray, axis=1)).mean(axis=1)
         sums = np.convolve(energy, np.ones(win), mode="valid")
         ys = np.arange(len(sums))
-        lo, hi = int(60 * sy), h - win - int(60 * sy)
+        lo, hi = int(105 * sy), h - win - int(130 * sy)
         ok = (ys >= lo) & (ys <= hi)
         if not ok.any():
             return path
@@ -345,22 +343,6 @@ def _img_diff(a: str, b: str) -> float:
         return 255.0
 
 
-def _activate_panorama(page) -> None:
-    """等待街景画布完成绘制并点击激活，禁止在未渲染时截图。"""
-    try:
-        canvas = page.locator("#widget-scene-canvas").first
-        if canvas.count():
-            canvas.click(timeout=6000)
-        # Google 街景使用 WebGL 画布，等待画布尺寸和像素稳定后再截图。
-        page.wait_for_function("""() => {
-            const c = document.querySelector('#widget-scene-canvas');
-            return c && c.width > 300 && c.height > 200;
-        }""", timeout=15000)
-        page.wait_for_timeout(2500)
-    except Exception:
-        page.wait_for_timeout(2500)
-
-
 _GOOGLE_LOCK = threading.Lock()
 _GOOGLE_LAST = 0.0
 _GOOGLE_MIN_GAP = 1.5      # 秒；6 工人同时打 Google 容易触发 recaptcha，做全局平滑
@@ -370,12 +352,10 @@ def _google_throttle() -> None:
     """所有工人共用的 Google Maps 请求最小间隔（不持锁 sleep，避免排队堵死）。"""
     global _GOOGLE_LAST
     with _GOOGLE_LOCK:
-        last = _GOOGLE_LAST
-    wait = _GOOGLE_MIN_GAP - (time.time() - last)
-    if wait > 0:
-        time.sleep(wait)
-    with _GOOGLE_LOCK:
-        _GOOGLE_LAST = time.time()
+        now = time.monotonic()
+        _GOOGLE_LAST = max(now, _GOOGLE_LAST + _GOOGLE_MIN_GAP)
+        wait = _GOOGLE_LAST - now
+    interruptible_sleep(wait)
 
 
 def _google_blocked(page) -> bool:
@@ -403,183 +383,166 @@ def _bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return (math.degrees(math.atan2(x, y)) + 360) % 360
 
 
-def _building_heading(page, coords) -> float | None:
-    """问 Google Maps 页面自己的 StreetViewService：最近的拍摄点在哪。
+def _panorama(url):
+    """读取 Maps 实际打开的拍摄点、镜头方向和全景 ID。排除用户上传的室内全景。"""
+    view = re.search(r"/@(-?[\d.]+),(-?[\d.]+),[\d.]+a,[\d.]+y,(?:(-?[\d.]+)h,)?[\d.]+t", url)
+    pano = re.search(r"!1s([\w-]+)!2e0(?:!|$)", url)
+    if not (view and pano):
+        return None
+    lat, lon, heading = map(float, view.groups("0"))
+    if not (lat or lon):
+        return None
+    return lat, lon, heading, pano[1]
 
-    拿到拍摄点坐标后，用房源坐标算方位角，直接一次导航正对建筑；
-    不用四朝向乱碰，也不用额外 AI 挑图（那次 DeepSeek 调用要几十秒）。
-    任何异常都返回 None，调用方回退到 0/180 两朝向。"""
+
+def _open_address_view(page, address):
+    """优先点精确地址的街景入口，保留 Google 选定的路边拍摄点和朝向。"""
+    _google_throttle()
+    _goto_retry(page, "https://www.google.com/maps/search/?api=1&query=" + quote_plus(address),
+                timeout=30000, wait=3000, retries=0)
+    if _google_blocked(page):
+        return None
+    pin = None
     try:
-        lat, lon = float(coords[0]), float(coords[1])
-        pano = page.evaluate("""([lat, lon]) => new Promise(resolve => {
-            try {
-                const svc = new google.maps.StreetViewService();
-                svc.getPanorama({location: new google.maps.LatLng(lat, lon), radius: 120},
-                    data => {
-                        const ll = data && data.location && data.location.latLng;
-                        resolve(ll ? [ll.lat(), ll.lng()] : null);
-                    });
-            } catch (e) { resolve(null); }
-            setTimeout(() => resolve(null), 8000);
-        })""", [lat, lon])
-        if pano and len(pano) == 2:
-            return _bearing(float(pano[0]), float(pano[1]), lat, lon)
+        page.wait_for_url(re.compile(r"/place/.*!3d-?[\d.]+!4d"), timeout=12000)
+        point = re.search(r"!3d(-?[\d.]+)!4d(-?[\d.]+)", page.url)
+        if point and "/place/" in page.url:
+            pin = tuple(map(float, point.groups()))
+            button = page.locator('button[aria-label="Street View"],button[aria-label="街景"]').first
+            button.wait_for(state="visible", timeout=6500)
+            # 只用当前地址街景按钮的预览，侧栏“最近查看”的缩略图可能属于另一地址。
+            preview = button.locator('img[src*="streetviewpixels"]').first
+            if preview.count():
+                params = parse_qs(urlsplit(preview.get_attribute("src")).query)
+                pano = params.get("panoid", [""])[0]
+                if re.fullmatch(r"[\w-]{22}", pano) and "yaw" in params:
+                    return *pin, float(params["yaw"][0]), pano
+            button.click(timeout=3500)
+            page.wait_for_url(re.compile(r",[\d.]+a,[\d.]+y,"), timeout=9000)
+            page.wait_for_timeout(1800)
+            view = _panorama(page.url)
+            if view:
+                return view
     except Exception:
         pass
-    return None
+    if _google_blocked(page):
+        return None
+
+    # 无地址卡时才用普查局坐标。坐标只是目标点，方位从实际相机位置反算。
+    pin = pin or _geocode(address)
+    if not pin:
+        return None
+    _google_throttle()
+    _goto_retry(page, f"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={pin[0]}%2C{pin[1]}",
+                timeout=30000, wait=8500, retries=0)
+    view = _panorama(page.url)
+    if not view or _google_blocked(page):
+        return None
+    lat, lon, _, pano = view
+    return lat, lon, _bearing(lat, lon, *pin), pano
 
 
-_HEADINGS = (0, 180)      #  fallback directions when Google pano metadata unavailable
-
-
-def _capture_street_views(page, coords, tag: str, max_views: int = 2) -> list:
-    """最多两次导航：先开 0° 让页面加载 google.maps，用它自己的
-    StreetViewService 查最近拍摄点，算出正对房源的方位角，第二次直接转过去；
-    查不到时第二次用 180° 兜底。裁切仍按垂直边缘能量对准建筑带。
-
-    2026-12-14 提速：四朝向全采 + DeepSeek 二次挑图让单条步骤3涨到
-    117~147 秒（用户截图实证）。现在砍掉额外 AI 调用，最多两次导航，
-    展示图优先用正对建筑的视角。"""
-    lat, lon = coords
-    headings = [0]
-    target = None
-    candidates = []          # [(heading, path), ...]
-    for heading in headings:
-        _google_throttle()
-        url = (f"https://www.google.com/maps/@?layer=c&cbll={lat},{lon}"
-               f"&cbp=12,{heading},0,0,0")
-        try:
-            _goto_retry(page, url, timeout=45000, wait=8000)
-            if _google_blocked(page):
-                print("[Google Maps] 出口 IP 触发 reCAPTCHA，跳过本次街景（不空等重试）", flush=True)
-                break
-            _activate_panorama(page)
-            if heading == 0:
-                # 页面已经加载了 google.maps：问它最近街景拍摄点在哪，
-                # 算出正对房源的方位角，第二次导航直接转过去（不再瞎碰四朝向、
-                # 也不再额外调用 DeepSeek 挑图）。失败则退回相反方向兜底。
-                target = _building_heading(page, coords)
-                headings.append(round(target) % 360 if target is not None else 180)
-        except Exception:
-            continue
-        s = shot(page, f"{tag}_maps") or ""
-        if not s:
-            continue
-        if _google_blocked(page):
-            print("[Google Maps] 截图时为 reCAPTCHA 页，跳过本次街景", flush=True)
-            break
-        if not _usable_street_image(s):
-            # Google 全景画布可能尚未完成绘制（慢代理下瓦片加载要更久），
-            # 分两轮等待重拍，黑屏/白屏不送给 AI。
-            ok, blocked = False, False
-            for extra in (3000, 6000):
-                page.wait_for_timeout(extra)
-                retry = shot(page, f"{tag}_maps_retry") or ""
-                if retry and _google_blocked(page):
-                    print("[Google Maps] 重试时为 reCAPTCHA 页，停止重试", flush=True)
-                    blocked = True
-                    break
-                if retry and _usable_street_image(retry):
-                    s = retry
-                    ok = True
-                    break
-            if blocked:
-                break
-            if not ok:
-                continue
-        s = _crop_clean(s)
-        if not _usable_street_image(s):
-            continue
-        # 去重：与已有视角几乎同画面则跳过
-        if any(_img_diff(s, t) < 8.0 for _, t in candidates):
-            try:
-                from pathlib import Path
-                Path(s).unlink(missing_ok=True)
-            except Exception:
-                pass
-            continue
-        candidates.append((heading, s))
-
-    if not candidates:
+def _capture_street_views(page, address, tag):
+    """锁定一个街边全景，从地址方向开始每隔 90° 拍一张，保留实际朝向。"""
+    view = _open_address_view(page, address)
+    if not view:
         return []
-    if target is not None:
-        # 正对建筑的视角排第一：check_street_view 用第一张当展示图
-        candidates.sort(key=lambda item: 0 if abs(((item[0] - target + 180) % 360) - 180) < 15 else 1)
-    return [p for _, p in candidates[:max_views]]
+    lat, lon, target, pano = view
+
+    def capture(heading):
+        _google_throttle()
+        url = (f"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={lat}%2C{lon}"
+               f"&pano={pano}&heading={heading}&pitch=6&fov=90")
+        _goto_retry(page, url, timeout=30000, wait=3000, retries=0)
+        if _google_blocked(page):
+            return None
+        # 不点击画布，点击可能沿街移动到另一个拍摄点。
+        page.wait_for_function("""() => {
+            const text = document.body.innerText;
+            return /Google Street View|Google 街景/i.test(text)
+                && !/No Street View imagery|无街景图像/i.test(text)
+                && [...document.querySelectorAll('canvas')].some(c => c.width > 300 && c.height > 200);
+        }""", timeout=9500)
+        for delay in (2600, 3800):
+            page.wait_for_timeout(delay)
+            actual = _panorama(page.url)
+            if not actual or actual[3] != pano or abs((actual[2]-heading+180) % 360-180) > 3:
+                continue
+            path = shot(page, f"{tag}_maps_{lat}_{lon}_{heading}_{pano}")
+            if not path:
+                continue
+            if not _usable_street_image(path) or not _usable_street_image(_crop_clean(path)):
+                Path(path).unlink(missing_ok=True)
+                continue
+            return path
+        return ""
+
+    shots = []
+    for offset in (0, 90, 180, 270):
+        heading = round(target + offset) % 360
+        # 首个方向缺失时重试一次，避免把对街误标为目标方向。
+        attempts = 2 if offset == 0 else 1
+        for attempt in range(attempts):
+            if stop_requested():
+                return []
+            try:
+                path = capture(heading)
+            except Exception as exc:
+                if not shots and attempt == attempts - 1:
+                    raise
+                print(f"[Google Maps] {tag} {heading}° 未完成: {type(exc).__name__}", flush=True)
+                continue
+            if path is None:  # Google 验证页
+                return shots
+            if path:
+                if any(_img_diff(path, other) < 8 for other in shots):
+                    Path(path).unlink(missing_ok=True)
+                else:
+                    shots.append(path)
+                break
+        if not shots:
+            break
+    return shots
 
 
-# 对外别名：pipeline 在预筛阶段先抓照片，步骤3 直接复用（免重复开详情页）
 grab_listing_photos = _grab_listing_photos
 
 
-def grab_streetview_as_photo(address: str, tag: str) -> list:
-    """为没有房源照片的记录生成展示图：Google 街景正对建筑一张，
-    裁掉 UI 后按 `_photo` 命名落盘（展示通道按文件名归类，自动进
-    Excel「房源照片」列与记录页缩略图）。
-
-    用户要求（2026-11-30）：CBRE 等源抓不到数据源原图时，展示图用
-    Google Maps 街景，不能留空。仅作展示，不参与 AI 外观比对。"""
-    from pathlib import Path as _Path
-    q = _strip_unit(address)
-    coords = _geocode(q)
-    if not coords:
-        return []
-    page = new_page()
-    try:
-        shots = _capture_street_views(page, coords, tag, max_views=1)
-    except Exception:
-        shots = []
-    finally:
-        safe_close(page)
-    out = []
-    for i, s in enumerate(shots):
-        if not s or not os.path.exists(s):
-            continue
-        suffix = _Path(s).suffix or ".png"
-        p = _Path(config.SHOTS_DIR) / f"{tag}_photo_sv{i}{suffix}"
-        try:
-            _Path(s).rename(p)
-            out.append(str(p))
-        except Exception:
-            out.append(s)
-    return out
-
-
 def _read_maps(address, tag, photos):
-    q = _strip_unit(address)
     page = new_page()
-    street_shots = []
     try:
-        coords = _geocode(q)
-        if coords:
-            street_shots = _capture_street_views(page, coords, tag)
-        if not street_shots:
-            # 坐标直开失败兜底：普通搜索 + 点击街景按钮
-            maps_url = f"https://www.google.com/maps/search/?api=1&query={q.replace(' ', '+')}"
-            _goto_retry(page, maps_url, timeout=45000, wait=6000)
-            try:
-                sv = page.locator("button[aria-label*='Street View'], button[aria-label*='街景'],"
-                                  " a[aria-label*='Street View']").first
-                if sv.count():
-                    sv.click(timeout=5000)
-                    page.wait_for_timeout(4000)
-                    s = shot(page, f"{tag}_streetview") or ""
-                    if s and _usable_street_image(s):
-                        cleaned = _crop_clean(s)
-                        if _usable_street_image(cleaned):
-                            street_shots = [cleaned]
-            except Exception:
-                pass
-    except Exception as e:
-        try:
-            err_shot = shot(page, f"{tag}_maps_error") or ""
-        except Exception:
-            err_shot = ""
-        return {"status": "suspect", "screenshot": err_shot, "extra_shots": [],
-                "message": f"Google Maps 访问失败: {e}", "detail": {}, "photos": photos}
+        return _capture_street_views(page, _strip_unit(address), tag)
+    except Exception as exc:
+        return {"status": "suspect", "screenshot": "", "extra_shots": [],
+                "message": f"Google Maps 访问失败: {exc}", "detail": {}, "photos": photos}
     finally:
         safe_close(page)
-    return street_shots
+
+
+def _promote_view(shots, best):
+    """将选中的街景移到首位。改名后仅引用新路径，保留时间戳，补跑不会覆盖旧图。"""
+    if type(best) is not int or not 1 <= best <= len(shots):
+        return False
+    source = Path(shots[best - 1])
+    display = source.with_name(source.name.replace("_maps_", "_photo_sv_", 1))
+    if display == source:
+        return False
+    try:
+        source.rename(display)
+    except OSError:
+        return False
+    shots.pop(best - 1)
+    shots.insert(0, str(display))
+    return True
+
+
+def grab_streetview_as_photo(address: str, tag: str) -> list:
+    """导出补图只用筛选过的建筑外观。"""
+    shots = _read_maps(address, tag, [])
+    if not isinstance(shots, list) or not shots:
+        return []
+    picked = deepseek_client.pick_best_streetviews(shots)
+    return shots[:1] if picked and _promote_view(shots, picked[0]) else []
 
 
 def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
@@ -598,57 +561,30 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
         return {"status": "suspect", "screenshot": "", "extra_shots": [],
                 "message": "街景未完成渲染或截图全黑，已跳过本次外观判定", "detail": {},
                 "photos": photos}
-    if not photos:
-        # 全自动模式：无照片可比对时跳过外观环节（街景图已留档），不卡流程。
-        # 但展示图不能没有（用户要求：CBRE 等抓不到数据源原图的记录，
-        # 用 Google 街景充当展示照片）——已有街景图改名成 _photo 挂展示通道。
-        display = []
-        for i, s in enumerate(street_shots[:1]):
-            if s and os.path.exists(s):
-                from pathlib import Path as _Path
-                suffix = _Path(s).suffix or ".png"
-                p = _Path(config.SHOTS_DIR) / f"{tag}_photo_sv{i}{suffix}"
-                try:
-                    _Path(s).rename(p)
-                    display.append(str(p))
-                except Exception:
-                    display.append(s)
-        return {"status": "pass", "screenshot": street_shots[0],
-                "extra_shots": street_shots[1:],
-                "message": "未抓到房源照片，跳过外观比对（街景图已留档可追溯）", "detail": {},
-                "photos": display}
-
+    count = len(street_shots)
+    coverage = "360° 四向" if count == 4 else f"部分朝向 {count}/4"
+    result = {}
+    best = None
     try:
-        result = deepseek_client.compare_images(street_shots, photos[:3])
-    except Exception as e:
-        return {"status": "suspect", "screenshot": street_shots[0],
-                "extra_shots": street_shots[1:],
-                "message": f"DeepSeek 对比调用失败: {e}", "detail": {}}
-
-    conclusion = result.get("conclusion", "suspect")
-    status = {"pass": "pass", "reject": "fail"}.get(conclusion, "suspect")
-    reason = result.get("reason", "")
-    matched = "; ".join(result.get("matched_features", []) or [])
-    diffs = "; ".join(result.get("key_differences", []) or [])
-    msg = (f"AI 判定={conclusion} (置信度 {result.get('confidence', '?')}, "
-           f"街景 {len(street_shots)} 个视角) {reason}")
-    if matched:
-        msg += f" | 吻合: {matched[:120]}"
-    if diffs:
-        msg += f" | 差异: {diffs[:120]}"
-    # 街景图无条件转正为展示图（2026-12-01 用户要求：一直存档就能直接用，
-    # 不必区分有无数据源照片——有原图时街景图作为第二张并排展示）
-    display = []
-    for i, s in enumerate(street_shots[:1]):
-        if s and os.path.exists(s):
-            from pathlib import Path as _Path
-            suffix = _Path(s).suffix or ".png"
-            p = _Path(config.SHOTS_DIR) / f"{tag}_photo_sv{i}{suffix}"
-            try:
-                _Path(s).rename(p)
-                display.append(str(p))
-            except Exception:
-                display.append(s)
+        if not photos:
+            picked = deepseek_client.pick_best_streetviews(street_shots)
+            best = picked[0] if picked else None
+            status = "pass" if best else "suspect"
+            msg = ("未取得房源照片，已筛选街景外观，跳过比对" if best else
+                   "未取得房源照片，街景未选出可信的目标建筑外观，需人工复核")
+        else:
+            result = deepseek_client.compare_images(street_shots, photos[:3])
+            best = result.get("best_view")
+            conclusion = result.get("conclusion", "suspect")
+            status = {"pass": "pass", "reject": "fail"}.get(conclusion, "suspect")
+            msg = (f"AI 判定={conclusion} (置信度 {result.get('confidence', '?')}) "
+                   f"{result.get('reason', '')}")
+            for key, label in (("matched_features", "吻合"), ("key_differences", "差异")):
+                if result.get(key):
+                    msg += f" | {label}: {'; '.join(result[key])[:120]}"
+    except Exception as exc:
+        status, msg = "suspect", f"DeepSeek 对比调用失败: {exc}"
+    _promote_view(street_shots, best)
     return {"status": status, "screenshot": street_shots[0],
-            "extra_shots": street_shots[1:], "message": msg, "detail": result,
-            "photos": list(photos or []) + display}
+            "extra_shots": street_shots[1:], "message": f"{msg}（街景{coverage}）",
+            "detail": result, "photos": photos or []}
