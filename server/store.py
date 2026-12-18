@@ -645,6 +645,51 @@ def insert_record(d: dict, *, budget=None, previous_address="", attempted_ids=No
             con.close()
 
 
+def recent_broker_contacts(agent):
+    """只读取同一具名经纪人近期已通过的名片，调用方还需核对公司、电话和证据。"""
+    with _lock:
+        con = _con()
+        try:
+            rows = con.execute("""SELECT agent,phone,email,quality,listing_url,source,address
+                                  FROM records WHERE agent=? COLLATE NOCASE AND conclusion='通过'
+                                  AND phone<>'' AND email<>'' AND
+                                  datetime(created_at)>=datetime('now','localtime','-30 days')""",
+                               (agent,)).fetchall()
+            return [dict(dict(r), quality=_quality_dict(r["quality"])) for r in rows]
+        finally:
+            con.close()
+
+
+def save_verified_email(original, result):
+    """只写入原来那条已通过的记录，并在同一事务保留核价、选图等证据。"""
+    with _lock:
+        con = _con()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            raw = con.execute("SELECT * FROM records WHERE id=?", (original["id"],)).fetchone()
+            row = _row_to_dict(raw) if raw else None
+            if (not same_photo_record(row, original) or row["conclusion"] != "通过"
+                    or any(row[k] != original.get(k) for k in ("agent", "email", "phone"))):
+                return False
+            quality = row["quality"]
+            if quality.get("broker_context") != (original.get("quality") or {}).get("broker_context"):
+                return False
+            quality.setdefault("contacts", {})["email"] = {
+                k: result[k] for k in ("kind", "source", "url", "score")}
+            channels = quality.setdefault("contact_channels", [])
+            if "邮箱" not in channels:
+                channels.append("邮箱")
+            if "邮箱" in (quality.get("missing") or []):
+                quality["missing"].remove("邮箱")
+                quality["filled"] = quality.get("filled", 0) + 1
+            con.execute("UPDATE records SET email=?, quality=? WHERE id=?",
+                        (result["email"], _quality_json(quality), row["id"]))
+            con.commit()
+            return True
+        finally:
+            con.close()
+
+
 def save_street_export(record_id: int, original: dict, choices: dict) -> bool:
     """只写入属于该记录的视角选择。打开复核页后截图或其他证据有变则拒绝覆盖。"""
     with _lock:

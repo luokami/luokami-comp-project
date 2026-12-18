@@ -107,37 +107,36 @@ def api_records_delete_batch(body: dict):
 
 @app.post("/api/email-enrich")
 def api_email_enrich(body: dict):
-    """邮箱旁路反查（手动触发，独立于主线流水线，不占浏览器/Akamai）。
+    """历史通过记录按免费优先补全。默认演练不调用付费接口，不写库。"""
+    from server.email_enrich import enrich_record, is_missing
+    from server.steps.broker_directory import BrokerCache
 
-    body: {"limit": 50, "min_conf": 50, "dry_run": false}
-    """
-    if not store.config.APOLLO_API_KEY and not store.config.HUNTER_API_KEY:
-        return {"ok": False, "error": "未配置邮箱反查 key（data/config.json 的 apollo_api_key 或 hunter_api_key）"}
-    from server.email_enrich import find_email, is_missing
-
-    limit = int(body.get("limit") or 50)
-    min_conf = int(body.get("min_conf") or store.config.EMAIL_ENRICH_MIN_CONF)
-    dry_run = bool(body.get("dry_run"))
-
+    limit = body.get("limit", 50)
+    min_conf = body.get("min_conf", store.config.EMAIL_ENRICH_MIN_CONF)
+    dry_run = body.get("dry_run", True)
+    allow_paid = body.get("allow_paid", not dry_run)
+    if (type(limit) is not int or limit < 1 or type(min_conf) is not int or not 0 <= min_conf <= 100
+            or type(dry_run) is not bool or type(allow_paid) is not bool):
+        raise HTTPException(400, "请检查处理条数、分数和付费选项")
+    if not store.config.EMAIL_ENRICH_ENABLED:
+        return {"ok": False, "error": "邮箱补全已关闭"}
     recs = store.list_records(conclusion="通过")
     todo = [r for r in recs if is_missing(r.get("email")) and (r.get("agent") or "").strip()]
-    todo.sort(key=lambda r: r.get("id") or 0)
+    todo.sort(key=lambda r: r["id"])
     if todo and not proxy_runtime.check_once():
         return {"ok": False, "error": proxy_runtime.status()["message"]}
 
     hit = miss = skip = 0
-    done = []
+    done, cache = [], BrokerCache(limit=max(64, min(limit, len(todo))))
     for r in todo[:limit]:
-        email, score, status = find_email(r.get("agent"))
-        if status == "hit" and score >= min_conf:
+        result = enrich_record(r, dry_run=dry_run, cache=cache, min_conf=min_conf, allow_paid=allow_paid)
+        if result["status"] == "hit":
             hit += 1
-            if not dry_run:
-                store.update_record(r["id"], email=email, quality={})
-            done.append({"id": r["id"], "agent": r.get("agent"), "email": email, "score": score})
-        elif status == "miss":
+        elif result["status"] in ("miss", "free_miss"):
             miss += 1
         else:
             skip += 1
+        done.append({"id": r["id"], "agent": r["agent"], "email": None, "score": 0, **result})
     return {"ok": True, "pending": len(todo), "hit": hit, "miss": miss,
             "skip": skip, "dry_run": dry_run, "done": done}
 

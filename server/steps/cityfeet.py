@@ -4,7 +4,7 @@
   candidates: [{address, price, agent, phone, email, area, listing_url, spaces}]
 
 实测结构（Louisville, KY）：
-  * 列表页 /cont/<city-slug>/office-space-for-lease?pgnum=N，每页 30 条
+  * 列表页 /cont/<city-slug>-<state>/office-space-for-lease?pgnum=N，每页 30 条
     （`?page=2` 无效、`/2` 报 0 条，真正的翻页参数是 pgnum）
   * 卡片是 <article>，**内部没有链接**，详情 URL 在祖先 <a> 上
     （article.closest('a[href*="/cont/listing/"]')）
@@ -22,6 +22,7 @@ from .. import browser
 from ..addrutil import CITY_STATE_ZIP, listing_parts, matches_location, same_building
 from ..terms_quality import raw_quote
 from .contact_quality import extract_profile_url
+from .listing_phone import supplement_phone
 from .broker_directory import extract_brokerage, extract_broker_url
 from . import listing_access, paginate
 from .loopnet import (_broker_contact, _campus_address, _detail_meta, _parse_area, _parse_price,
@@ -69,17 +70,33 @@ _DETAIL_JS = r"""
             .filter(a => relevant(a) && !/[*•]/.test(a.innerText)).map(a => a.getAttribute('href'));
         contacts.push({name:names[0].innerText.trim(), links, text:card.innerText || ""});
     }
+    // 桌面版右侧名片只显示 Call，供手机使用的 tel 链接是同一名片的直接子节点。
+    // 只取具名且结构唯一的名片，链接文字须与目标号码一致，不点按钮或读取输入框。
+    const panels = [...root.querySelectorAll('.right-side > .contact-container')].filter(relevant);
+    if (panels.length === 1) {
+        const panel = panels[0];
+        const lines = panel.innerText.split('\n').map(s => s.trim()).filter(Boolean);
+        const tel = [...panel.querySelectorAll('a[href^="tel:" i]')];
+        const digits = s => s.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '');
+        if (lines[1] === 'Call' && lines[3] === 'First Name' && lines[4] === 'Last Name'
+                && lines.filter(s => s === 'Call').length === 1 && !panel.closest('form,[role=form]')
+                && tel.length === 1 && tel[0].parentElement === panel) {
+            const href = tel[0].getAttribute('href');
+            if (/^[+()\d.\s-]+$/.test(tel[0].textContent) && digits(href) === digits(tel[0].textContent))
+                contacts.push({name:lines[0], links:[href], text:lines[0]});
+        }
+    }
     return {body, rows, contacts, loading: document.readyState === "loading"};
 }
 """
 
 
 def _slug(city: str, state: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", f"{city}".strip().lower()).strip("-")
+    return re.sub(r"[^a-z0-9]+", "-", f"{city} {state}".lower()).strip("-")
 
 
-def _list_url(city: str, page: int) -> str:
-    url = f"{_BASE}/cont/{_slug(city, '')}/{_PTYPE}-space-for-lease"
+def _list_url(city: str, state: str, page: int) -> str:
+    url = f"{_BASE}/cont/{_slug(city, state)}/{_PTYPE}-space-for-lease"
     return f"{url}?pgnum={page}" if page > 1 else url
 
 
@@ -91,8 +108,8 @@ def _listing_address(text: str) -> str:
         if re.match(r"(?i)^(?:similar|nearby|other (?:properties|listings)|contact (?:us|broker)|"
                     r"broker information|listing agents?|property details|spaces? available)\b", line):
             break
-        # 城市、州、邮编后面可能还有一个街区标签，例如 “Atlanta, GA 30308  SoNo”。
-        line = re.sub(r"(?i)(\b[A-Z]{2}\s+\d{5}(?:-\d{4})?)\s{2,}[a-z][a-z .'’&-]*$", r"\1", line)
+        # 邮编后以双空格分隔的街区可能是 Pittsburg/Antioch。不能吞掉套间、第二个地址或报价。
+        line = re.sub(r"(?i)(\b[A-Z]{2}\s+\d{5}(?:-\d{4})?)\s{2,}[a-z][a-z .'’&/-]*$", r"\1", line)
         if CITY_STATE_ZIP.fullmatch(line) and i:
             line = f"{lines[i - 1]}, {line}"
         if listing_parts(line) and not re.search(r"\$|\b(?:SF|sqft|PPL|spaces? available)\b", line, re.I):
@@ -260,14 +277,7 @@ def parse_detail_text(text: str, *, rows=None, contacts=None) -> dict:
     header = re.split(r"(?im)^(?:Property Details|\d+ Spaces Available|Name\tSpace Use|First Name)\s*",
                       text, maxsplit=1)[0]
     spaces = _visible_spaces(lines) or _spaces_from_rows(rows)
-    contact = _broker_contact(contacts or [])
-    form = _form_contact(lines)
-    if not contact["agent"]:
-        contact = form
-    elif contact["agent"] == form["agent"] and not contact["phone"]:
-        contact["phone"] = form["phone"]
-    if form["agent"] == contact["agent"] and not contact["email"]:
-        contact["email"] = form["email"]
+    contact = _broker_contact(contacts or [], _form_contact(lines))
     meta = _detail_meta(text, spaces)
     meta.update(_campus_meta(text, address, spaces))
     if meta["is_campus"]:
@@ -281,7 +291,7 @@ def parse_detail_text(text: str, *, rows=None, contacts=None) -> dict:
 def search_candidates(city: str, state: str, price_min: int, price_max: int,
                       limit: int = 30, tag: str = "search", page: int = 1) -> dict:
     page_no = max(int(page or 1), 1)
-    url = _list_url(city, page_no)
+    url = _list_url(city, state, page_no)
     pg = None
     try:
         pg = browser.new_listing_page()
@@ -367,6 +377,7 @@ def fetch_broker_info(listing_url: str) -> dict:
         if not body:
             return {**info, **detail}
         detail["photo_urls"] = _photo_urls(pg)
+        supplement_phone(pg, listing_url, detail)
         if detail["agent"]:
             detail["profile_url"] = extract_profile_url(pg, detail["agent"], listing_url)
             detail["broker_url"] = extract_broker_url(pg, detail["agent"], listing_url)

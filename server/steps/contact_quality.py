@@ -201,13 +201,24 @@ class _People(HTMLParser):
 
 
 def _read_public_profile(url):
-    """一次匿名访问，不携带用户浏览器状态，不跟随重定向，不执行第三方脚本。"""
-    return proxy_runtime.run_connected(lambda: _stream_profile(url))
+    """只读匿名访问。连接失败或超时最多补试一次，HTTP 拒绝和无有效内容不重试。"""
+    def read():
+        nonlocal attempted
+        attempted += 1
+        return _stream_profile(url)
+
+    attempted = 0
+    try:
+        return proxy_runtime.run_connected(read)
+    except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.ConnectError):
+        if attempted != 1 or not proxy_runtime.wait_ready():
+            return ""
+        return _stream_profile(url)
 
 
-def _stream_profile(url):
-    deadline = time.monotonic() + 8
-    with httpx.stream("GET", url, follow_redirects=False, timeout=5, headers={"Accept-Encoding": "identity"},
+def _stream_profile(url, *, timeout=5):
+    deadline = time.monotonic() + max(8, timeout + 3)
+    with httpx.stream("GET", url, follow_redirects=False, timeout=timeout, headers={"Accept-Encoding": "identity"},
                       proxy=proxy_runtime.url() or None, trust_env=False) as r:
         if r.status_code != 200 or "text/html" not in r.headers.get("content-type", "").lower():
             return ""

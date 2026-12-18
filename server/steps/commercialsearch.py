@@ -102,7 +102,7 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
             if not cards and not _cc._blocked(body) and not _cc._NO_RESULTS.search(body.strip()):
                 cards = _read_cards(pg, seen)
                 body = (pg.evaluate("() => document.body.innerText") or "").lower()
-            shot = browser.shot(pg, f"{tag}_commercialsearch")
+            shot = browser.shot(pg, f"{tag}_commercialsearch", pending_fonts=True)
             if not _on_site(pg.url) or re.fullmatch(
                 r"/(?:commercial-real-estate|office)/us/[a-z]{2}/?", urlsplit(pg.url).path, re.I
             ):

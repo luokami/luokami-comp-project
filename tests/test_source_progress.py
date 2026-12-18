@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import tests
 from server import pipeline
-from server.source_progress import SourceProgress
+from server.source_progress import SourceProgress, detail_issue
 from tests import test_listing_pipeline as fixtures
 from tests.test_denied_pipeline import _result, _success
 
@@ -28,6 +28,13 @@ class SourceProgressTests(unittest.TestCase):
         self.assertEqual((row["issue"], row["detail"], row["reading"]), ("", "", 0))
         self.assertEqual((row["candidates"], row["processed"], row["approved"], row["retry"]),
                          (4, 2, 1, 1))
+
+    def test_detail_failure_only_displays_verified_reason(self):
+        self.assertEqual(detail_issue({"message": "net::ERR_CONNECTION_RESET https://secret"}),
+                         "详情页连接失败（ERR_CONNECTION_RESET）")
+        self.assertEqual(detail_issue({"http_status": 200, "blocked": True}), "详情页访问受限或需要验证")
+        self.assertEqual(detail_issue({"unverified_address": True, "retryable": True}),
+                         "详情页正文或地址未就绪")
 
     def test_blocked_list_and_blocked_detail_are_separate(self):
         fixtures.ListingPipelineTests.setUp(self)

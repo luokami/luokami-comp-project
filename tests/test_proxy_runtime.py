@@ -140,6 +140,17 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(p.url(), NEW)
             self.assertEqual(self.discover.call_count, 3)
 
+    def test_repeated_site_reset_returns_failure_after_one_retry(self):
+        result = {"status": "fail", "message": "net::ERR_CONNECTION_RESET at https://example.org/?sk=private",
+                  "retryable": True}
+        read = Mock(return_value=result)
+        with p.task(lambda: False, Mock()):
+            failure = browser.read_with_recovery(read)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(failure["message"], "站点连接失败（net::ERR_CONNECTION_RESET）")
+        self.assertNotIn("private", failure["message"])
+        self.assertFalse(failure["retryable"])
+
     def test_http_block_never_replayed(self):
         def read():
             browser.note_navigation_error(RuntimeError(OFFLINE))

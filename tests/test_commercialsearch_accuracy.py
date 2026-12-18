@@ -14,6 +14,19 @@ LIST = "https://www.commercialsearch.com/office/us/al/birmingham/"
 CARD = {"url": URL, "text": ADDRESS}
 
 
+class CampusAddressTests(unittest.TestCase):
+    def test_suite_with_separate_street_number_cannot_price_the_title_building(self):
+        body = ("400 Airpark Center Drive, Nashville, TN 37217\n1 Office Space\n"
+                "412 Airpark Center Drive\nSpace Type\nFlex - Office\nLease Rate\n"
+                "$17.50/SF/YR\nTotal Space\n6,419 SF\nSee Details\nContacts")
+        for feed in (cafe, search):
+            row, = feed._detail_fields({"body": body})["spaces"]
+            self.assertTrue(row["building_unverified"])
+            self.assertIsNone(row["monthly"])
+            row, = feed._detail_fields({"body": body.replace("412 Airpark", "400 Airpark")})["spaces"]
+            self.assertEqual(row["monthly"], 9361.04)
+
+
 class CommercialSearchAccuracyTests(unittest.TestCase):
     def test_waits_for_address_and_delayed_cards(self):
         pg = Mock()

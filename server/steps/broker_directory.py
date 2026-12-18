@@ -22,6 +22,9 @@ _SITES = {
     "Colliers": ("colliers.com", "/en/experts/"),
     "LevRose": ("levrose.com", "/team"),
     "Kidder Mathews": ("kidder.com", "/professionals/"),
+    "HREA": ("healthcarerea.com", "/seasoned-team-gallery"),
+    "Voit": ("voitco.com", "/brokers/"),
+    "SRS": ("srsre.com", "/people/"),
 }
 _ALIASES = {
     "cbre": "CBRE", "cbre inc": "CBRE", "cbre group": "CBRE",
@@ -30,9 +33,17 @@ _ALIASES = {
     "cushman wakefield": "Cushman & Wakefield", "cushman and wakefield": "Cushman & Wakefield",
     "colliers": "Colliers", "colliers international": "Colliers",
     "kidder mathews": "Kidder Mathews",
+    "hrea healthcare real estate advisors": "HREA", "healthcare real estate advisors": "HREA",
+    "voit real estate services": "Voit", "voit real estate services inc": "Voit",
+    "srs real estate partners": "SRS", "srs national net lease group": "SRS",
+    "srs real estate partners newport beach": "SRS",
     "levrose real estate": "LevRose", "levrose commercial real estate": "LevRose", "levrose": "LevRose",
 }
 _CREDENTIALS = re.compile(r"(?i)(?:[, ]+\s*(?:SIOR|CCIM|CPM|MBA|MAI|LEED AP))+$")
+_CA_TEAMS = {
+    "hl commercial real estate": "https://hlcre.com/our-team/",
+    "anderson senn commercial real estate": "https://anderson-senn.com/team/",
+}
 
 
 def _name(value):
@@ -45,6 +56,8 @@ def _key(value):
 
 def _company(value, city=""):
     value = str(value or "").strip()
+    if city.casefold() == "irvine":
+        value = re.sub(r"(?i)\s+-\s+(?:Irvine\s+)?\(?Orange County\)?(?:, California)?$", "", value)
     if re.search("[（(]", value):
         if not city or not re.search(rf"(?i)[（(]{re.escape(city)}[）)]$", value):
             return ""
@@ -94,7 +107,7 @@ def _official_url(value):
     for firm, (host, prefix) in _SITES.items():
         if u.scheme != "https" or u.netloc.lower() not in (host, "www." + host):
             continue
-        suffix = "" if firm == "LevRose" else r"[a-z0-9]+(?:[.-][a-z0-9]+){1,8}"
+        suffix = "" if firm in ("LevRose", "HREA") else r"[a-z0-9]+(?:[.-][a-z0-9]+){1,8}"
         if len(u.path) < 180 and re.fullmatch(re.escape(prefix) + suffix + r"/?", u.path, re.I):
             return firm, value
     return "", ""
@@ -123,10 +136,31 @@ class BrokerCache:
     def __init__(self, limit=64):
         self._lock = Lock()
         self._pages = {}
+        self._members = {}
+        self._paid = {}
         self.limit = limit
 
+    def members(self, key, read, *, paid=False):
+        """只共享原始检索结果，姓名、电话和公司必须逐条重新核对。"""
+        with self._lock:
+            # 已经提交过的付费请求须在整批内保留，包括失败或超时的请求。
+            entries = self._paid if paid else self._members
+            future = entries.get(key)
+            first = future is None
+            if first:
+                if not paid and len(entries) >= self.limit:
+                    self._members = entries = {k: f for k, f in entries.items() if not f.done()}
+                future = entries[key] = Future()
+        if first:
+            try:
+                result = read()
+            except Exception:
+                result = {"status": "unavailable"}
+            future.set_result(result)
+        return future.result()
+
     def read(self, url):
-        if not _official_url(url)[0]:
+        if url not in _CA_TEAMS.values() and not _official_url(url)[0]:
             return ""
         with self._lock:
             future = self._pages.get(url)
@@ -192,7 +226,7 @@ class _PublicPage(HTMLParser):
             self.rows.append(("text", value))
 
 
-def _region(lines, city, state):
+def _region(lines, city, state, *, require_state=False):
     # CBRE 的 Associated Office 和 JLL 的 “Phoenix | United States” 有不同排版。
     for i, s in enumerate(lines):
         line = s.strip()
@@ -204,9 +238,11 @@ def _region(lines, city, state):
             following = lines[i + 1] if i + 1 < len(lines) else ""
             if re.fullmatch(r"[A-Z]{2}(?: \d{5})?", following):
                 return following[:2] == state
-            return True
+            if not require_state:
+                return True
         if re.fullmatch(rf"{re.escape(city)}\s*\|\s*United States", line, re.I):
-            return True
+            if not require_state:
+                return True
     return False
 
 
@@ -286,7 +322,10 @@ def _cushman_mobile(rows, heads, person, city, state):
 
 def _kidder_card(rows, head, person, name, city, state):
     """官网人员页按 T（直线）、C（手机）、邮件排列，须与同一 Person 及办公室地址相符。"""
-    if not head or rows[head - 1][1].casefold() != f"{city}, {state}".casefold():
+    regions = {f"{city}, {state}".casefold()}
+    if city.casefold() == "irvine" and state == "CA":
+        regions.add("orange county, ca")  # 下方名片仍需明确写出 Irvine, CA
+    if not head or rows[head - 1][1].casefold() not in regions:
         return {}
     panel = [value for _, value in rows[head + 1:head + 21]]
     if "Contact" not in panel[:3]:
@@ -317,13 +356,31 @@ def _profile_parts(name):
         "ascii", "ignore").decode().lower().replace("'", ""))
 
 
-def _parse_page(html, firm, name, city, state, profile_url=""):
+def _parse_page(html, firm, name, city, state, profile_url="", *, require_region=False):
     domain = _SITES[firm][0]
     page = _PublicPage()
     page.feed(html)
     rows = page.rows
+    if firm == "HREA":
+        # 团队页按姓名、职务、电话、邮件、州执照排列，不能跨名片取邮箱。
+        matches = [i for i, (k, v) in enumerate(rows) if k == "text" and _key(v) == _key(name)]
+        if len(matches) != 1 or not any(k == "title" and "Healthcare Real Estate Advisors" in v
+                                        for k, v in rows):
+            return {}
+        i = matches[0]
+        values = [v for _, v in rows[i+1:i+6]]
+        if (len(values) != 5 or not re.fullmatch(r"(?i)(?:managing )?director|principal|partner", values[0])
+                or not _phone_key(values[1]) or values[2].lower() != "mailto:" + values[3].lower()
+                or not re.match(rf"^{re.escape(state)} (?:Broker )?License #", values[4])):
+            return {}
+        verified = _channels([values[3]], domain, name)
+        if verified:
+            verified["check_phone"] = values[1]
+        return verified
     if firm == "LevRose":
         # 该区域团队目录按姓名、直线、邮箱、Bio 排列；绝不跨到下一张名片。
+        if require_region:  # 团队共用页不能证明个人所在城市。
+            return {}
         matches = [i for i, (_, s) in enumerate(rows) if _key(s) == _key(name)]
         if (len(matches) != 1 or state != "AZ" or city.casefold() not in ("phoenix", "scottsdale")
                 or not any(k == "title" and "Arizona" in v for k, v in rows)):
@@ -360,6 +417,9 @@ def _parse_page(html, firm, name, city, state, profile_url=""):
         location = person.get("address") or person.get("workLocation") or {}
         if isinstance(location, dict):
             location = location.get("address", location)
+        if require_region and (not isinstance(location, dict) or not location.get("addressLocality")
+                               or not location.get("addressRegion")):
+            return {}
         if isinstance(location, dict):
             if (str(location.get("addressLocality") or city).strip().casefold() != city.casefold()
                     or str(location.get("addressRegion") or state).upper() != state):
@@ -410,12 +470,66 @@ def _parse_page(html, firm, name, city, state, profile_url=""):
         local.append(value)
         if not contact_end:
             channels.append(value)
-    if not _region(local, city, state):
+    if not _region(local, city, state, require_state=require_region):
         return {}
     return _channels(channels, domain, name)
 
 
-def lookup_broker(cand, *, cache=None):
+def phone_conflict(cand, found):
+    current = _phone_key(str(cand.get("phone") or ""))
+    other = _phone_key(str((found or {}).get("check_phone") or (found or {}).get("phone") or ""))
+    return bool(current and other and current != other)
+
+
+def _licensed_team(html, url, name, license_no):
+    """加州团队名录须精确匹配挂牌姓名和执照，拒绝页首总机和多人共号。"""
+    page = _PublicPage()
+    page.feed(html)
+    values = [v for _, v in page.rows]
+    indexes = [i for i, v in enumerate(values) if _key(v) == _key(name)]
+    if len(indexes) != 1:
+        return {}
+    pos = indexes[0]
+    if url == _CA_TEAMS["hl commercial real estate"]:
+        # 手机的链接与可见文字必须一致；不把 Office 的碎片号码拼在一起。
+        if "View Profile" not in values[pos:pos+20]:
+            return {}
+        end = values.index("View Profile", pos)
+        block = values[pos+1:end]
+        if (len(block) < 5 or block[1] != "DRE #: " + license_no or block.count("Mobile") != 1
+                or sum("DRE" in v.upper() for v in block) != 1
+                or any(k in ("h1", "h2", "h3") for k, _ in page.rows[pos+1:end])):
+            return {}
+        i = block.index("Mobile")
+        if any(not re.fullmatch(r"Office|(?:tel:)?[()+0-9 .-]+", v) for v in block[2:i]):
+            return {}
+        if i + 3 >= len(block) or not block[i+1].startswith("tel:") or block[i+3] != "Email":
+            return {}
+        phone = block[i+2]
+        if _phone_key(block[i+1][4:]) != _phone_key(phone):
+            return {}
+        start = pos
+    else:
+        if not pos or not re.fullmatch(r"DRE\s*#\s*" + license_no, values[pos-1], re.I):
+            return {}
+        start = pos - 1
+        end = next((i for i in range(pos + 1, len(values))
+                    if re.match(r"DRE\s*#|^Contact Us$", values[i], re.I) or
+                    page.rows[i][0] in ("h1", "h2", "h3") or
+                    re.fullmatch(r"[A-Z][a-z'-]+(?: [A-Z][a-z'-]+){1,4}", values[i])), len(values))
+        block = values[pos+1:end]
+        numbers = {v.removeprefix("tel:") for i, v in enumerate(block)
+                   if i and block[i-1].casefold() == "phone:" and _phone_key(v.removeprefix("tel:"))}
+        if len(numbers) != 1:
+            return {}
+        phone = numbers.pop()
+    key = _phone_key(phone)
+    if not key or any(_phone_key(v.removeprefix("tel:")) == key for v in values[:start] + values[end:]):
+        return {}
+    return {"phone": phone, "email": ""}
+
+
+def lookup_broker(cand, *, cache=None, require_region=False):
     """一次公开 GET。由公司及姓名找到人员页，再按页面实名、所在地和公司域名复核。"""
     try:
         agent = cand.get("agent") or ""
@@ -434,9 +548,24 @@ def lookup_broker(cand, *, cache=None):
         if named_link and not linked:
             return {}
         companies = [s for s in (cand.get("brokerage"), cand.get("company")) if s]
-        company = re.search(r"[（(]([^）)]+)[）)]\s*$", agent)
+        company = re.search(r"[（(](.*)[）)]\s*$", agent)
         if company:
             companies.append(company[1])
+        labels = {identity(v)[0] for v in companies}
+        if len(labels) == 1 and not linked and state == "CA" and not cand.get("phone"):
+            label = next(iter(labels))
+            if label.startswith("lee associates"):
+                from . import lee_associates
+                return lee_associates.lookup(cand, cache or BrokerCache())
+            if label in _CA_TEAMS:
+                number = re.sub(r"^CA\s+", "", str(cand.get("broker_license") or "").strip())
+                if not re.fullmatch(r"[0-9]{8}", number):
+                    return {}
+                url = _CA_TEAMS[label]
+                found = _licensed_team((cache or BrokerCache()).read(url), url, name, number)
+                if found:
+                    return dict(found, agent=agent, source=urlsplit(url).hostname, listing_url=url)
+                return {}
         firms = {_company(value, city) for value in companies}
         if linked:
             firms.add(linked)
@@ -450,13 +579,15 @@ def lookup_broker(cand, *, cache=None):
             if not 2 <= len(parts) <= 6:
                 return {}
             slug = ("." if firm == "JLL" else "-").join(parts)
-            url = f"https://www.{domain}{prefix}" + ("" if firm == "LevRose" else slug)
+            url = f"https://www.{domain}{prefix}" + ("" if firm in ("LevRose", "HREA") else slug)
+            if firm in ("Voit", "SRS"):
+                url = f"https://{domain}{prefix}{slug}" + ("/" if firm == "Voit" else "")
             if firm == "Kidder Mathews":
                 url = f"https://{domain}{prefix}{parts[-1]}-{parts[0]}/"
         html = (cache or BrokerCache()).read(url)
         if not html:
             return {}
-        found = _parse_page(html, firm, name, city, state, profile_url=url)
+        found = _parse_page(html, firm, name, city, state, profile_url=url, require_region=require_region)
         if not found or (cand.get("email") and found["email"] and
                          cand["email"].casefold() != found["email"].casefold()):
             return {}

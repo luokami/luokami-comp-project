@@ -17,8 +17,11 @@ import re
 import threading
 
 from .. import browser, proxy_runtime
+from ..addrutil import CITY_STATE_ZIP, matches_location
 from ..terms_quality import is_fee_label, offer_conditions, raw_quote, rent_part
-from .contact_quality import extract_profile_url
+from .contact_quality import _phone_key, extract_profile_url
+from .broker_directory import extract_broker_url
+from .listing_phone import supplement_phone
 from .listing_access import check_access
 from .loopnet import _parse_area, _parse_price
 
@@ -225,6 +228,7 @@ _RATE_MAX_YR = 200.0
 _RATE_MAX_MO = 20.0
 _AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _SIZE_LINE = re.compile(rf"({_AMOUNT})\s*(?:sq\.?\s*ft\.?|sf)", re.I)
+_ACRE_LINE = re.compile(rf"{_AMOUNT}\s*(?:acres?|ac\.?)", re.I)
 _RENT_LABEL = re.compile(r"^(?:lease rate|base rent|rent)\b\s*:?\s*", re.I)
 _QUOTE = re.compile(
     rf"\$\s*({_AMOUNT})\s*(?:/?\s*(sf|sq\.?\s*ft\.?)\s*)?(?:/|per\s+)\s*"
@@ -372,6 +376,13 @@ def _check_offer(space):
         space["price_uncertain"] = True
 
 
+def _land_space(name, area_raw, price):
+    """Crexi 会把 5.18 Acre 另标为 Rentable SqFt 5，不能据此换算或合并报价。"""
+    return dict(name=name, size="", area_raw=area_raw, rate="", raw_price=price,
+                monthly=None, price_uncertain=True, use_type="Land",
+                term_conflicts=[f"土地面积 {area_raw or '单位待核实'}，无可核实的可租平方英尺"])
+
+
 def _spaces_from_rows(rows: list) -> list:
     """套间块 → [{name, size, rate, monthly}]。
 
@@ -393,6 +404,11 @@ def _spaces_from_rows(rows: list) -> list:
         lines = (raw if isinstance(raw, list) else
                  [ln.strip() for ln in str(raw).splitlines() if ln.strip()])
         if not lines:
+            continue
+        acreage = next((line for line in lines[1:3] if _ACRE_LINE.fullmatch(line)), "")
+        if acreage:
+            name = _labeled_text(lines, r"space\s*/\s*unit\b") or lines[0]
+            spaces.append(_land_space(name, acreage, raw_quote("\n".join(lines))))
             continue
         size_text = (_labeled_text(lines, r"rentable\s+sqft")
                      or _labeled_text(lines, r"usable\s+sqft"))
@@ -501,6 +517,9 @@ def _broker_contact(brokers, brokerage="") -> dict:
     """选用一张资料最全的经纪人名片。只保留与该人绑定的联络方式。"""
     best = {"agent": brokerage, "phone": "", "email": ""}
     best_score = -1
+    options = []
+    numbers_by_name = {}
+    owners = {}
     for broker in brokers or []:
         if isinstance(broker, str):
             broker = {"name": broker}
@@ -517,12 +536,23 @@ def _broker_contact(brokers, brokerage="") -> dict:
         for values, key in ((phones, "phones"), (emails, "emails")):
             extra = broker.get(key)
             values.extend(extra if isinstance(extra, (list, tuple)) else [extra])
-        phone = next((str(p).strip() for p in phones if _is_real_phone(p)), "")
+        numbers = {_phone_key(str(p).strip()): str(p).strip() for p in phones if _is_real_phone(p)}
+        numbers.pop("", None)
+        numbers_by_name.setdefault(name.casefold(), set()).update(numbers)
+        for number in numbers:
+            owners.setdefault(number, set()).add((name.casefold(), company.casefold()))
         email = next((e.strip() for e in emails if isinstance(e, str) and _is_real_email(e)), "")
+        options.append((name, company, numbers, email))
+    for name, company, numbers, email in options:
+        phone = ""
+        if numbers and len(numbers_by_name[name.casefold()]) == 1 and len(owners[next(iter(numbers))]) == 1:
+            phone = next(iter(numbers.values()))
         score = 2 * bool(phone) + bool(email)
         if score > best_score:
             best = {"agent": f"{name}（{company}）" if company else name,
                     "phone": phone, "email": email}
+            if company:
+                best["brokerage"] = company
             best_score = score
     return best
 
@@ -536,16 +566,34 @@ def _listing_id(url: str) -> str:
 def _text_brokers(section: str) -> list:
     """仅识别具名名片中紧邻姓名/执照的联系方式，忽略页脚与同页其他经纪人。"""
     result = []
-    for card in re.split(r"(?im)^View Profile\s*$", section):
+    cards = re.split(r"(?im)^View Profile\s*$", section)
+    for index, card in enumerate(cards):
         lines = [s.strip() for s in card.splitlines() if s.strip()]
         if not lines or not re.fullmatch(r"[^\W\d_][^\d@•*]{1,80}", lines[0]) or " " not in lines[0]:
             continue
-        person = {"name": lines[0]}
-        for line in lines[1:9]:
+        person = {"name": lines[0], "phones": []}
+        # Crexi 的 LIC: 与编号可能分两行。八位加州执照须按文本保留首位 0。
+        start = 2 if lines[1:2] == ["PRO"] else 1
+        if lines[start:start + 1] == ["LIC:"] and len(lines) > start + 1:
+            lines[start:start + 2] = ["LIC: " + lines[start + 1]]
+        if start < len(lines) and lines[start].startswith("LIC:"):
+            license_match = re.fullmatch(r"LIC:\s*((?:[A-Z]{2} )?[A-Z]{0,3}[0-9]{5,9})", lines[start])
+            if not license_match:
+                result.append(person)
+                continue
+            person["broker_license"] = license_match[1]
+            start += 1
+        # 两行掩码后、View Profile 之前的公司只属于当前名片，不借用相邻经纪人的公司。
+        if (index < len(cards) - 1 and len(lines) == start + 3
+                and re.fullmatch(r"[•*(). \d-]+", lines[start]) and re.search(r"[•*]{2}", lines[start])
+                and re.search(r"[•*]{2,}@", lines[start + 1])
+                and re.fullmatch(r"[^@•*]{2,120}", lines[-1])):
+            person["brokerage"] = lines[-1]
+        for line in lines[start:start + 8]:
             if re.fullmatch(r"PRO|LIC:|[A-Z]{2}(?: [A-Z]{2})? [A-Z0-9-]+|.*[•*]{2,}.*", line):
                 continue
             if _is_real_phone(line):
-                person["phone"] = line
+                person["phones"].append(line)
             elif _is_real_email(line):
                 person["email"] = line
             else:
@@ -557,7 +605,7 @@ def _text_brokers(section: str) -> list:
 def _building_check(space, building):
     if building:
         space["building_sf"] = building
-        if int(space["size"]) > building:
+        if space["size"] and int(space["size"]) > building:
             space.setdefault("term_conflicts", []).append(
                 f"套间面积 {int(space['size']):,} SF 超过整栋面积 {building:,} SF")
             space["price_uncertain"] = True
@@ -567,7 +615,10 @@ def parse_detail_text(text: str, url: str, *, dom=None) -> dict:
     """实时详情与存档文本共用解析；只在挂牌本身的内容区间取证。"""
     info = dom or {}
     text = re.split(r"(?im)^Similar Properties\s*$", (text or "").replace("\r\n", "\n"), maxsplit=1)[0]
+    # 页面导航也可能出现同一标题，只有末尾的挂牌联系人区块才与名片对应。
     body, _, contacts = text.partition("Listing Contacts")
+    if "Listing Contacts" in contacts:
+        body, _, contacts = text.rpartition("Listing Contacts")
     header, _, details = body.partition("Building Details")
     summary, _, units = details.partition("\nSpaces\n")
     summary_lines = [s.strip() for s in summary.splitlines() if s.strip()]
@@ -579,9 +630,9 @@ def parse_detail_text(text: str, url: str, *, dom=None) -> dict:
     raw_rows = info.get("spaces") or []
     # 全文含套间表头和展开信息。按 Space / Unit 锚点识别起点，避免把说明或相邻挂牌当套间。
     rows = re.findall(
-        r"(?im)^([^\n]+\n[^\n]+\n[^\n]+(?:SqFt|SF)\s*\nSpace / Unit\n.*?)"
+        r"(?im)^([^\n]+\n[^\n]+\n[^\n]+(?:SqFt|SF|Acres?|AC\.?)\s*\nSpace / Unit\n.*?)"
         r"(?=^(?:Request Floorplan|View Floorplan|Request Tour|Building description)\s*$"
-        r"|^[^\n]+\n[^\n]+\n[^\n]+(?:SqFt|SF)\s*\nSpace / Unit\n|\Z)", units, re.S)
+        r"|^[^\n]+\n[^\n]+\n[^\n]+(?:SqFt|SF|Acres?|AC\.?)\s*\nSpace / Unit\n|\Z)", units, re.S)
     selected_rows = rows if rows and len(rows) >= len(raw_rows) else raw_rows
     spaces = _spaces_from_rows(selected_rows)
     for space in spaces:
@@ -598,14 +649,32 @@ def parse_detail_text(text: str, url: str, *, dom=None) -> dict:
                 space["raw_price"] += "\n" + line[:240]
     name = re.search(r"(?im)^Listed by ([^\n]+)", header)
     company = (info.get("brokerage") or (name[1] if name else "")).strip()
-    broker = _broker_contact(info.get("brokers") or _text_brokers(contacts), company)
-    if info.get("brokers") and contacts:
-        # DOM 链接和文本只有姓名完全一致才相互补充，不取另一名经纪人的号码。
-        same = [p for p in _text_brokers(contacts)
-                if p["name"].casefold() == broker["agent"].split("（", 1)[0].strip().casefold()]
+    visible = _text_brokers(contacts)
+    cards = []
+    for item in info.get("brokers") or []:
+        if not isinstance(item, (dict, str)):
+            continue
+        card = dict(item) if isinstance(item, dict) else {"name": item}
+        name = str(card.get("name") or "").strip().casefold()
+        same = [p for p in visible if p["name"].casefold() == name]
         if len(same) == 1:
-            for key in ("phone", "email"):
-                broker[key] = broker[key] or same[0].get(key, "")
+            if same[0].get("brokerage") and not card.get("brokerage"):
+                card["brokerage"] = same[0]["brokerage"]
+            values = card.get("phones")
+            card["phones"] = [*(values if isinstance(values, (list, tuple)) else [values]), *same[0]["phones"]]
+            if not card.get("email"):
+                card["email"] = same[0].get("email")
+        cards.append(card)
+    broker = _broker_contact(cards or visible, company)
+    selected = broker["agent"].split("（", 1)[0].strip().casefold()
+    matching = [p for p in visible if p["name"].casefold() == selected]
+    if len(matching) == 1 and matching[0].get("broker_license"):
+        person = matching[0]
+        if (not person.get("brokerage") or
+                person["brokerage"].casefold() == broker.get("brokerage", "").casefold()):
+            broker["broker_license"] = person["broker_license"]
+    elif len(matching) > 1 and len({p.get("broker_license") for p in matching}) > 1:
+        broker.update(identity_conflict=True, phone="", email="")
     h1 = re.search(r"(?im)^(\d[^\n]+ For Lease)\s*$", header)
     addr = _clean_h1(info.get("h1") or (h1[1] if h1 else ""))
     if not re.search(r"\d", addr):
@@ -619,7 +688,8 @@ def parse_detail_text(text: str, url: str, *, dom=None) -> dict:
         "available_date": available, "contact_form": bool(info.get("contact_form")),
         "contact_hidden": bool(re.search(r"View (?:phone number|email)|[•*]{3,}[-@]", header + contacts, re.I)),
         "contact_action": "Request Info" if "Request Info" in header else "",
-        "price_uncertain": not quote or bool(quote[2]) or not _num(quote[1]),
+        "price_uncertain": not quote or bool(quote[2]) or not _num(quote[1])
+                           or bool(spaces and all(not s["size"] for s in spaces)),
         "undisclosed": "undisclosed" in price.lower(), "listing_url": url, "spaces": spaces,
         "term_conflicts": spaces[0].get("term_conflicts", []) if len(spaces) == 1 else [],
     }
@@ -691,10 +761,14 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
         browser.safe_close(pg)
 
     candidates, seen = [], set()
+    outside = 0
     for c in cards:
         parsed = _parse_card_text(c.get("text", ""))
         addr = parsed["address"]
         if not addr:
+            continue
+        if CITY_STATE_ZIP.search(addr) and not matches_location(addr, city, state):
+            outside += 1
             continue
         key = listing_key(addr)
         if key in seen:
@@ -718,6 +792,9 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
            f"（区间 ${price_min}-${price_max}/月，价格稍后逐条判定）"
            if candidates else
            f"Crexi 第 {page_no} 页未解析到候选地址（卡片结构可能变化，已留档搜索页截图）")
+    if cards and outside == len(cards):
+        return {"status": "warn", "message": f"Crexi 第 {page_no} 页仅有异地挂牌，排除 {outside} 条",
+                "filtered": True, "candidates": [], "screenshot": shot_path or "", "total_pages": total_pages}
     return {"status": "pass" if candidates else "fail", "message": msg, "retryable": not candidates,
             "candidates": candidates, "screenshot": shot_path or "",
             "total_pages": total_pages if candidates else 0}
@@ -793,17 +870,29 @@ def _item_spaces(item: dict) -> list:
     for i, d in enumerate(item.get("leaseDetails") or [], 1):
         if not isinstance(d, dict):
             continue
+        name = str(d.get("spaceName") or d.get("name") or f"套间 {i}")
+        subtype = _visible(d.get("spaceSubtype"))
+        lr = d.get("leaseRate") if isinstance(d.get("leaseRate"), dict) else {}
+        # 只核对本套间，不能拿楼盘总占地面积覆盖其中的办公室。
+        acres = _single_value(d, "rentableAcres")
+        unit = str(d.get("areaUnit") or d.get("sizeUnit") or "").strip()
+        if (acres or _num(d.get("rentableAcresMin")) or _num(d.get("rentableAcresMax"))
+                or re.fullmatch(r"acres?|ac\.?", unit, re.I)
+                or ((subtype or use_type).casefold() == "land"
+                    and not re.fullmatch(r"sq\.?\s*ft\.?|sf", unit, re.I))):
+            area_raw = f"{acres} Acres" if acres else ""
+            out.append(_land_space(name, area_raw, _range_quote(lr)))
+            continue
         size = _single_value(d, "rentableSqft")
         if not size or not size.is_integer():
             continue
-        lr = d.get("leaseRate")
         space = {
-            "name": str(d.get("spaceName") or d.get("name") or f"套间 {i}"),
+            "name": name,
             "size": str(int(size)),
             "description": str(d.get("spaceDescription") or d.get("description") or ""),
-            "use_type": _visible(d.get("spaceSubtype")) or use_type,
+            "use_type": subtype or use_type,
             "available_date": _visible(d.get("availableOn") or d.get("availableDate")) or available,
-            **_suite_quote(int(size), lr if isinstance(lr, dict) else {}),
+            **_suite_quote(int(size), lr),
         }
         _building_check(space, building)
         _check_offer(space)
@@ -878,7 +967,7 @@ def _candidate_from_item(item: dict) -> dict:
         "term_conflicts": spaces[0].get("term_conflicts", []) if len(spaces) == 1 else [],
         "raw_price": raw,
         "undisclosed": not bool(raw),
-        "price_uncertain": not bool(priced or total_monthly),
+        "price_uncertain": not bool(priced or total_monthly) or bool(spaces and all(not s["size"] for s in spaces)),
         "listing_url": url,
         "spaces": spaces,
     }
@@ -983,6 +1072,9 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         c = _candidate_from_item(it)
         addr = c["address"]
         if not addr:
+            continue
+        if CITY_STATE_ZIP.search(addr) and not matches_location(addr, city, state):
+            outside += 1
             continue
         key = listing_key(addr)
         if key in seen:
@@ -1131,11 +1223,14 @@ def fetch_broker_info(listing_url: str) -> dict:
             return info
         info["price_uncertain"] = cand["price_uncertain"]
         for k in ("address", "price", "agent", "area", "phone", "email", "raw_price", "building_sf",
+                  "brokerage", "broker_license", "identity_conflict",
                   "use_type", "available_date", "contact_form", "contact_hidden", "contact_action", "term_conflicts"):
             info[k] = cand.get(k, "")
         info["spaces"] = cand.get("spaces") or []
-        if info["agent"]:
+        supplement_phone(pg, listing_url, info)
+        if info["agent"] and not info.get("identity_conflict"):
             info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
+            info["broker_url"] = extract_broker_url(pg, info["agent"], listing_url)
         # 图片多为懒加载：轻滚一屏再取 URL（实测 800ms 大图基本齐）
         try:
             pg.mouse.wheel(0, 900)

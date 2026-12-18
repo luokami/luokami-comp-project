@@ -4,6 +4,21 @@ from threading import Lock
 from time import time
 
 
+def detail_issue(info):
+    """仅记录可确认的错误类型，不把原始异常、会话网址或代理参数写入记录。"""
+    code = info.get("http_status")
+    if isinstance(code, int) and 400 <= code <= 599:
+        return f"详情页 HTTP {code}"
+    if info.get("blocked"):
+        return "详情页访问受限或需要验证"
+    error = re.search(r"\bnet::(ERR_[A-Z_]+)\b", str(info.get("message", "")))
+    if error:
+        return f"详情页连接失败（{error[1]}）"
+    if info.get("unverified_address"):
+        return "详情页正文或地址未就绪" if info.get("retryable") else "详情页链接或地址未核实"
+    return "详情页访问或地址核验未完成"
+
+
 class SourceProgress:
     def __init__(self):
         self._lock = Lock()
@@ -55,11 +70,11 @@ class SourceProgress:
         code = info.get("http_status")
         if info.get("blocked") or code in (401, 403, 429):
             status = "访问受限"
-            issue = "详情页 " + (f"HTTP {code}" if code else "访问受限或需要验证")
+            issue = detail_issue(info)
         elif info.get("gone") or info.get("not_found"):
             status, issue = "已失效", "挂牌已失效"
         elif info.get("unverified_address") or info.get("status") == "fail" or not info.get("address"):
-            status, issue = "未核实", "详情页访问或地址核验未完成"
+            status, issue = "未核实", detail_issue(info)
         else:
             status, issue = "已读取", ""
         self.update(key, detail=status, add={"reading": -1}, **({"issue": issue} if issue else {}))

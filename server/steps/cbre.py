@@ -24,7 +24,8 @@ from urllib.parse import quote, urlsplit
 from .. import browser
 from ..browser import note_navigation_error
 from ..terms_quality import raw_quote, rent_part
-from .contact_quality import extract_profile_url, sanitize_contact
+from .contact_quality import extract_profile_url, identity, sanitize_contact
+from .listing_phone import ambiguous_contacts, supplement_phone
 from ..addrutil import CITY_STATE_ZIP as _CITY_STATE, matches_location
 from . import commercialcafe
 from .loopnet import monthly_price
@@ -181,7 +182,8 @@ def _parse_card(text: str, city: str, state: str) -> dict:
     fields = lines[i + 1:]
     # 卡片也可能把 Suite 101 和 800 SF 写在同一行，先隔开套号。
     price, area, ambiguous = _area_terms("\n".join(_SUITE_LINE.sub("", s) for s in fields))
-    agent = next((s for s in fields if _person_like(s)), "")
+    titles = {s.casefold() for s in lines[:i]}
+    agent = next((s for s in fields if _person_like(s) and s.casefold() not in titles), "")
     return {"address": re.sub(r"\s+", " ", addr), "price": "" if ambiguous else price,
             "area": area, "agent": agent, "undisclosed": not price, "price_uncertain": True,
             "raw_price": raw_quote("\n".join(fields)), **_lease_metadata(lines)}
@@ -329,7 +331,7 @@ _PERSON = re.compile(r"^[A-Z][a-zA-Z.'-]+(?:\s+[A-Z][a-zA-Z.'-]+){1,3}$")
 _ORG_WORDS = re.compile(
     r"\b(towers?|buildings?|plaza|cent(?:er|re)|group|compan(?:y|ies)|partners?|"
     r"realty|propert(?:y|ies)|associates|brokers?|brokerage|capital|holdings|"
-    r"investments?|management|llc|inc|ltd|corp|trust)\b", re.I)
+    r"investments?|management|llc|inc|ltd|corp|trust|(?:business|industrial|office|corporate) park)\b", re.I)
 
 
 def _person_like(name: str) -> bool:
@@ -654,6 +656,8 @@ def _associated_contacts(lines: list) -> list:
             if not _person_like(name):
                 break
             j += 1
+            if j < len(lines) and re.fullmatch(r"Lic:\s*[0-9]{8}", lines[j], re.I):
+                j += 1
             values = []
             while j < len(lines):
                 value = re.sub(r"(?i)^(?:phone|tel|email|mailto)\s*:\s*", "", lines[j])
@@ -673,9 +677,15 @@ def _associated_contacts(lines: list) -> list:
 
 def _contact_fields(lines: list, revealed: list) -> dict:
     """同名重复出现时整张选取信息最完整的一张，不跨卡拼字段。"""
-    by_name = {}
+    by_name, values = {}, []
+    building = _detail_address(lines)[0].casefold()
     for card in [*_associated_contacts(lines), *revealed]:
-        key = card["name"].casefold()
+        if card["name"].casefold() == building or not _person_like(card["name"]):
+            continue
+        key = identity(card["name"])[0]
+        card = dict(card)
+        sanitize_contact(card)
+        values.append((key, card.get("phone", ""), card.get("email", "")))
         score = 2 * bool(card["phone"]) + bool(card["email"])
         if score > by_name.get(key, (0,))[0]:
             by_name[key] = (score, card)
@@ -684,8 +694,12 @@ def _contact_fields(lines: list, revealed: list) -> dict:
     body = "\n".join(lines)
     form = _has_contact_form(body) or bool(re.search(
         r"(?im)^name\*?\nemail\*?\n(?:role\n)?(?:company\n)?telephone\*?\nmessage\nsend$", body))
+    if ambiguous_contacts(values):
+        return {"contacts": [], "contact_verified_card": False, "identity_conflict": True,
+                "agent": "", "phone": "", "email": "", "contact_form": form}
     return {"contacts": contacts, "contact_verified_card": bool(best),
-            "agent": best.get("name") or _detail_agents(lines, limit=1),
+            "agent": best.get("name") or next((name for name in _detail_agents(lines).split(" / ")
+                                                if name.casefold() != building), ""),
             "phone": best.get("phone", ""), "email": best.get("email", ""),
             "contact_form": form}
 
@@ -707,7 +721,7 @@ def _reveal_contacts(pg) -> list:
     `<a href="tel:...">` / `<a href="mailto:...">` 填上真实值。
     同一时刻页面上只保留「刚刚展开的那一个」经纪人的链接，所以必须点一个读一个。
     """
-    out, seen = [], set()
+    out = []
     try:
         brokers = pg.query_selector_all("[class*='brokerCard__broker']")
     except Exception:
@@ -723,8 +737,6 @@ def _reveal_contacts(pg) -> list:
             name = re.sub(r"(?i),\s*(?:ccim|sior)$", "", lines[0])
             # 嵌套节点会把 "Phone  Email" 当成一行姓名一起抓进来，必须排除
             if not _person_like(name):
-                continue
-            if name in seen:
                 continue
             if any(_person_like(line) for line in lines[1:]):
                 continue
@@ -751,7 +763,6 @@ def _reveal_contacts(pg) -> list:
             sanitize_contact(fields)
             tel, mail = fields["phone"], fields["email"]
             if tel or mail:
-                seen.add(name)
                 out.append({"name": name, "phone": tel, "email": mail})
         except Exception:
             continue
@@ -819,7 +830,7 @@ def fetch_broker_info(listing_url: str) -> dict:
             info["gone"] = True
             return info
         info.update(_detail_fields({**extra, "text": body or extra.get("text", "")}))
-        if not info["address"]:
+        if not info["address"] or info.get("identity_conflict"):
             return info
         revealed = _reveal_contacts(pg)
         # 最后一次点击可能比名片 DOM 更新更晚。仅以最终快照补联系人，不覆盖已稳定的套间表。
@@ -836,8 +847,12 @@ def fetch_broker_info(listing_url: str) -> dict:
             return {"unverified_address": True, "contacts": [], "contact_verified_card": False}
         contacts = _contact_fields(final, [*info["contacts"], *revealed])
         contacts["contact_form"] |= info["contact_form"]
+        if contacts.get("identity_conflict"):
+            info.update(contacts)
+            return info
         contacts["agent"] = contacts["agent"] or info["agent"]
         info.update(contacts)
+        supplement_phone(pg, listing_url, info)
         if info.get("agent"):
             info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
     except Exception:

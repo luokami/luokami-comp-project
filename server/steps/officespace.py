@@ -7,12 +7,14 @@
   * 卡片文案含 "1 Space, 1 ppl"、面积 SF、价格（$/MO 为主）
   * 站内筛选项本身就用 $X/MO 表达价格 → 卡片价格多为「每月总价」
 """
+import json
 import re
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import browser, store
 from ..terms_quality import raw_quote, rent_part
-from .contact_quality import extract_profile_url
+from .contact_quality import (_phone_key, extract_profile_url, has_direct_contact, identity,
+                              personal_name, sanitize_contact)
 from . import commercialcafe, paginate
 from .cbre import _has_contact_form, _lease_metadata, _USE_LINE, _area_terms, _AREA_LINE
 from .loopnet import monthly_price
@@ -141,6 +143,9 @@ _ADDR_RE = re.compile(
 
 _STREET_RX = re.compile(rf"\b(?:{_STREET_SUFFIX}|Tr)\b", re.I)
 _CARD_TERMS = re.compile(r"\d+\s+spaces?\b|\d+\s*ppl|contact\s+us|\$", re.I)
+_ADDRESS_TAIL = re.compile(
+    r"(?i)(?:[ \t]+(?:north|south|east|west|[ns][ew]?|[ew])\b)?"
+    r"(?:[ \t,]+(?:(?:suite|ste\.?|unit)[ \t]+#?|#)[a-z]?\d[\w-]*)?[ \t]*$")
 
 
 def _addr_from_url(url: str) -> str:
@@ -192,7 +197,14 @@ def _parse_card(text: str, url: str = "", city: str = "", state: str = "") -> di
         header = _CARD_TERMS.split(text, maxsplit=1)[0]
         m_addr = _ADDR_COMMA_RE.search(header) or _ADDR_RE.search(header)
         if m_addr and (not number or re.match(r"\d+", m_addr[1])[0] == number[0]):
-            addr = re.sub(r"\s+", " ", m_addr.group(1)).strip(" ,")
+            # 门牌号短链接没有方向和套间。只取地址同一行，不能吞掉紧邻的房源数量。
+            tail = text[m_addr.end():].split("\n", 1)[0].rstrip()
+            if _ADDRESS_TAIL.fullmatch(tail):
+                addr = m_addr[1] + tail
+            else:
+                direction = re.match(r"(?i)[ \t]+(?:north|south|east|west|[ns][ew]?|[ew])\b", tail)
+                addr = m_addr[1] + (direction[0] if direction else "")
+            addr = re.sub(r"\s+", " ", addr).strip(" ,")
             addr = _ADDR_FIX.sub(r"\1 ", addr)
         elif (re.fullmatch(r"\d{1,6} [A-Za-z][A-Za-z .'-]{1,39}", slug_addr)
               and any(_slug(line) == _slug(slug_addr) for line in header.splitlines())):
@@ -486,6 +498,13 @@ def _detail_fields(data: dict) -> dict:
             spaces = []
         size = spaces[0]["size"] if count == 1 and len(spaces) == 1 else ""
         price, capacity, uncertain = "", "", True
+        if count == 1 and not spaces and not any(s.casefold() == "size" for s in rows):
+            # 会议室可能只有人数和询价按钮。人数独立展示，不根据页尾说明推算面积。
+            fits = [rows[i + 1] for i, line in enumerate(rows[:-2])
+                    if line.rstrip("*").casefold() == "can fit" and _PPL_RE.fullmatch(rows[i + 1])
+                    and rows[i + 2].casefold() == "price"]
+            if len(fits) == 1:
+                capacity = _capacity(fits[0])
     else:
         price, size, capacity, uncertain, spaces = _freeform_terms(lines, addr)
     for space in spaces:
@@ -577,6 +596,86 @@ def _gallery_urls(urls):
     return [url for _, url in photos.values()][:8]
 
 
+def _listing_agents(html, key):
+    # Next.js 可能把同一条 JSON 拆进多个 Flight 数据块，先还原字符串再解析，
+    # 不执行网页脚本，不扫描描述、推荐房源或页面中孤立的号码。
+    chunks = []
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'<script\b[^>]*>\s*self\.__next_f\.push\(\[1,\s*(?=")', html):
+        try:
+            chunk, _ = decoder.raw_decode(html, match.end())
+        except (ValueError, RecursionError):
+            return
+        chunks.append(chunk)
+    payload = "".join(chunks)
+    for match in re.finditer(r'(?<!\\)"list":\s*(?=\{)', payload):
+        try:
+            building, _ = decoder.raw_decode(payload, match.end())
+        except (ValueError, RecursionError):
+            continue
+        if str(building.get("id")) != key or building.get("off_market"):
+            continue
+        path = building.get("building_path")
+        if not isinstance(path, str) or not path.startswith("/") or _listing_id(_BASE + path) != key:
+            continue
+        agents = building.get("agents")
+        if isinstance(agents, list):
+            for agent in agents:
+                if isinstance(agent, dict):
+                    yield agent, str(building.get("address") or "").strip()
+
+
+def _agent_row(item: dict) -> dict:
+    name = str(item.get("name") or "").strip()
+    if not personal_name(name) or identity(name)[0] == "your name":
+        return {}
+    company = item.get("company")
+    company = str(company.get("name") or "").strip() if isinstance(company, dict) else ""
+    phone = item.get("phone")
+    if isinstance(phone, dict):
+        ext = str(phone.get("extension") or "").strip()
+        phone = str(phone.get("phone") or "").strip() + (f" x{ext}" if ext else "")
+    row = {"agent": f"{name}（{company}）" if company else name,
+           "phone": phone, "email": item.get("email")}
+    sanitize_contact(row)
+    if not has_direct_contact(name, "", row["email"]):
+        row["email"] = ""
+    return row
+
+
+def embedded_contact(html, url, expected_agent=""):
+    """只接受同一挂牌 agents 数组中的具名记录。无原姓名时要求唯一经纪人。"""
+    try:
+        key = _listing_id(url)
+    except ValueError:
+        return {}
+    if not key or not isinstance(html, str):
+        return {}
+    # 老导出曾把表单标签当公司，仅移除这一种确知的脏后缀。
+    expected = re.sub(r"(?i)[（(]\s*your name\s*[)）]\s*$", "", expected_agent or "").strip()
+    if expected == OFFICIAL_CONTACT:
+        expected = ""
+    target = identity(expected)
+    candidates = {}
+    saw_agent = False
+    for item, address in _listing_agents(html, key):
+        row = _agent_row(item)
+        if not row:
+            continue
+        saw_agent = True
+        who = identity(row["agent"])
+        if expected and who[:len(target)] != target:
+            continue
+        fingerprint = (str(item.get("id") or ""), who, _phone_key(row["phone"]), row["email"].lower())
+        candidates[fingerprint] = {**row, "address": address}
+    if not candidates:
+        return {"identity_conflict": True} if expected and saw_agent else {}
+    if len(candidates) != 1:
+        return {"identity_conflict": True}
+    row = next(iter(candidates.values()))
+    return row if row["phone"] or row["email"] else {}
+
+
 def fetch_broker_info(listing_url: str) -> dict:
     info = {"price": "", "agent": "", "phone": "", "email": "", "area": "",
             "area_ppl": 0, "spaces": [], "photo_urls": [], "address": "",
@@ -610,6 +709,16 @@ def fetch_broker_info(listing_url: str) -> dict:
             info["blocked"] = True
             return info
         info.update(_detail_fields(data))
+        # 即使可见名片信息齐全也要交叉核对。无公司名的同名卡片可能属于另一人。
+        contact = embedded_contact(pg.content(), listing_url, info["agent"])
+        if contact.get("identity_conflict") or any(
+                info[field] and contact.get(field) and normalize(info[field]) != normalize(contact[field])
+                for field, normalize in (("phone", _phone_key), ("email", str.casefold))):
+            info.update(identity_conflict=True, agent="", phone="", email="")
+        elif contact.get("agent"):
+            info["agent"] = contact["agent"]
+            for field in ("phone", "email"):
+                info[field] = info[field] or contact[field]
         if info.get("agent"):
             info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
         info["photo_urls"] = _gallery_urls(data.get("imgs") or [])

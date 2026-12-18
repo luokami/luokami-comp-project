@@ -631,6 +631,11 @@ def read_with_recovery(read):
         # 网络验证仍成功但个别站点持续拒绝连接时，最多额外重读一次。
         if proxy_runtime.generation() == version:
             if retried_version == version:
+                # 站点已返回结构化失败时保留错误码，避免整条候选变成工人异常。
+                if isinstance(result, dict) and result.get("status") == "fail":
+                    code = re.search(r"\bnet::ERR_[A-Z_]+\b", str(result.get("message", "")))
+                    if code and proxy_runtime.network_error(code[0]):
+                        return {**result, "retryable": False, "message": f"站点连接失败（{code[0]}）"}
                 raise RuntimeError("网络已验证，但站点连接仍失败")
             retried_version = version
 

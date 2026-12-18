@@ -149,4 +149,4 @@ class CafeContacts(unittest.TestCase):
         self.assertTrue(commercialsearch.SEQUENTIAL_PAGES)
         self.assertEqual(result["candidates"][0]["source"], "commercialsearch")
         self.assertTrue(result["candidates"][0]["price_uncertain"])
-        screenshot.assert_called_once_with(page, "search_commercialsearch")
+        screenshot.assert_called_once_with(page, "search_commercialsearch", pending_fonts=True)

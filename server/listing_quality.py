@@ -7,7 +7,7 @@ from threading import Lock
 from . import addrutil, store
 from .lease_policy import lease_fields
 from .steps import broker_directory, cross_lookup
-from .steps.contact_quality import has_direct_contact, same_agent
+from .steps.contact_quality import has_direct_contact, identity, same_agent
 from .terms_quality import assess_terms
 
 
@@ -64,6 +64,19 @@ def positive(value):
     return type(value) in (float, int) and math.isfinite(value) and value > 0
 
 
+def _identity_conflict(current, incoming):
+    """检查名片明确给出的公司与执照，不能仅凭同名写入另一人的电话。"""
+    companies, licenses = set(), set()
+    for row in (current, incoming):
+        suffix = re.search(r"[（(](.*)[）)]\s*$", row.get("agent") or "")
+        for firm in (row.get("company"), row.get("brokerage"), suffix[1] if suffix else ""):
+            if firm:
+                companies.add(identity(broker_directory._company(firm) or firm)[0])
+        if row.get("broker_license"):
+            licenses.add(re.sub(r"^(?:CA )?(?:DRE )?", "", str(row["broker_license"]).upper().strip()))
+    return len(companies) > 1 or len(licenses) > 1
+
+
 def provenance(row, kind):
     return {"source": row.get("source", ""), "url": row.get("listing_url", ""), "kind": kind}
 
@@ -82,6 +95,7 @@ class Evidence:
         self.comparisons = []
         self.spaces = []
         self.contact_warnings = []
+        self.broker_context = {}
         self.quote_warnings = list(card.get("terms_warnings") or [])
         self.address_status = "仅挂牌"
         self.unit = addrutil.unit_key(card.get("address", ""))
@@ -90,6 +104,10 @@ class Evidence:
     def merge_detail(self, info):
         # CBRE 搜索页只列一位联系人，详情页可能由同挂牌另一位经纪人负责。
         c = self.card
+        if info.get("identity_conflict"):
+            self.broker_context = {"agent": c.get("agent", ""), "identity_conflict": True}
+            self.contact_warnings.append("挂牌联系人身份或号码冲突，停止自动补采")
+            return
         if (c.get("source") == "cbre" and info.get("contact_verified_card")
                 and c.get("agent") and not same_agent(c["agent"], info.get("agent"))
                 and not c.get("phone") and not c.get("email")
@@ -105,33 +123,70 @@ class Evidence:
         self.merge(info, "挂牌详情", external=False)
 
     def supplement_public(self, detail, cache, stopped):
+        from . import email_enrich
         c = self.card
-        if stopped() or not c.get("agent") or (c.get("phone") and c.get("email")):
+        if (stopped() or self.broker_context.get("identity_conflict") or not c.get("agent")
+                or (c.get("phone") and c.get("email"))):
             return
         query = dict(c)
         if same_agent(c["agent"], detail.get("agent")):
-            query.update({k: detail[k] for k in ("brokerage", "broker_url", "profile_url", "company")
-                          if detail.get(k)})
+            for k in ("brokerage", "broker_url", "profile_url", "company", "broker_license"):
+                if detail.get(k):
+                    if query.get(k) and query[k] != detail[k]:
+                        self.contact_warnings.append("经纪人名片归属冲突，未自动补全")
+                        self.broker_context = {"agent": c["agent"], "identity_conflict": True}
+                        return
+                    query[k] = detail[k]
+        self.broker_context = {k: query[k] for k in ("agent", "brokerage", "broker_url", "company", "broker_license")
+                               if query.get(k)}
         if not (query.get("source") == "cbre" or any(query.get(k) for k in
                 ("brokerage", "broker_url", "profile_url", "company")) or re.search(r"[（(]", c["agent"])):
             return
         try:
+            member = email_enrich.association_contact(query, cache, stopped)
+            if stopped() or member["status"] == "stopped":
+                return
+            if member["status"] == "conflict":
+                self.broker_context["identity_conflict"] = True
+                self.contact_warnings.append("协会名录同名或联系方式冲突，未自动补全")
+                return
+            if member["status"] == "hit":
+                if self.merge(member, member["kind"]):
+                    self.attempts.append(member["kind"] + " 已补充")
+                if c.get("email") and c.get("phone"):
+                    return
+                query.update(phone=c.get("phone", ""), email=c.get("email", ""))
+            elif member["status"] == "unavailable":
+                self.attempts.append("协会名录暂不可用")
             found = broker_directory.lookup_broker(query, cache=cache)
+            if broker_directory.phone_conflict(query, found):
+                self.broker_context["identity_conflict"] = True
+                self.contact_warnings.append("经纪公司官网与挂牌电话不一致，未自动补全")
+                return
             status = "已补充" if found and self.merge(found, "经纪公司官网") else "无可确认的新增联系方式"
         except Exception as exc:
             status = f"未完成（{type(exc).__name__}）"
         self.attempts.append(f"经纪公司官网 {status}")
 
     def merge(self, info, kind, *, external=True):
+        if self.broker_context.get("identity_conflict"):
+            return False
         before = {k: self.card.get(k) for k in ("agent", "phone", "email")}
         if self.card.get("agent") and info.get("agent") and not cross_lookup.same_agent(
                 self.card["agent"], info["agent"]):
             self.contact_warnings.append(f"{kind}经纪人不一致，未合并联系方式")
             return False
+        if _identity_conflict(self.card, info) or _identity_conflict(self.broker_context, info):
+            self.broker_context.update(agent=self.card.get("agent", ""), identity_conflict=True)
+            self.contact_warnings.append(f"{kind}公司或执照不一致，未合并联系方式")
+            return False
         for key, label in (("phone", "电话"), ("email", "邮箱")):
             if before[key] and info.get(key) and not cross_lookup.matching_channel(
                     {key: before[key]}, {key: str(info[key])}):
                 self.contact_warnings.append(f"{kind}{label}与已有值不同，保留原值")
+                if key == "email" or external:
+                    self.broker_context.update(agent=self.card.get("agent", ""), identity_conflict=True)
+                    return False
         if not cross_lookup.merge_contact(self.card, info, cross_source=external):
             return False
         for field, value in before.items():
@@ -189,6 +244,8 @@ class Evidence:
 
     def supplement(self, detail, stopped):
         """At most one broker page and one cross-source lookup per qualified record."""
+        if self.broker_context.get("identity_conflict"):
+            return
         c = self.card
         def missing():
             return not c.get("phone") or not c.get("email")
@@ -212,6 +269,33 @@ class Evidence:
                 c["address"], exclude_source=c["source"],
                 suite_name=f"Suite {self.unit}" if self.unit else c.get("suite_name", "")))
 
+    def collect_phone(self, cache, stopped, *, allow_paid=False):
+        """在本次核查内收齐电话。已取得邮箱不表示有电话，不跨人拼接。"""
+        from . import phone_lookup
+        c = self.card
+        if (stopped() or c.get("phone") or not c.get("agent") or
+                self.broker_context.get("identity_conflict") or
+                (self.broker_context.get("agent") and not same_agent(c["agent"], self.broker_context["agent"]))):
+            return
+        query = dict(c, quality={"broker_context": self.broker_context})
+        try:
+            found = phone_lookup.lookup(query, cache, allow_paid=allow_paid, stopped=stopped)
+            if stopped() or found["status"] == "stopped":
+                return
+            if found["status"] == "conflict":
+                self.broker_context["identity_conflict"] = True
+                self.contact_warnings.append("电话归属冲突，未采用该号码")
+            if found["status"] == "hit":
+                kind = found.get("kind") or found["source"]
+                verified = dict(agent=found["agent"], phone=found["phone"],
+                                source=found["source"], listing_url=found.get("url", ""))
+                if self.merge(verified, kind):
+                    self.attempts.append(f"{kind} 已核对电话")
+                    return
+            self.attempts.append("未确认经纪人电话，保留空白")
+        except Exception as exc:
+            self.attempts.append(f"电话查询未完成（{type(exc).__name__}），保留空白")
+
     def snapshot(self):
         c, t = self.card, self.terms
         fields = {"挂牌地址": c.get("address"), "可核算月租": positive(t.get("base_monthly")),
@@ -227,7 +311,8 @@ class Evidence:
             channels.append("有联系方式被隐藏")
         lease = t or lease_fields(c)
         return dict(checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-                    contact_channels=channels, spaces_total=c.get("spaces_total"),
+                    contact_channels=channels, broker_context=self.broker_context,
+                    spaces_total=c.get("spaces_total"),
                     building_source=c.get("building_source"),
                     shared_gallery=bool(c.get("shared_gallery") or c.get("is_campus")),
                     spaces_incomplete=bool(c.get("spaces_incomplete")),

@@ -51,9 +51,39 @@ class ListingAccessTests(unittest.TestCase):
 
     def search(self, feed, number=1, redirect=None):
         self.page.url = redirect or (loopnet._search_url("Birmingham", "AL", 0, 2000, number)
-                                     if feed is loopnet else cityfeet._list_url("Birmingham", number))
+                                     if feed is loopnet else cityfeet._list_url("Birmingham", "AL", number))
         self.page.url += "&sk=private" if "?" in self.page.url else "?sk=private"
         return feed.search_candidates("Birmingham", "AL", 0, 2000, page=number)
+
+    def test_cityfeet_state_is_part_of_every_page(self):
+        self.assertEqual(cityfeet._list_url("Antioch", "CA", 1),
+                         "https://www.cityfeet.com/cont/antioch-ca/office-space-for-lease")
+        self.assertEqual(cityfeet._list_url("Santa Maria", "CA", 2),
+                         "https://www.cityfeet.com/cont/santa-maria-ca/office-space-for-lease?pgnum=2")
+        self.assertNotEqual(cityfeet._list_url("Antioch", "TN", 1),
+                            cityfeet._list_url("Antioch", "CA", 1))
+
+    def test_loopnet_neighbor_does_not_consume_limit(self):
+        cards = [{"text": addr, "url": f"https://www.loopnet.com/Listing/Example/{i}/"}
+                 for i, addr in enumerate(["111 Westwood Pl, Brentwood, TN 37027",
+                                           "2504 Bransford Ave, Nashville, TN 37204"])]
+        with patch.object(loopnet.listing_access, "search_page", return_value=(cards, {})), \
+                patch.object(loopnet, "_parse_total_pages", return_value=2), \
+                patch.object(loopnet.paginate, "check", return_value={}):
+            result = loopnet.search_candidates("Nashville", "TN", 0, 6023, limit=1)
+            self.assertEqual([c["address"] for c in result["candidates"]], [cards[1]["text"]])
+            cards.pop()
+            self.assertTrue(loopnet.search_candidates("Nashville", "TN", 0, 6023)["filtered"])
+
+    def test_cityfeet_neighborhood_after_zip(self):
+        header = "3731 Sunset Ln\nAntioch, CA 94509  Pittsburg/Antioch"
+        expected = "3731 Sunset Ln, Antioch, CA 94509"
+        self.assertEqual(cityfeet._parse_card(header)["address"], expected)
+        detail = cityfeet.parse_detail_text(header + "\n$420 - $1,441 USD/MO\nProperty Details")
+        self.assertEqual(detail["address"], expected)
+        self.assertFalse(detail["unverified_address"])
+        self.assertFalse(cityfeet._listing_address(header + "\n200 Main St\nAntioch, CA 94509"))
+        self.assertFalse(cityfeet._listing_address(header + "  Ste 200"))
 
     def test_http_denial_and_rate_limit_do_not_retry_or_read_cards(self):
         for feed in (loopnet, cityfeet):

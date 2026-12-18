@@ -18,8 +18,10 @@ import re
 from urllib.parse import unquote, urlsplit
 
 from .. import browser
+from ..addrutil import same_building
 from ..terms_quality import is_fee_label, raw_quote, rent_part
-from .contact_quality import extract_profile_url
+from .contact_quality import _phone_key, extract_profile_url
+from .listing_phone import ambiguous_contacts, supplement_phone
 from .broker_directory import extract_brokerage, extract_broker_url
 from .crexi import _plausible_rate
 from .listing_access import check_access
@@ -111,12 +113,19 @@ _DETAIL_JS = r"""
     const selector = '[itemtype$="/Person"], .broker, .agent, .contact-card, ' +
         '[class*="broker-card"], [class*="agent-card"], [class*="contact-person"], ' +
         '[class*="broker-info"], [class*="broker-contact"], [class*="contact-card"]';
-    for (const card of root.querySelectorAll(selector)) {
-        if (!card.getClientRects().length || card.closest('footer, nav, [class*="related"], [class*="similar"], [class*="nearby"]')) continue;
-        const names = card.querySelectorAll('[itemprop="name"], .contact-name, .agent-name, .broker-name, [class$="__name"]');
-        if (names.length !== 1 || !names[0].getClientRects().length) continue;
+    const cards = new Set(root.querySelectorAll(selector));
+    // 两站的 Contacts 区块把姓名、公司放在 broker-details 中，按钮在相邻的 broker-action。
+    for (const detail of root.querySelectorAll('.broker-details:has(.contact-broker-name)')) {
+        const parent = detail.parentElement;
+        cards.add(parent?.querySelector(':scope > .broker-action') ? parent : detail);
+    }
+    const visible = e => e.getClientRects().length && getComputedStyle(e).visibility === "visible";
+    for (const card of cards) {
+        if (!visible(card) || card.closest('form, footer, nav, [class*="related"], [class*="similar"], [class*="nearby"]')) continue;
+        const names = card.querySelectorAll('[itemprop="name"], .contact-name, .agent-name, .broker-name, .contact-broker-name, [class$="__name"]');
+        if (names.length !== 1 || !visible(names[0])) continue;
         const links = [...card.querySelectorAll('a[href^="mailto:" i],a[href^="tel:" i]')]
-            .filter(a => a.getClientRects().length && !/[*•]|support|customer service/i.test(a.innerText))
+            .filter(a => visible(a) && !a.closest('form') && !/[*•]|support|customer service/i.test(a.innerText))
             .map(a => a.getAttribute("href"));
         contacts.push({name: names[0].innerText.trim(), links, text: card.innerText});
     }
@@ -382,6 +391,10 @@ def _spaces_from_body(body: str) -> list:
 
 def _company(value: str) -> bool:
     """仅接受明确公司名；相邻两行姓名不构成姓名和公司。"""
+    # 如 Lee & Associates - Los Angeles – Downtown，保留分公司作同名核对。
+    base, *branches = re.split(r"\s+[-–—]\s+", value)
+    if branches and all(re.fullmatch(r"[A-Za-z .’'-]{2,40}", s) for s in branches):
+        value = base
     return bool(re.fullmatch(r"[A-Z]{2,10}", value) or
                 re.search(r"(?i)\b(?:realty|real estate|partners|associates|properties|group|"
                           r"company|commercial|investments|llc|inc|corp|ltd|co)\.?$", value))
@@ -463,10 +476,20 @@ def _broker_fields(body: str, contacts: list) -> dict:
         if any((c.get("name") or "").strip().casefold() == company.casefold() for c in contacts):
             agent = name  # 两位经纪人相邻时，第二个人名不是第一人的公司。
     fields = {"agent": agent, "phone": "", "email": ""}
+    choices = []
+    evidence = []
+    companies = set()
     for card in contacts:
         name = (card.get("name") or "").strip()
-        if not _person(name) or (agent and name.casefold() != agent.split("（")[0].casefold()):
+        if not _person(name):
             continue
+        fields["agent"] = fields["agent"] or name
+        selected = name.casefold() == fields["agent"].split("（")[0].casefold()
+        lines = [s.strip() for s in (card.get("text") or "").splitlines() if s.strip()]
+        if lines and lines[0].casefold() == name.casefold():
+            lines.pop(0)
+        if selected and lines and _company(lines[0]) and lines[0].lower() not in {"phone", "call", "email", "tel", "contact"}:
+            companies.add(lines[0].casefold())
         phones, emails = set(), set()
         links = list(card.get("links") or [])
         # 只在有唯一姓名的可见名片内读取明文，不从页面其它区域找电话或邮箱。
@@ -486,12 +509,18 @@ def _broker_fields(body: str, contacts: list) -> dict:
             if scheme.lower() == "mailto" and re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", value, re.I):
                 if not re.search(r"^(?:support|noreply|no-reply|help|customerservice)@|@(?:[\w.-]+\.)?(?:commercialcafe|commercialsearch|yardi)\.com$", value, re.I):
                     emails.add(value)
-        fields["agent"] = agent or name
-        if phones and len({re.sub(r"\D", "", p)[-10:] for p in phones}) == 1:
-            fields["phone"] = max(phones, key=lambda p: (len(p), p))
-        if emails and len({e.casefold() for e in emails}) == 1:
-            fields["email"] = min(emails)
-        break
+        # 同一人常有桌面、移动两张卡，不能因第一张只有按钮就提前返回。
+        phones = {p for p in phones if _phone_key(p)}
+        evidence.extend((name, phone, "") for phone in phones)
+        evidence.extend((name, "", email) for email in emails)
+        if selected:
+            choices.append((max(phones, key=lambda p: (len(p), p), default=""), min(emails, default="")))
+    if "（" in agent:
+        companies.add(agent.split("（", 1)[1].rstrip("）").casefold())
+    if len(companies) > 1 or ambiguous_contacts(evidence):
+        fields["identity_conflict"] = True
+    elif choices:
+        fields["phone"], fields["email"] = max(choices, key=lambda pair: (bool(pair[0]), bool(pair[1])))
     return fields
 
 
@@ -542,7 +571,17 @@ def _detail_fields(data: dict) -> dict:
         warnings.append(f"物业面积 {building:,} SF 与楼栋描述 {tower[1]} SF 不一致，整栋面积待核实")
         building = None
     attributes = _attributes(["Property Type", _field(lines, "property type")])
+    address = _address(header)
     for space in spaces:
+        # 园区出租单元可能以另一门牌命名，不能将其报价直接归到页面标题的门牌。
+        street = space.get("name", "").strip()
+        if address and re.fullmatch(
+                r"(?i)\d+\S*\s+.+\s+(?:street|st|avenue|ave|road|rd|drive|dr|way|lane|ln|"
+                r"boulevard|blvd|parkway|pkwy|circle|cir|court|ct|pike|highway|hwy)\.?", street):
+            if not same_building(address, street + "," + address.partition(",")[2]):
+                issue = f"套间门牌 {street} 与挂牌地址 {address} 不一致，待核查"
+                space.update(building_unverified=True, price_uncertain=True, monthly=None)
+                warnings.append(issue)
         space["building_sf"] = building
         space["use_type"] = space.get("use_type") or attributes["use_type"]
         space.setdefault("available_date", "")
@@ -558,7 +597,7 @@ def _detail_fields(data: dict) -> dict:
                 break
     form = bool(re.search(r"(?is)\bfirst name\s+last name\s+email\s+phone number\b.{0,600}?"
                           r"\bmessage\s+send request\b", body))
-    return {"address": _address(header), "price": price, "area": area, **attributes,
+    return {"address": address, "price": price, "area": area, **attributes,
             "broker_names": list(dict.fromkeys(c["name"] for c in cards)),
             "building_sf": building, "contact_form": form, "terms_warnings": warnings,
             "spaces_total": total or len(spaces), "spaces_incomplete": total > len(spaces),
@@ -601,7 +640,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             if cards:
                 break
             pg.wait_for_timeout(2000)
-        shot = browser.shot(pg, f"{tag}_{site.lower()}")
+        shot = browser.shot(pg, f"{tag}_{site.lower()}", pending_fonts=True)
         try:
             low = (pg.evaluate("() => document.body.innerText") or "").lower()
         except Exception:
@@ -753,7 +792,11 @@ def fetch_broker_info(listing_url: str, *, parse_detail=None) -> dict:
         if info.get("agent"):
             info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
             site = "commercialsearch" if parse_detail else "commercialcafe"
-            info["brokerage"] = extract_brokerage(body, info["agent"], site)
+            if not info.get("identity_conflict"):
+                # CommercialCafe 的按钮仅写 Contact，复用经同一张名片核对的公司。
+                firm = info["agent"].partition("（")[2].removesuffix("）")
+                info["brokerage"] = firm or extract_brokerage(body, info["agent"], site)
+            supplement_phone(pg, listing_url, info)
             info["broker_url"] = extract_broker_url(pg, info["agent"], listing_url)
         try:
             info["photo_urls"] = _property_images(pg)

@@ -9,10 +9,10 @@ import traceback
 from contextlib import closing, ExitStack
 from datetime import datetime
 
-from . import browser, campus, config, deepseek_client, proxy_runtime, state_cities, store, task_evidence
+from . import browser, campus, config, deepseek_client, email_enrich, proxy_runtime, state_cities, store, task_evidence
 from .addrutil import CITY_STATE_ZIP, clean_address, listing_parts, matches_location, same_building, unit_key
 from .candidate_dispatch import parallel_batches
-from .source_progress import SourceProgress
+from .source_progress import SourceProgress, detail_issue
 from .browser import read_with_recovery
 from .listing_quality import Evidence, Observations, space_unit, standard_matches
 from .lease_policy import office_use
@@ -1200,7 +1200,7 @@ class TaskRunner:
                 missing = info.get("not_found") or info.get("gone")
                 if missing or unavailable:
                     if missing or not (c_source == "crexi" and has_api_price):
-                        note = "详情页已失效，本轮跳过" if missing else "详情页访问或地址核验未完成，待重试"
+                        note = "详情页已失效，本轮跳过" if missing else f"{detail_issue(info)}，待重试"
                         status = "不通过" if missing else "待重试"
                         if not missing:
                             with self._stats_lock:
@@ -1648,6 +1648,7 @@ class TaskRunner:
             evidence.address_status = "套间已核验" if _suite_no(addr) else "楼栋已核验"
             self.current_step = "核对公开联系方式"
             evidence.supplement(info, lambda: self.stopped)
+            evidence.collect_phone(self._broker_cache, lambda: self.stopped)
             store.update_record(record_id, agent=cand.get("agent", ""), phone=cand.get("phone", ""),
                                 email=cand.get("email", ""), quality=evidence.snapshot())
             for attempt in evidence.attempts:
@@ -1734,9 +1735,16 @@ class TaskRunner:
                 if evidence.conflicts:
                     store.update_record(record_id, conclusion="待核查", notes="；".join(evidence.conflicts))
                     return
+            # 免费来源已查完，只有四步均通过且明确启用计费时才允许最后一次查询。
+            if config.PHONE_ENRICH_PAID and config.APOLLO_API_KEY and not self.stopped and not cand.get("phone"):
+                evidence.collect_phone(self._broker_cache, lambda: self.stopped, allow_paid=True)
+                store.update_record(record_id, phone=cand.get("phone", ""), quality=evidence.snapshot())
             # 四步全过 → 通过并写入收录表（供后续查重）
             store.update_record(record_id, conclusion="通过")
             store.import_known_addresses([addr], source="auto")
+            # 达到目标数会取消联网，须在计数前完成最后一条的邮箱补全。
+            if not self.stopped and email_enrich.is_missing(cand.get("email")) and cand.get("agent"):
+                email_enrich.after_pass(record_id, self._broker_cache, self.emit, lambda: self.stopped)
             with approved_lock:
                 approved += 1
             with self._stats_lock:
@@ -2059,6 +2067,8 @@ def recheck_steps_34(record_id: int) -> dict:
             current = store.get_record(record_id)
             if current and current == rec:
                 store.update_record(record_id, **updates)
+                if updates.get("conclusion", rec["conclusion"]) == "通过" and r3["status"] == "pass" and r4["status"] == "pass":
+                    email_enrich.after_pass(record_id)
         except Exception:
             traceback.print_exc()
             if store.get_record(record_id) == rec:

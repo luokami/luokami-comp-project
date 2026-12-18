@@ -106,6 +106,14 @@ class SearchPageIntegrity(unittest.TestCase):
 
 
 class CrexiIntegrity(unittest.TestCase):
+    def test_same_state_neighbor_does_not_consume_limit(self):
+        cards = [{"address": [{"stateCode": "AZ", "fullAddress": addr}]}
+                 for addr in ["123 Main St, Tempe, AZ 85281", "456 Center St, Mesa, AZ 85201"]]
+        with patch.object(crexi, "_api_page"), patch.object(crexi, "_api_search", return_value={
+                "status": 200, "text": json.dumps({"items": cards, "totalCount": 2})}):
+            result = crexi.search_candidates("Mesa", "AZ", 0, 9000, limit=1)
+        self.assertEqual([c["address"] for c in result["candidates"]], ["456 Center St, Mesa, AZ 85201"])
+
     def api(self, data, page=2):
         with patch.object(crexi, "_api_page"), patch.object(crexi, "_api_search", return_value={
                 "status": 200, "text": json.dumps(data)}):

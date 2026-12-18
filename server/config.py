@@ -52,13 +52,12 @@ OC_READ_TIMEOUT = float(os.environ.get("OC_READ_TIMEOUT", "60"))
 OC_BREAKER_FAILS = int(os.environ.get("OC_BREAKER_FAILS", "8"))
 OC_BREAKER_COOLDOWN = float(os.environ.get("OC_BREAKER_COOLDOWN", "900"))
 
-# 邮箱旁路反查：不碰浏览器，用 姓名+公司 → 反查邮箱，写回 records.email。
-# 两个数据源二选一（都配了则优先 Apollo，一步到位不需要先查域名）：
-#   - Apollo.io：people/match，按 姓名+公司名 直接匹配，认证用 X-Api-Key 头。
-#   - Hunter.io：两步（公司名→域名 → 域名+姓名→邮箱），认证用 query 参数。
-# 留空=禁用；EMAIL_ENRICH_MIN_CONF 为置信度阈值，低于该分的邮箱不采纳。
+# 已通过房源先核对免费公开名片。缺邮箱才用 Apollo，未命中再用 Hunter。
+# 密钥留空只用免费来源。分数阈值仅对已验证的第三方结果生效。
 HUNTER_API_KEY = os.environ.get("HUNTER_API_KEY", "")
 APOLLO_API_KEY = os.environ.get("APOLLO_API_KEY", "")
+# 仅在通过前按需查询付费电话，默认关闭。
+PHONE_ENRICH_PAID = os.environ.get("PHONE_ENRICH_PAID", "").lower() in ("1", "true", "yes")
 EMAIL_ENRICH_ENABLED = os.environ.get("EMAIL_ENRICH_ENABLED", "1") not in ("0", "false", "False")
 EMAIL_ENRICH_MIN_CONF = int(os.environ.get("EMAIL_ENRICH_MIN_CONF", "50"))
 
@@ -78,7 +77,7 @@ def _load_config_json() -> None:
     except Exception:
         return
     global SMARTY_AUTH_ID, SMARTY_AUTH_TOKEN, DEEPSEEK_API_KEY, PROXY_URL, HUNTER_API_KEY, APOLLO_API_KEY
-    global PROXY_MODE, FILE_PROXY_URL
+    global PROXY_MODE, FILE_PROXY_URL, EMAIL_ENRICH_ENABLED, PHONE_ENRICH_PAID
     global DEEPSEEK_BASE_URL, DEEPSEEK_VISION_MODEL, SMARTY_DEMO_KEY
     SMARTY_AUTH_ID = SMARTY_AUTH_ID or str(cfg.get("smarty_auth_id") or "")
     SMARTY_AUTH_TOKEN = SMARTY_AUTH_TOKEN or str(cfg.get("smarty_auth_token") or "")
@@ -94,6 +93,10 @@ def _load_config_json() -> None:
     PROXY_MODE = PROXY_MODE or str(cfg.get("proxy_mode") or "")
     HUNTER_API_KEY = HUNTER_API_KEY or str(cfg.get("hunter_api_key") or "")
     APOLLO_API_KEY = APOLLO_API_KEY or str(cfg.get("apollo_api_key") or "")
+    if "PHONE_ENRICH_PAID" not in os.environ:
+        PHONE_ENRICH_PAID = str(cfg.get("phone_enrich_paid", "")).lower() in ("1", "true", "yes")
+    if "EMAIL_ENRICH_ENABLED" not in os.environ and "email_enrich_enabled" in cfg:
+        EMAIL_ENRICH_ENABLED = str(cfg["email_enrich_enabled"]).lower() in ("1", "true", "yes")
 
 
 _load_config_json()

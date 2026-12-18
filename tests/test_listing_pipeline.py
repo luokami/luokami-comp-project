@@ -66,6 +66,67 @@ class ListingPipelineTests(unittest.TestCase):
         self.assertEqual(store.count_known(), runner.approved)
         return rows[0]
 
+    def test_collection_saves_phone_before_approval_and_exports_it(self):
+        from server import excel_export
+        from openpyxl import load_workbook
+        agent = "Avery Reed（Example Realty）"
+        member = {"status":"hit", "agent":agent, "phone":"", "email":"avery.reed@example.com",
+                  "source":"SIOR", "kind":"SIOR 会员名录", "listing_url":"https://example.org/card"}
+        result = dict(status="hit", phone="205-555-0189", source="CCIM", agent=agent,
+                      kind="CCIM 会员名录", url="https://example.org/contact")
+        with patch("server.email_enrich.association_contact", return_value=member), \
+                patch("server.phone_lookup.lookup", return_value=result) as lookup:
+            row = self.run_listing("crexi", dict(agent=agent, broker_license="01234567"),
+                                   agent=agent, spaces=[suite(101, 800, 1250)])
+        lookup.assert_called_once()
+        self.assertFalse(lookup.call_args.kwargs["allow_paid"])
+        self.assertEqual(lookup.call_args.args[0]["quality"]["broker_context"]["broker_license"], "01234567")
+        self.assertEqual(row["conclusion"], "通过")
+        self.assertEqual(row["phone"], result["phone"])
+        self.assertNotIn("电话", row["quality"]["missing"])
+        self.assertEqual(row["quality"]["contacts"]["phone"]["url"], result["url"])
+        with patch.object(excel_export, "_needs_photo", return_value=False):
+            output = excel_export.export_records(store.list_records(conclusion="通过"),
+                out_path=str(config.DATA_DIR/"normal.xlsx"))
+        book = load_workbook(output, read_only=True)
+        try:
+            self.assertEqual(book.active["G2"].value, result["phone"])
+        finally:
+            book.close()
+
+    def test_no_phone_does_not_exclude_listing_from_normal_export(self):
+        from server import excel_export
+        from openpyxl import load_workbook
+        with patch("server.phone_lookup.lookup", side_effect=TimeoutError):
+            row = self.run_listing("crexi", {}, spaces=[suite(101, 800, 1250)])
+        self.assertEqual(row["conclusion"], "通过")
+        self.assertFalse(row["phone"])
+        with patch.object(excel_export, "_needs_photo", return_value=False):
+            output = excel_export.export_records(store.list_records(conclusion="通过"),
+                out_path=str(config.DATA_DIR/"missing.xlsx"))
+        book = load_workbook(output, read_only=True)
+        try:
+            self.assertEqual(book.active.max_row, 2)
+            self.assertFalse(book.active["G2"].value)
+        finally:
+            book.close()
+
+    def test_approved_listing_triggers_paid_only_after_free_sources(self):
+        agent = "Avery Reed (Example Realty)"
+        response = Mock(status_code=200)
+        response.json.return_value = {"person": dict(first_name="Avery", last_name="Reed",
+            email="avery.reed@example.com", email_status="verified", city="Birmingham", state="Alabama",
+            organization={"name":"Example Realty"})}
+        with patch.multiple(config, EMAIL_ENRICH_ENABLED=True, APOLLO_API_KEY="offline", HUNTER_API_KEY=""), \
+                patch.object(pipeline.email_enrich, "association_contact", return_value={"status":"miss"}), \
+                patch.object(pipeline.email_enrich, "_http_post", return_value=response) as post:
+            row = self.run_listing("crexi", {"agent":agent}, agent=agent, spaces=[suite(101, 800, 1250)])
+        post.assert_called_once()
+        self.assertEqual(row["conclusion"], "通过")
+        self.assertEqual(row["email"], "avery.reed@example.com")
+        self.assertEqual(row["quality"]["contacts"]["email"]["source"], "Apollo")
+        self.assertEqual(row["quality"]["terms"]["area_sf"], 800)
+
     def test_crexi_empty_detail_preserves_api_suite(self):
         row = self.run_listing("crexi", {}, spaces=[suite(101, 800, 1250)])
         self.assertEqual(row["conclusion"], "通过")

@@ -19,6 +19,36 @@ HTML = """<h1>Avery Reed</h1><h2>Senior Vice President</h2><p>Contact</p>
 <p>602 555 0199</p><footer><a href="mailto:office@cbre.com">Email</a></footer>"""
 
 
+class InFlowPhoneTests(unittest.TestCase):
+    def test_no_merging_across_company_license_or_email_conflict(self):
+        from server.listing_quality import Evidence
+        for field, other in [("brokerage", "Another Company"), ("broker_license", "01234568"),
+                             ("email", "other@example.com"), ("agent", "Avery Reed（Another Company）")]:
+            row = dict(CARD, phone="", email="avery@example.com", broker_license="01234567")
+            detail = dict(row, phone="415-555-0123")
+            detail[field] = other
+            evidence = Evidence(row)
+            evidence.merge_detail(detail)
+            self.assertFalse(row["phone"])
+            self.assertTrue(evidence.broker_context.get("identity_conflict"))
+
+    def test_team_card_ends_before_next_person(self):
+        url = "https://hlcre.com/our-team/"
+        first = "<h3>Avery Reed</h3><div>Associate</div><div>DRE #: 01234567</div>"
+        rest = ('<div>Office</div><div>Mobile</div><a href="tel:4155550123">(415) 555-0123</a>'
+                '<div>Email</div><a>View Profile</a>')
+        def parse(middle):
+            return directory._licensed_team(first + middle + rest, url, "Avery Reed", "01234567")
+        self.assertEqual(parse("")["phone"], "(415) 555-0123")
+        for bad in ("<div>Bob Smith</div>", "<h3>Bob Smith</h3><p>DRE #: 12345678</p>"):
+            self.assertFalse(parse(bad))
+        for tag in ("div", "h3"):
+            html = ("<div>DRE# 01234567</div><h2>Avery Reed</h2>"
+                    f"<{tag}>Bob Smith</{tag}><p>Phone:</p><p>4155550123</p>")
+            self.assertFalse(directory._licensed_team(html, "https://anderson-senn.com/team/",
+                                                       "Avery Reed", "01234567"))
+
+
 class PublicProfiles(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("socket.socket.connect", side_effect=AssertionError("external connection")))

@@ -1,4 +1,5 @@
 """Offline OfficeSpace card, detail, pagination and broker regression cases."""
+import json
 import unittest
 from unittest.mock import Mock, patch
 
@@ -10,7 +11,87 @@ URL = "https://www.officespace.com/al/birmingham/1234567-3075-john-hawkins-pkwy"
 ADDRESS = "3075 John Hawkins Pkwy, Birmingham, AL 35244"
 
 
+class EmbeddedOfficeContact(unittest.TestCase):
+    @staticmethod
+    def card(**changes):
+        return {"id": 42, "name": "Avery Reed", "company": {"name": "Example Realty"},
+                "phone": {"phone": "(205) 555-0123", "extension": "61"}, **changes}
+
+    def page(self, agents, **changes):
+        listing = {"id": 1234567, "address": ADDRESS, "building_path": URL.split(".com")[1],
+                   "agents": agents, **changes}
+        payload = '1c:' + json.dumps(["$", "$L1f", None, {"list": listing}])
+        split = len(payload) // 2
+        return "".join("<script>self.__next_f.push([1," + json.dumps(part) + "])</script>"
+                       for part in (payload[:split], payload[split:]))
+
+    def test_flight_chunks_match_only_target_and_dedupe(self):
+        page = self.page([self.card(id=11, name="Someone Else")], id=1234568)
+        page += self.page([self.card(), self.card()])
+        row = office.embedded_contact(page, URL, "Avery Reed（Your name）")
+        self.assertEqual(row, {"address": ADDRESS, "agent": "Avery Reed（Example Realty）",
+                               "phone": "(205) 555-0123 x61", "email": ""})
+        self.assertFalse(office.embedded_contact(page, URL.replace("officespace.com", "example.com")))
+        for changes in ({"id": 1234568}, {"building_path": "/ca/example/1234568-street"}, {"off_market": True}):
+            self.assertFalse(office.embedded_contact(self.page([self.card()], **changes), URL))
+        self.assertFalse(office.embedded_contact(page[:-32], URL))
+        self.assertFalse(office.embedded_contact(page.replace("script>", "div>"), URL))
+
+    def test_reject_identity_conflicts_hidden_numbers_and_platform_emails(self):
+        page = self.page([self.card(), self.card(id=45, company={"name": "Other Realty"})])
+        for name in ("", "Avery Reed", "Avery Reed（Third Realty）", "Avery Cole"):
+            self.assertEqual(office.embedded_contact(page, URL, name), {"identity_conflict": True})
+        self.assertTrue(office.embedded_contact(page, URL, "Avery Reed（Example Realty）")["phone"])
+        for phone in ("888-273-0423", "***-***-0123", ""):
+            page = self.page([self.card(phone=phone, email="support@officespace.com")])
+            self.assertFalse(office.embedded_contact(page, URL))
+
+    def test_fetch_reads_same_page_when_only_inquiry_form_visible(self):
+        page = Mock(url=URL)
+        page.content.return_value = self.page([self.card()])
+        page.evaluate.return_value = {"text": ADDRESS + "\nSize\n500 SF\nPrice\n$700/MO\nYour name"}
+        with patch.object(office.browser, "new_page_in", return_value=page), \
+                patch.object(office.browser, "goto_retry"), patch.object(office.browser, "safe_close"):
+            info = office.fetch_broker_info(URL)
+        self.assertEqual(info["phone"], "(205) 555-0123 x61")
+        self.assertEqual(info["agent"], "Avery Reed（Example Realty）")
+        self.assertEqual(info["spaces"][0]["monthly"], 700)
+
+    def test_fetch_never_keeps_ambiguous_or_disagreeing_visible_contact(self):
+        page = Mock(url=URL)
+        other = self.card(id=45, company={"name": "Other Realty"}, phone="205-555-0199")
+        for agents in ([self.card(), other], [self.card()]):
+            page.content.return_value = self.page(agents)
+            for links in (["tel:205-555-0199"], ["tel:205-555-0199", "mailto:avery@example.org"]):
+                page.evaluate.return_value = {
+                    "text": ADDRESS + "\nSize\n500 SF\nPrice\n$700/MO\nContact an expert\nAvery Reed",
+                    "contacts": [{"name": "Avery Reed", "links": links}]}
+                with self.subTest(agents=len(agents), links=links), \
+                        patch.object(office.browser, "new_page_in", return_value=page), \
+                        patch.object(office.browser, "goto_retry"), patch.object(office.browser, "safe_close"):
+                    info = office.fetch_broker_info(URL)
+                    self.assertTrue(info.get("identity_conflict"))
+                    self.assertFalse(info["phone"] or info["email"] or info.get("profile_url"))
+                    self.assertEqual(info["spaces"][0]["monthly"], 700)
+
+
 class OfficeParsing(unittest.TestCase):
+    def test_short_link_retains_street_direction_and_suite(self):
+        url = "https://www.officespace.com/tn/nashville/2341303-209"
+        text = "560 Flex by Cummins Station\n209, 10th Avenue South Suite 560\n1 Space, 6 - 20 ppl"
+        card = office._parse_card(text, url, "Nashville", "TN")
+        self.assertEqual(card["address"], "209 10th Avenue South Suite 560, Nashville, TN")
+        joined = office._parse_card(text.replace("\n1 Space", "1 Space"), url, "Nashville", "TN")
+        self.assertEqual(joined["address"], "209 10th Avenue South, Nashville, TN")
+
+    def test_single_conference_room_only_discloses_capacity(self):
+        text = ("1 Space Available\nConference Room\nMeeting Space\nCan fit*\n6 - 20 PPL\n"
+                "Price\nContact us\n*OfficeSpace.com is suggesting 1 person = 125 SF.")
+        row = office._detail_fields({"text": text})
+        self.assertEqual(row["area"], "6–20 PPL")
+        self.assertFalse(row["price"])
+        self.assertFalse(office._detail_fields({"text": text.replace("1 Space", "2 Spaces")})["area"])
+
     def test_capacity_without_a_table_preserves_range_and_unit(self):
         for text, label in [("1 Space,6 PPL", "6 PPL"), ("1 Space, 1 - 25 PPL", "1–25 PPL"),
                             ("1 Space, 1,500 PPL", "")]:

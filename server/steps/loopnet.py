@@ -12,9 +12,10 @@ import time
 from urllib.parse import urlsplit
 
 from .. import browser, config
-from ..addrutil import CITY_STATE_ZIP, listing_parts, same_building
+from ..addrutil import CITY_STATE_ZIP, listing_parts, matches_location, same_building
 from ..terms_quality import AREA_UNIT, NUMBER, is_fee_label, monthly_price, raw_quote, rent_part
-from .contact_quality import extract_profile_url, named_agent, sanitize_contact
+from .contact_quality import extract_profile_url, personal_name, sanitize_contact
+from .listing_phone import ambiguous_contacts, supplement_phone
 from .broker_directory import extract_brokerage, extract_broker_url
 from . import listing_access, paginate
 
@@ -220,13 +221,15 @@ def _scoped_links(card, name):
     return values
 
 
-def _broker_contact(contacts: list) -> dict:
+def _broker_contact(contacts: list, known=None) -> dict:
     """选一张具名卡片，不从其它名片或整页补字段。"""
-    result = {"agent": "", "phone": "", "email": ""}
-    best = -1
+    if known and known.get("identity_conflict"):
+        return dict(agent="", phone="", email="", identity_conflict=True)
+    rows = [{k: known.get(k, "") for k in ("agent", "phone", "email")}] if known and known.get("agent") else []
+    evidence = [(r["agent"], r["phone"], r["email"]) for r in rows]
     for card in contacts:
         name = str(card.get("name") or "").strip()
-        if not named_agent(name) or not re.fullmatch(r"[A-Za-zÀ-ž.'’\-]+(?: +[A-Za-zÀ-ž.'’\-]+){1,4}", name):
+        if not personal_name(name) or not re.fullmatch(r"[A-Za-zÀ-ž.'’\-]+(?: +[A-Za-zÀ-ž.'’\-]+){1,4}", name):
             continue
         links = _scoped_links(card, name)
         row = {"agent": name}
@@ -238,14 +241,16 @@ def _broker_contact(contacts: list) -> dict:
                 item = {field: link}
                 sanitize_contact(item)
                 if item[field]:
+                    evidence.append((name, item.get("phone", ""), item.get("email", "")))
                     key = (re.sub(r"^\+?1(?=\d{10}$)", "", re.sub(r"\D", "", item[field]))
                            if field == "phone" else item[field].casefold())
                     values[key] = item[field]
             row[field] = next(iter(values.values())) if len(values) == 1 else ""
-        score = bool(row["phone"]) * 2 + bool(row["email"])
-        if row["agent"] and score > best:
-            best, result = score, row
-    return result
+        rows.append(row)
+    if ambiguous_contacts(evidence):
+        return dict(agent="", phone="", email="", identity_conflict=True)
+    return max(rows, key=lambda r: (bool(r["phone"]), bool(r["email"])),
+               default=dict(agent="", phone="", email=""))
 
 
 def _detail_meta(text, spaces):
@@ -267,12 +272,33 @@ def _detail_meta(text, spaces):
 
 def _leasing_contact(text):
     """只用具名 Call 按钮紧跟的直线号码，不把多人共用的 Request Details 号码配给首人。"""
-    section = text.rsplit("\nLeasing Team\n", 1)[-1].split("\nRequest Details\n", 1)[0]
-    for match in re.finditer(r"(?m)^Call ([^\n]+)\n([^\n]+)\n(?:(\S+@\S+)\n)?Contact \1[ \t]*$", section):
-        result = dict(agent=match[1].strip(), phone=match[2].strip(), email=match[3] or "")
-        sanitize_contact(result)
-        if result["agent"] and result["phone"]:
-            return result
+    # 新版卡片把两个按钮合在一行。要求卡片标题、Call 和 Contact 三处同名。
+    sections = re.split(r"(?m)^Leasing (?:Agents?|Team)[ \t]*$", text)
+    if len(sections) > 1:
+        block = re.split(r"(?m)^(?:Request Details|About the Owner|Owner|Listing ID:|Similar |Nearby |Other )",
+                         sections[-1], maxsplit=1)[0]
+        contacts = {}
+        for match in re.finditer(r"(?m)^Call ([^\n]+)\n([^\n]+)\n(?:(\S+@\S+)\n)?Contact \1[ \t]*$", block):
+            result = dict(agent=match[1].strip(), phone=match[2].strip(), email=match[3] or "")
+            sanitize_contact(result)
+            if personal_name(result["agent"]) and result["phone"]:
+                key = (result["agent"].casefold(), re.sub(r"\D", "", result["phone"])[-10:])
+                contacts[key] = result
+        for match in re.finditer(
+                r"(?m)^[ \t]*([A-Za-zÀ-ž.'’\-]+(?: +[A-Za-zÀ-ž.'’\-]+){1,4})"
+                r"(?:,[ \t]+(?:Executive Director|Managing Director|Vice President|Broker|Associate))?[ \t]*\n"
+                r"[ \t]*Call +\1 +([+()\d .-]+?) +Contact +\1(?: +Contact)?[ \t]*$", block):
+            result = dict(agent=match[1], phone=match[2], email="")
+            sanitize_contact(result)
+            if personal_name(result["agent"]) and result["phone"]:
+                key = (result["agent"].casefold(), re.sub(r"\D", "", result["phone"])[-10:])
+                contacts.setdefault(key, result)
+        # 兼容桌面和移动端重复卡片。多人共号、同人多号均不认作直线。
+        for (name, phone), result in contacts.items():
+            if sum(n == name or p == phone for n, p in contacts) == 1:
+                return result
+        if contacts:
+            return dict(agent="", phone="", email="", identity_conflict=True)
     return dict(agent="", phone="", email="")
 
 
@@ -479,9 +505,13 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         browser.safe_close(page)
 
     candidates, seen = [], set()
+    outside = 0
     for c in cards:
         addr = _parse_address(c.get("text", ""), city, state)
         if not addr:
+            continue
+        if CITY_STATE_ZIP.search(addr) and not matches_location(addr, city, state):
+            outside += 1
             continue
         key = listing_key(addr)
         if key in seen:
@@ -509,7 +539,10 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
            f"（区间 ${price_min}-${price_max}/月）"
            if candidates else
            f"LoopNet 第 {page_no} 页未解析到候选地址（卡片结构可能变化，已留档搜索页截图）")
-    return {"status": "pass" if candidates else "warn", "message": msg,
+    filtered = bool(cards) and outside == len(cards)
+    if filtered:
+        msg = f"LoopNet 第 {page_no} 页仅有异地挂牌，排除 {outside} 条"
+    return {"status": "pass" if candidates else "warn", "message": msg, "filtered": filtered,
             "candidates": candidates, **meta,
             "total_pages": total_pages, "page_ok": True}
 
@@ -684,14 +717,11 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
             # 两站的具名卡片格式相同，复用相同的公开联系方式筛选规则。
             contacts = page.evaluate(_CONTACT_JS)
             if isinstance(contacts, list):
-                contact = _broker_contact(contacts)
-                if not info["agent"]:
-                    info.update(contact)
-                    info["brokerage"] = extract_brokerage(text, info["agent"], "loopnet")
-                elif contact["agent"] == info["agent"] and not info["email"]:
-                    info["email"] = contact["email"]
+                info.update(_broker_contact(contacts, info))
+                info["brokerage"] = extract_brokerage(text, info["agent"], "loopnet")
         except Exception:
             pass  # 缺少可见名片时保留已确认的具名直线。
+        supplement_phone(page, listing_url, info)
         if info["agent"]:
             info["profile_url"] = extract_profile_url(page, info["agent"], listing_url)
             info["broker_url"] = extract_broker_url(page, info["agent"], listing_url)
