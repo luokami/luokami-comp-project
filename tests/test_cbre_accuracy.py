@@ -45,6 +45,52 @@ class CBRELocationTests(unittest.TestCase):
 
 
 class CBREQuoteTests(unittest.TestCase):
+    def test_grouped_area_across_card_overview_suite_and_building(self):
+        header = "Office For Lease\n123 Example St\nBirmingham, AL 35203\n"
+        for raw in ("12232", "12,232", "12，232", "12 232", "12\u00a0232", "12\u202f232",
+                    "12\u2009232", "12, 232", "12 ， 232", "12,\n232", "12，\n232"):
+            with self.subTest(raw=raw):
+                value = raw + " sqft"
+                card = cbre._parse_card(header + value, "Birmingham", "AL")
+                self.assertEqual(card["area"], "12232")
+                body = header + f"Building Size: {value}\nTotal Space Available\n{value}"
+                info = cbre._detail_fields({"text": body})
+                self.assertEqual((info["area"], info["building_sf"]), ("12232", 12232))
+                unit, = parse_spaces(f"Spaces Available\nSuite 101 {value}\n$1.15/sqft/mo")
+                self.assertEqual((unit["name"], unit["size"], unit["monthly"]),
+                                 ("Suite 101", "12232", 14066.8))
+                self.assertFalse(unit["price_uncertain"])
+
+    def test_grouping_never_uses_suffix_or_converts_ranges(self):
+        for raw in ("12，23", "1,23,456", "12 23 232", "12, 23", "12.232", "12，\n23",
+                    "12，232 - 15，500", "12 232 to 15 500", "0"):
+            with self.subTest(raw=raw):
+                unit, = parse_spaces(f"Spaces Available\nSuite 101\n{raw} SF\n$1.15/SF/MO")
+                self.assertTrue(unit["price_uncertain"])
+                self.assertIsNone(unit["monthly"])
+                self.assertFalse(unit["size"])
+                self.assertFalse(cbre._detail_area([f"Total Space Available: {raw} SF"], []))
+
+    def test_multiple_groups_and_separate_suites(self):
+        units = parse_spaces("Spaces Available\nSuite 101\n1，234，567 SF\n$1,500/MO\n"
+                             "Suite 202\n1 200 SF\n$24/SF/YR")
+        self.assertEqual([(u["name"], u["size"], u["monthly"]) for u in units],
+                         [("Suite 101", "1234567", 1500), ("Suite 202", "1200", 2400)])
+
+    def test_grouped_area_boundaries(self):
+        header = "Office For Lease\n123 Example St\nBirmingham, AL 35203\n"
+        card = cbre._parse_card(header + "Suite 101 800 SF", "Birmingham", "AL")
+        self.assertEqual(card["area"], "800")
+        for raw, expected in (("1,\n234,\n567", "1234567"), ("12，\n\n800", "12800"),
+                              ("12\n800", ""), ("2\t800", ""), ("Floor: 2 800", ""),
+                              ("12，\u200b800", ""), ("12．800", ""), ("12'800", "")):
+            with self.subTest(raw=raw):
+                unit, = parse_spaces(f"Spaces Available\nSuite 101\n{raw} SF\n$1.15/SF/MO")
+                self.assertEqual(unit["size"], expected)
+                self.assertEqual(unit["price_uncertain"], not expected)
+                if not expected:
+                    self.assertIsNone(unit["monthly"])
+
     def test_qualified_amount_only(self):
         for raw, expected in (("$24.50", ""), ("$24.50/sqft", ""), ("$24 - $30/SF/YR", ""),
                               ("$1,200/MO+", ""), ("$500/MO per desk", ""), ("$1,500/MO", "$1,500/MO"),

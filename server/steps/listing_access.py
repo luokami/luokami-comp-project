@@ -36,6 +36,60 @@ def check_access(site, status, title, body):
     return None
 
 
+def same_detail(current, requested):
+    """允许 www 前缀和尾斜杠变化，不接受别的挂牌、搜索页或第三方页面。"""
+    if not isinstance(current, str):
+        return False
+    actual, expected = urlsplit(current), urlsplit(requested)
+    return (actual.scheme == "https"
+            and actual.netloc.lower().removeprefix("www.") == expected.netloc.lower().removeprefix("www.")
+            and actual.path.rstrip("/") == expected.path.rstrip("/"))
+
+
+def detail_page(page, site, url, script, parse, *, client):
+    """单次导航，等本挂牌正文和地址就绪；验证/限流立即停止，不重新打开。"""
+    response = client.goto_retry(page, url, timeout=25000, wait=0, retries=0,
+                                 return_response=True, wait_until="commit")
+    status = response.status if response else None
+    error = check_access(site, status, "", "")
+    if error:
+        return {**error, "http_status": status}, ""
+
+    previous, info, body = None, {}, ""
+    for attempt in range(31):
+        if attempt:
+            page.wait_for_timeout(1000)
+        if client.stop_requested():
+            return failure(f"{site} 任务已终止", http_status=status), ""
+        try:
+            title = page.title() or ""
+            data = page.evaluate(script) or {}
+            if isinstance(data, str):
+                data = {"body": data}
+            body = data.get("body") or ""
+            error = check_access(site, status, title, body)
+            if error:
+                return {**error, "http_status": status}, ""
+            if isinstance(page.url, str) and not same_detail(page.url, url):
+                return {"unverified_address": True, "http_status": status}, ""
+            if not body.strip() or data.get("loading"):
+                previous, info = None, {}
+                continue
+            # 首屏可能仅有标题，其后才有套间表和主图。相邻两次相同才采用。
+            if previous == data:
+                info = parse(data)
+                if info.get("address") and same_detail(page.url, url):
+                    return {**info, "http_status": status}, body
+            previous = data
+        except Exception as exc:
+            # 浏览器在正常文档切换时，旧页面的执行上下文可能短暂失效。
+            if "execution context was destroyed" not in str(exc).lower():
+                raise
+            previous, info = None, {}
+    return {**info, **failure(f"{site} 详情正文或地址未就绪，未采用图片", retryable=True,
+                              unverified_address=True, http_status=status)}, ""
+
+
 def _search_path(url):
     parsed = urlsplit(url)
     return parsed.hostname, parsed.path.rstrip("/").lower()

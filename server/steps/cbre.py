@@ -179,7 +179,8 @@ def _parse_card(text: str, city: str, state: str) -> dict:
         return {}
     # 卡片只有楼栋级面积、宣传起价。即便字段完整也要由同一挂牌的详情确认。
     fields = lines[i + 1:]
-    price, area, ambiguous = commercialcafe._terms("\n".join(fields))
+    # 卡片也可能把 Suite 101 和 800 SF 写在同一行，先隔开套号。
+    price, area, ambiguous = _area_terms("\n".join(_SUITE_LINE.sub("", s) for s in fields))
     agent = next((s for s in fields if _person_like(s)), "")
     return {"address": re.sub(r"\s+", " ", addr), "price": "" if ambiguous else price,
             "area": area, "agent": agent, "undisclosed": not price, "price_uncertain": True,
@@ -348,6 +349,9 @@ def _detail_lines(body: str) -> list:
     body = re.sub(r"(?i)(?<=\d)\s+(?=(?:per\s+|/\s*)(?:sf|sq(?:uare)?\.?\s*f|month|year|mo\b|yr\b))",
                   " ", body)
     body = re.sub(r"(?i)\s+per\s+(?=(?:sf|sq(?:uare)?\.?\s*f|month|year|mo\b|yr\b))", "/", body)
+    # 仅连接明确在千位逗号后折行的面积，不能把相邻字段的数字拼起来。
+    body = re.sub(rf"(?<=\d)([,，])[^\S\n]*\n\s*(?=\d[\d,，\s]*{commercialcafe._SF}\b)",
+                  r"\1", body, flags=re.I)
     return [ln.strip() for ln in re.split(r"[\n|]", body) if ln.strip()]
 
 
@@ -403,10 +407,39 @@ def _detail_address(lines: list) -> tuple:
 _RENT = re.compile(r"^(?:lease (?:rate|price)|rent(?:al rate)?|base rent|asking rent)\b(?!\s+type\b)\s*:?\s*(.*)$", re.I)
 _PRICING = re.compile(r"^(?:pricing information|get in touch|about\b|location\b|contact us\b)", re.I)
 _AVAILABLE = re.compile(r"^spaces available\b", re.I)
-_AREA_LINE = re.compile(r"^(?:size\s*:?\s*)?(\d{1,3}(?:,\d{3})+|\d+)\s*(?:sq\.?\s*ft|sf)$", re.I)
+# 先取完整数字串，再校验分组。直接搜索合法数字会把“12，232”误读为 232。
+_AREA_VALUE = r"(\d(?:(?:[\d.,，．'’\u200b]|[^\S\r\n])*\d)?)"
+_AREA_LINE = re.compile(rf"^(?:size\s*:?\s*)?{_AREA_VALUE}\s*{commercialcafe._SF}$", re.I)
+_AREA_TOKEN = re.compile(rf"(?<![\d.,，]){_AREA_VALUE}(?=\s*{commercialcafe._SF}\b)", re.I)
 _NOT_RENT = re.compile(r"\b(?:upon request|contact (?:a )?broker|contact for|undisclosed|negotiable)\b", re.I)
 _EXTRAS = re.compile(r"\b(?:additional rent|electricity|utilities|supplemental rent|maintenance|"
                      r"janitorial|operating expenses|taxes|parking|insurance|CAM|deposit|fees?)\b", re.I)
+
+
+def _area_digits(raw: str) -> str:
+    if "\t" in raw:  # 表格的相邻列
+        return ""
+    value = re.sub(r"\s*[,，]\s*", ",", raw)
+    if not re.fullmatch(r"[1-9]\d*|[1-9]\d{0,2}(?:(?:,\d{3})+|(?:\s+\d{3})+)", value):
+        return ""
+    return re.sub(r"[,\s]", "", value)
+
+
+def _area_terms(text: str) -> tuple[str, str, bool]:
+    """只规范面积，保留原始报价、套间编号及区间标记。错误分组不能参与核价。"""
+    # 没有逗号的独立数字行可能属于别的字段，不能擅自拼接或只取后一行。
+    invalid = bool(re.search(rf"(?im)^\d+[,，]?\n{_AREA_VALUE}\s*{commercialcafe._SF}\b", text))
+
+    def normalize(match):
+        nonlocal invalid
+        digits = _area_digits(match[1])
+        prefix = text[text.rfind("\n", 0, match.start()) + 1:match.start()]
+        if not digits or re.search(r"(?i)\b(?:floor|level|suite|ste\.?|unit|room|building)\s*[:#]?\s*$", prefix):
+            invalid = True
+        return digits or match[1]
+
+    price, area, uncertain = commercialcafe._terms(_AREA_TOKEN.sub(normalize, text))
+    return price, "" if invalid else area, uncertain or invalid
 
 
 def _rate_fields(lines: list) -> list:
@@ -461,7 +494,6 @@ _USE = (r"(?:virtual offices?|(?:dedicated|hot|shared|open|coworking) desks?(?: 
         r"office(?: space)?|medical|healthcare|flex(?: space)?|industrial|warehouse|retail|land|"
         r"restaurant|mixed[- ]use|laboratory|life sciences|showroom|residential|hospitality)")
 _USE_LINE = re.compile(rf"(?P<use>{_USE}(?:\s*(?:[,/&]|and|or)\s*{_USE})*)(?: for (?:sale/)?lease)?", re.I)
-_AREA_VALUE = r"([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)"
 _BUILDING_AREA = _AREA_VALUE + r"\s*(?:sf|sq\.?\s*ft\.?|square (?:foot|feet))"
 _AVAILABLE_DATE = re.compile(
     r"(?im)^(?:available(?: (?:date|on|from))?|date available|availability(?: date)?|possession)"
@@ -491,7 +523,7 @@ def _lease_metadata(lines: list) -> dict:
     areas = re.findall(rf"(?im)^(?:total )?(?:building (?:size|area|square footage)|property size)\s*:?\s*{_BUILDING_AREA}$", body)
     areas += re.findall(rf"(?im)^(?:total )?building(?: size)? \(?sf\)?\s*:?\s*{_AREA_VALUE}$", body)
     areas += re.findall(rf"(?i)\b(?:a|an|the) {_BUILDING_AREA} (?:office )?building\b", body)
-    totals = {int(a.replace(",", "")) for a in areas}
+    totals = {int(size) for a in areas if (size := _area_digits(a))}
     return {"use_type": " / ".join(dict.fromkeys(uses)),
             "available_date": dates.pop() if len(dates) == 1 else "",
             "building_sf": totals.pop() if len(totals) == 1 else None}
@@ -556,7 +588,7 @@ def _detail_spaces(lines: list, rate: str) -> list:
             if (partial and partial[1] == rate[1:].split("/")[0]
                     and (not tail or re.match(r"(?i)^(?:status|lease type)\b", tail))):
                 rent_text = rent_text[:partial.start()] + rate + rent_text[partial.end():]
-        local, size, uncertain = commercialcafe._terms(rent_text)
+        local, size, uncertain = _area_terms(rent_text)
         own_rate = bool(_rate_fields(rent_lines) or _NOT_RENT.search(rent_text) or "$" in rent_text)
         if not own_rate and ("/SF/" in rate or len(blocks) == 1):
             local = rate
@@ -586,9 +618,9 @@ def _detail_area(lines: list, spaces: list) -> str:
         if match:
             value = match[1] or (lines[i + 1] if i + 1 < len(lines) else "")
             area = _AREA_LINE.fullmatch(value)
-            if not area or int(area[1].replace(",", "")) == 0:
+            if not area or not (size := _area_digits(area[1])):
                 return ""
-            sizes.add(area[1].replace(",", ""))
+            sizes.add(size)
     if not any(re.match(r"^(?:total space available|available space|space available)\b", ln, re.I) for ln in lines):
         return ""
     return sizes.pop() if len(sizes) == 1 else ""

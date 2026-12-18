@@ -1233,7 +1233,7 @@ class TaskRunner:
                                         price="", notes=note)
                     return
                 detail_spaces = info.get("spaces") or []
-                for field in ("building_sf", "use_type", "available_date", "contact_form", "contact_hidden",
+                for field in ("building_sf", "use_type", "available_date", "contact_form", "contact_hidden", "shared_gallery",
                               "inquiry_button", "contact_action", "spaces_total", "spaces_incomplete"):
                     if info.get(field) or (field in info and field not in cand):
                         cand[field] = info[field]
@@ -1517,6 +1517,7 @@ class TaskRunner:
                 return
             photos = []
             photo_listing = "" if rejected_detail else cand.get("listing_url", "")
+            shared_gallery = bool(cand.get("shared_gallery") or cand.get("is_campus") or info.get("is_campus"))
             if photo_listing:
                 # 详情页已经拿到图片 URL → 直接下，不再开一次同样的详情页（省 ~10s/条）
                 photo_urls = info.get("photo_urls") or cand.get("photo_urls") or []
@@ -1524,11 +1525,12 @@ class TaskRunner:
                     self.emit(f"下载房源照片（复用详情页图片 {len(photo_urls)} 张，免二次开页）...")
                     photos = streetview.download_photo_urls(
                         photo_urls, tag=f"r{record_id}", referer=cand["listing_url"])
-                if not self.stopped and not photos and c_source != "loopnet":
+                if (not self.stopped and not photos and not photo_urls and "photo_urls" not in info
+                        and not cand.get("detail_loaded") and c_source not in ("loopnet", "cbre")):
                     self.current_step = "下载房源照片 + AI 预筛"
                     self.emit("下载房源照片并做办公适用性 AI 预筛...")
                     photos = read_with_recovery(
-                        lambda: streetview.grab_listing_photos(cand["listing_url"], tag=f"r{record_id}"))
+                        lambda: streetview.grab_listing_photos(photo_listing, tag=f"r{record_id}", address=addr))
                 if photos:
                     # 获取后立刻保存，终止、预筛失败和地址核查失败均保留原图。
                     store.update_record(record_id, screenshots=photos[:3])
@@ -1668,7 +1670,8 @@ class TaskRunner:
             # 街景丢给常驻辅助线程（独立 Chrome/配置目录），本线程同时跑查重
             job = browser.submit(lambda: streetview.check_street_view(
                 check_addr, "" if c_source == "loopnet" else photo_listing,
-                tag=f"r{record_id}", photos=photos))
+                tag=f"r{record_id}", photos=photos, require_original=c_source != "cbre",
+                shared_gallery=shared_gallery))
             try:
                 r4 = opencorporates.check_duplicates(check_addr, tag=f"r{record_id}")
             except Exception as e:
@@ -2003,14 +2006,16 @@ def recheck_steps_34(record_id: int) -> dict:
             tag = f"r{record_id}"
             shots = [s for s in (rec.get("screenshots") or []) if s]
             # 房源照片：优先复用已下载的，没有再抓一次（给 AI 做外观比对用）
-            photos = listing_photos(record_id, shots)[:3]
+            photos = listing_photos(record_id, shots, (rec.get("quality") or {}).get("archived_shots") or ())[:3]
             if url and not photos:
                 try:
-                    photos = streetview.grab_listing_photos(url, tag=tag) or []
+                    photos = streetview.grab_listing_photos(url, tag=tag, address=addr) or []
                 except Exception:
                     photos = []
+            quality = rec.get("quality") or {}
             job = browser.submit(lambda: streetview.check_street_view(
-                addr, url, tag=tag, photos=photos))
+                addr, url, tag=tag, photos=photos, require_original=rec.get("source") != "cbre",
+                shared_gallery=bool(quality.get("shared_gallery") or quality.get("building_source"))))
             try:
                 r4 = opencorporates.check_duplicates(addr, tag=tag)
             except Exception as e:

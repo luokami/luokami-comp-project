@@ -508,6 +508,10 @@
         <button class="btn gray" id="reviewClose">关闭</button>
       </div>
       <div id="reviewSummary" class="steps" style="margin-bottom:12px"></div>
+      <div id="viewControls" hidden style="margin-bottom:12px">
+        <button class="btn sm" id="saveViews">保存选图</button>
+        <span class="steps">勾选要导出的街景，重复图自动保留较清晰的一张。仅保存选图不会改变核查结论。</span>
+      </div>
       <div id="reviewShots" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px"></div>
       <div style="margin-top:16px; display:flex; gap:10px; justify-content:flex-end; flex-wrap:wrap">
         <button class="btn gray" id="reviewKeep">保持待人工</button>
@@ -768,9 +772,17 @@ document.addEventListener("error", e => {
   const t = e.target;
   if (t.tagName === "IMG" && t.closest("#reviewShots")) {
     const tile = t.parentElement;
-    // 旧服务改名后会同时返回已失效的原路径和有效的展示图。
-    if (tile.dataset.legacyAlias) tile.remove();
-    else tile.textContent = "图片加载失败，请重新打开复核查看";
+    // 缺图也保留本格的文件标识，以便同一记录内的其他图片仍能保存。
+    const box = tile.querySelector("input[data-view]");
+    if (box) {
+      box.checked = false;
+      box.disabled = true;
+      if (!$("#reviewShots").querySelector("input[data-view]:checked")) {
+        const more = $("#reviewShots").querySelector("details");
+        if (more) more.open = true;
+      }
+    }
+    t.replaceWith(document.createTextNode("图片加载失败，请重新打开复核查看"));
     return;
   }
   if (t.tagName === "IMG" && (t.classList.contains("thumb") || t.closest("#shots"))) {
@@ -1661,7 +1673,7 @@ async function loadRecords(reset = true) {
     const pick = pred => allShots.find(p => pred(low(p)));
     const shots = [pick(p => p.includes("smarty")),                    // 双绿验证卡
                    pick(p => /_photo(?:_capture)?\d+\./.test(p)),
-                   pick(p => p.includes("_photo_sv")),
+                   ...allShots.filter(p => r.street_views?.[shotName(p)]),
                    pick(p => p.includes("opencorp"))]                  // 查重截图
                   .filter(Boolean)
                   .map(p => `<img class="thumb" title="${esc(reviewLabel(p))}" src="${shotUrl(p)}" data-full="${shotUrl(p)}" loading="lazy">`)
@@ -1751,8 +1763,30 @@ async function loadReviewQueue() {
     </div>`).join("") : `<div class="empty">暂无待人工记录</div>`;
 }
 let reviewingRecord = null;
+function shotName(path) { return String(path).split(/[\\/]/).pop(); }
+async function saveStreetViews(rec) {
+  const boxes = [...$("#reviewShots").querySelectorAll("input[data-view]")];
+  if (!boxes.some(b => b.checked !== b.defaultChecked)) return true;
+  const choices = Object.fromEntries(boxes.map(b => [b.dataset.view, b.checked]));
+  const resp = await fetch('/api/records/' + rec.id + '/street-views', {
+    method: "PUT", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({choices, previous: rec.quality?.street_export ?? null})
+  });
+  if (!resp.ok) {
+    alert((await resp.json()).detail || "保存选图失败");
+    return false;
+  }
+  return true;
+}
+$("#saveViews").onclick = async () => {
+  const rec = reviewingRecord;
+  if (rec && await saveStreetViews(rec) && rec === reviewingRecord) {
+    $("#reviewClose").click();
+    loadRecords();
+  }
+};
 function panoramaLink(path) {
-  const v = String(path).match(/_(?:maps|photo_sv)_(-?[\d.]+)_(-?[\d.]+)_(\d+)_([\w-]+)_\d+\.png$/);
+  const v = String(path).match(/_(?:maps(?:_review)?|photo_sv(?:_ok)?)_(-?[\d.]+)_(-?[\d.]+)_(\d+)_([\w-]+)_\d+\.png$/);
   if (!v) return "";
   const url = new URL("https://www.google.com/maps/@");
   url.search = new URLSearchParams({api: 1, map_action: "pano", viewpoint: v[1]+","+v[2],
@@ -1761,10 +1795,12 @@ function panoramaLink(path) {
 }
 function reviewLabel(path) {
   const p = String(path).toLowerCase();
-  if (p.includes("_photo_sv")) return "Google 街景 · 展示图";
+  if (p.includes("_photo_sv_ok_")) return "Google 街景 · 自动入选";
+  if (p.includes("_maps_review_")) return "Google 街景 · 待人工选图";
+  if (p.includes("_photo_sv")) return "Google 街景 · 旧版未复筛";
   if (p.includes("_maps_error")) return "Google Maps 访问异常";
   if (p.includes("photo")) return "数据源房源照片";
-  if (p.includes("maps") || p.includes("streetview")) return "Google 街景 · 核查存档";
+  if (p.includes("maps") || p.includes("streetview")) return "Google 街景 · 旧版未复筛";
   if (p.includes("smarty")) return "Smarty 地址验证";
   if (p.includes("opencorp")) return "OpenCorporates 查重";
   return "核查截图";
@@ -1777,16 +1813,19 @@ window.openReview = async id => {
   $("#reviewSummary").innerHTML = `来源：${esc(r.source || "—")}　价格：${esc(r.price || "—")}　面积：${esc(r.area || "—")}<br>`
     + `步骤3：${esc(r.step3 || "")}<br>备注：${esc(r.notes || "—")}`;
   const pics = [...new Set((r.screenshots || []).filter(Boolean))];
-  const legacy = pics.some(p => p.endsWith(`r${r.id}_photo_sv0.png`));
-  const otherViews = pics.filter(p => p.includes("_maps_") && panoramaLink(p));
+  const views = r.street_views || {};
+  $("#viewControls").hidden = !Object.keys(views).length;
+  const checkbox = p => Object.hasOwn(views, shotName(p))
+    ? `<label style="display:block;margin:4px 0"><input type="checkbox" data-view="${esc(shotName(p))}" ${views[shotName(p)] ? "checked" : ""}> 导出这张街景</label>` : "";
+  const otherViews = pics.filter(p => views[shotName(p)] === false);
   const main = pics.filter(p => !otherViews.includes(p));
   const tiles = items => items.map(p =>
-    `<div${legacy && /_(maps|streetview)_\d+\.png$/.test(p) ? ' data-legacy-alias="1"' : ''}><div class="steps" style="margin-bottom:4px">${esc(reviewLabel(p))}${panoramaLink(p)}</div>`
+    `<div>${checkbox(p)}<div class="steps" style="margin-bottom:4px">${esc(reviewLabel(p))}${panoramaLink(p)}</div>`
     + `<img src="${shotUrl(p)}" data-full="${shotUrl(p)}" style="width:100%; max-height:360px; object-fit:contain; background:#111; border-radius:6px"></div>`
   ).join("");
   $("#reviewShots").innerHTML = pics.length ? tiles(main) : `<div class="empty">没有可展示的截图</div>`;
   if (otherViews.length) {
-    const selected = main.some(p => p.includes("_photo_sv_"));
+    const selected = main.some(p => views[shotName(p)]);
     $("#reviewShots").insertAdjacentHTML("beforeend",
       `<details style="grid-column:1/-1" ${selected ? "" : "open"}><summary style="cursor:pointer">Google 街景 · ${selected ? "其他方向" : "待确认视角"}（${otherViews.length} 张）</summary>
        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:10px">${tiles(otherViews)}</div></details>`);
@@ -1809,6 +1848,7 @@ async function decideReview(conclusion) {
     } catch {}
   }
   const rec = reviewingRecord;
+  if (!await saveStreetViews(rec) || rec !== reviewingRecord) return;
   const old = rec.notes || "";
   const note = label === "通过" ? "人工复核通过：综合建筑轮廓/设计语言/物理框架判断"
              : label === "不通过" ? "人工复核不通过：确认不是同一建筑"

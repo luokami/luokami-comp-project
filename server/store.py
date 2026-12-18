@@ -7,9 +7,10 @@ import re
 import sqlite3
 import threading
 from datetime import date, datetime
+from pathlib import Path
 
 from . import addrutil, config
-from .shot_paths import repair_renamed_views
+from .shot_paths import local_shots, repair_renamed_views
 from .steps.contact_quality import has_direct_contact
 
 _lock = threading.Lock()
@@ -56,11 +57,17 @@ def _compact_record_ids(con: sqlite3.Connection) -> None:
     两阶段更新，先挪到负数临时 ID，避免 UPDATE 到尚未腾空的 id 撞主键。
     同步重置 sqlite_sequence，保证下一条新记录从 N+1 开始。
     """
-    rows = con.execute("SELECT id FROM records ORDER BY id").fetchall()
-    moves = [(row["id"], new) for new, row in enumerate(rows, 1) if row["id"] != new]
-    for old, new in moves:
-        con.execute("UPDATE records SET id=? WHERE id=?", (-new, old))
-    for old, new in moves:
+    rows = con.execute("SELECT id, screenshots, quality FROM records ORDER BY id").fetchall()
+    moves = [(row, new) for new, row in enumerate(rows, 1) if row["id"] != new]
+    for row, new in moves:
+        # 删除记录后物理 ID 会递补，但现有文件名不能猜改或覆盖。保存重排前确属该记录的文件名。
+        previous = _row_to_dict(row)
+        quality = previous["quality"]
+        if previous["screenshots"]:
+            quality["archived_shots"] = [Path(s).name for s in previous["screenshots"]]
+        con.execute("UPDATE records SET id=?,quality=? WHERE id=?",
+                    (-new, _quality_json(quality), row["id"]))
+    for row, new in moves:
         con.execute("UPDATE records SET id=? WHERE id=?", (new, -new))
     con.execute("DELETE FROM sqlite_sequence WHERE name='records'")
     con.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('records', ?)", (len(rows),))
@@ -638,9 +645,61 @@ def insert_record(d: dict, *, budget=None, previous_address="", attempted_ids=No
             con.close()
 
 
+def save_street_export(record_id: int, original: dict, choices: dict) -> bool:
+    """只写入属于该记录的视角选择。打开复核页后截图或其他证据有变则拒绝覆盖。"""
+    with _lock:
+        con = _con()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
+            if not row or _row_to_dict(row) != original:
+                return False
+            quality = {**original["quality"], "street_export": choices}
+            con.execute("UPDATE records SET quality=? WHERE id=?", (_quality_json(quality), record_id))
+            con.commit()
+            return True
+        finally:
+            con.close()
+
+
+def same_photo_record(current, original):
+    """物理编号可重排，后台补图必须同时核对所取挂牌的身份。"""
+    return bool(current and original and all(current.get(k) == original.get(k) for k in
+                ("id", "created_at", "address", "source", "listing_url")))
+
+
+def save_photo_backfill(original, paths):
+    """在同一事务内复核归属并写回，避免覆盖任务期间的重新核查或人工选图。"""
+    with _lock:
+        con = _con()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT * FROM records WHERE id=?", (original["id"],)).fetchone()
+            current = _row_to_dict(row) if row else None
+            if (not same_photo_record(current, original) or current["screenshots"] != original.get("screenshots")
+                    or current["quality"].get("street_export") != (original.get("quality") or {}).get("street_export")):
+                return False
+            extra = local_shots(current["id"], paths, config.SHOTS_DIR)
+            if not extra:
+                return False
+            shots = list(dict.fromkeys(current["screenshots"] + extra))
+            con.execute("UPDATE records SET screenshots=? WHERE id=?",
+                        (json.dumps(shots, ensure_ascii=False), current["id"]))
+            con.commit()
+            return True
+        finally:
+            con.close()
+
+
 def update_record(record_id: int, *, price_check=None, **fields) -> None:
     old = get_record(record_id)
     old_conclusion = (old or {}).get("conclusion") or ""
+    if (old and fields.get("quality") == {} and "street_export" in old["quality"]
+            and all(k not in fields or fields[k] == old[k] for k in ("address", "listing_url", "screenshots"))):
+        # 人工修正面积或联系方式时保留独立的选图结果，不继承旧核价证据。
+        fields["quality"] = {"street_export": old["quality"]["street_export"]}
+    if old and "quality" in fields and old["quality"].get("archived_shots"):
+        fields["quality"] = {**(fields["quality"] or {}), "archived_shots": old["quality"]["archived_shots"]}
     cols, vals = [], []
     if (price_check is None and old_conclusion in ("不通过", "待核查", "待重试")
             and (old.get("price_check") or old["notes"])
@@ -712,7 +771,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     d["retry34"] = bool(d.get("conclusion") == "待重试" and d.get("reviewed")
                         and json.loads(d.get("price_check") or "{}").get("retry34"))
     try:
-        d["screenshots"] = json.loads(d.get("screenshots") or "[]")
+        d["screenshots"] = local_shots(d["id"], json.loads(d.get("screenshots") or "[]"), config.SHOTS_DIR,
+                                       d["quality"].get("archived_shots"))
     except Exception:
         d["screenshots"] = []
     return d

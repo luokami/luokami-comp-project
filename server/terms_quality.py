@@ -253,7 +253,8 @@ def assess_terms(cand: dict, space: dict | None = None) -> dict:
     return {**lease, "building_sf": building, "conflicts": conflicts,
             "conditions": conditions, "introductory": introductory,
             "quoted_total_monthly": row.get("quoted_total_monthly"), "total_rate": row.get("total_rate"),
-            "raw_price": raw, "area_sf": size, "base_monthly": monthly, "fees": fees,
+            "raw_price": raw, "area_sf": size, "capacity": row.get("capacity") or "",
+            "base_monthly": monthly, "fees": fees,
             "known_monthly": _money(monthly + extra) if monthly else None,
             "confidence": "unknown" if not raw and not monthly and not conflicts else "review" if issues else "high",
             "issues": issues}

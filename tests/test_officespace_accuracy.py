@@ -11,6 +11,39 @@ ADDRESS = "3075 John Hawkins Pkwy, Birmingham, AL 35244"
 
 
 class OfficeParsing(unittest.TestCase):
+    def test_capacity_without_a_table_preserves_range_and_unit(self):
+        for text, label in [("1 Space,6 PPL", "6 PPL"), ("1 Space, 1 - 25 PPL", "1–25 PPL"),
+                            ("1 Space, 1,500 PPL", "")]:
+            self.assertEqual(office._parse_card(text, URL, "Birmingham", "AL")["area"], label)
+            self.assertEqual(office._detail_fields({"text": text})["area"], label)
+        info = office._detail_fields({"text": "Suite 101\nSize\n1,800 SF\nCan fit*\n1 - 7 PPL\n"
+                                      "Price\n$1,700/MO\nSuite 102\n500 SF\n$600/MO"})
+        self.assertEqual([(s["size"], s["capacity"]) for s in info["spaces"]],
+                         [("1800", "1–7"), ("500", "")])
+
+    def test_people_note_is_not_a_membership_area(self):
+        for note in ("*OfficeSpace.com is suggesting 1 person = 125 SF.",
+                     "* OfficeSpace.com is suggesting 1 person = 125 SF.",
+                     "Based on a calculation of 1 person = 125 SF."):
+            info = office._detail_fields({"text": "Coworking Membership\nPrice\n$1,170/MO\n" + note})
+            self.assertFalse(info["area"])
+            self.assertFalse(any(s.get("size") for s in info["spaces"]))
+
+    def test_area_and_people_are_independent(self):
+        for raw, expected in (("1，500", "1500"), ("1 500", "1500"), ("1，50", "")):
+            body = f"1 Space Available\nSuite A\nSize\n{raw} SF\nCan fit*\n1 – 12 PPL\nPrice\n$2/SF/MO"
+            unit, = office._detail_fields({"text": body})["spaces"]
+            self.assertEqual((unit["size"], unit["capacity"]), (expected, "1–12"))
+            self.assertEqual(unit["monthly"], 3000 if expected else None)
+            loose, = office._detail_fields({"text": f"Suite 201\n{raw} SF\n$2/SF/MO"})["spaces"]
+            self.assertEqual(loose["size"], expected)
+
+    def test_no_capacity_from_adjacent_room_or_footer(self):
+        body = ("2 Spaces Available\nSuite A\nSize\n550 SF\nCan fit*\n1 - 5 PPL\nPrice\n$820/MO\n"
+                "Suite B\nSize\n125 SF\nPrice\n$810/MO\n*OfficeSpace.com is suggesting 1 person = 125 SF.")
+        rows = office._detail_fields({"text": body})["spaces"]
+        self.assertEqual([(s["size"], s["capacity"]) for s in rows], [("550", "1–5"), ("125", "")])
+
     def test_card_keeps_exact_area_and_does_not_use_starting_rent(self):
         result = office._parse_card(
             "1 Space, 1 - 18 ppl | (2,250 SF) From $3,375/MO", URL, "Birmingham", "AL")

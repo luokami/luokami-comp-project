@@ -21,12 +21,17 @@ def record_view(row, *, reason=""):
     rid = int(row["id"])
     photos = []
     missing = captured = False
+    archived = (row.get("quality") or {}).get("archived_shots") or []
     for item in row.get("screenshots") or []:
-        if isinstance(item, str) and re.fullmatch(rf"r{rid}_photo_capture\d+\.png", Path(item).name, re.I):
+        if not isinstance(item, str):
+            continue
+        name = Path(item).name
+        if not name.startswith(f"r{rid}_") and name not in archived:
+            continue
+        if re.fullmatch(r"r\d+_photo_capture\d+\.png", name, re.I):
             captured = True
             continue
-        if not isinstance(item, str) or not re.fullmatch(
-                rf"r{rid}_photo\d+\.(?:png|jpe?g|webp|gif)", Path(item).name, re.I):
+        if not re.fullmatch(r"r\d+_photo\d+\.(?:png|jpe?g|webp|gif)", name, re.I):
             continue
         photo = _file(item)
         if not photo:

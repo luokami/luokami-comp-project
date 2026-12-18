@@ -8,13 +8,13 @@
   * 站内筛选项本身就用 $X/MO 表达价格 → 卡片价格多为「每月总价」
 """
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import browser, store
 from ..terms_quality import raw_quote, rent_part
 from .contact_quality import extract_profile_url
 from . import commercialcafe, paginate
-from .cbre import _has_contact_form, _lease_metadata, _USE_LINE
+from .cbre import _has_contact_form, _lease_metadata, _USE_LINE, _area_terms, _AREA_LINE
 from .loopnet import monthly_price
 
 _BASE = "https://www.officespace.com"
@@ -96,24 +96,26 @@ _STOP = re.compile(r"^(?:description|property (?:overview|details)|amenities|con
 # 联合办公房源页面根本不写平方英尺，只写「1 Space, 6 - 20 ppl」。
 # 既然月租已经直接给了，就不需要面积去乘单价——面积列照实写人数。
 # 结尾不能加 \b：拼接文案里是 "6 - 20 pplContact us" / "1 pplFrom $1,000"，ppl 后面直接跟字母
-_PPL_RE = re.compile(r"(\d{1,3})\s*(?:-\s*(\d{1,3}))?\s*ppl", re.I)
+_PPL_RE = re.compile(r"(?<!\d)(?<!\d[,，])(\d{1,3})\s*(?:[-–—]\s*(\d{1,3}))?\s*ppl", re.I)
+_PPL_NOTE = re.compile(r"(?i)^\s*\*?\s*OfficeSpace\.com\s+is suggesting\b|"
+                       r"\b1\s+person\s*=\s*[\d,]+\s*(?:sf|sqft)\b")
+
+
+def _capacity(text: str) -> str:
+    """只保留当前单元唯一的容量或区间。不能把人数上限当成确定人数。"""
+    values = set()
+    for m in _PPL_RE.finditer(text or ""):
+        low, high = int(m[1]), int(m[2] or m[1])
+        if not 0 < low <= high:
+            return ""
+        values.add(str(low) if low == high else f"{low}–{high}")
+    return values.pop() if len(values) == 1 else ""
 
 
 def _ppl_of(text: str) -> int:
-    """卡片/详情页上的可容纳人数（取区间上限）。"""
-    m = _PPL_RE.search(text or "")
-    if not m:
-        return 0
-    try:
-        ppl = int(m.group(2) or m.group(1) or 0)
-    except ValueError:
-        return 0
-    return ppl if 0 < ppl <= 200 else 0
-
-
-def _ppl_label(ppl: int) -> str:
-    """面积列的写法：「20 PPL」。"""
-    return f"{ppl} PPL" if ppl else ""
+    """兼容旧记录的数字上限。"""
+    ppl = int(_capacity(text).split("–")[-1] or 0)
+    return ppl if ppl <= 200 else 0
 
 
 def _slug(text: str) -> str:
@@ -137,8 +139,8 @@ _ADDR_RE = re.compile(
     rf"(\d{{1,6}},?\s+[A-Za-z0-9][A-Za-z0-9 .,'\-]{{1,45}}?\s(?:{_STREET_SUFFIX})(?![A-Za-z]))",
     re.I)
 
-_STREET_RX = re.compile(r"\b(st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|pkwy|"
-                        r"ln|lane|hwy|highway|pl|place|ct|court|cir|circle|pike|trail|tr)\b", re.I)
+_STREET_RX = re.compile(rf"\b(?:{_STREET_SUFFIX}|Tr)\b", re.I)
+_CARD_TERMS = re.compile(r"\d+\s+spaces?\b|\d+\s*ppl|contact\s+us|\$", re.I)
 
 
 def _addr_from_url(url: str) -> str:
@@ -147,7 +149,10 @@ def _addr_from_url(url: str) -> str:
     m = re.search(r"/[a-z]{2}/[a-z0-9\-]+/\d+-([^/?#]+)", url or "")
     if not m:
         return ""
-    words = m.group(1).replace("-", " ").split()
+    slug = unquote(m.group(1)).replace("-", " ")
+    # 地址与套间号之间会插入运营商代号，例如 Alton Parkway (PLM) Suite 450。
+    slug = re.sub(r"(?i)\s+\([a-z]{2,6}\)(?=\s+(?:suite|ste|unit)\b|$)", "", slug)
+    words = slug.split()
     return " ".join(w if w.isdigit() else w.capitalize() for w in words).strip()
 
 
@@ -177,24 +182,31 @@ def _parse_card(text: str, url: str = "", city: str = "", state: str = "") -> di
     if url and city and state and not urlsplit(url).path.casefold().startswith(f"/{_slug(state)}/{_slug(city)}/"):
         return {"address": "", "price": "", "area": "", "area_ppl": 0,
                 "undisclosed": True, "price_uncertain": True}
-    addr = ""
     slug_addr = _addr_from_url(url)
-    if slug_addr and _STREET_RX.search(slug_addr) and re.match(r"^\d", slug_addr):
+    number = re.match(r"^\d{1,6}\b", slug_addr)
+    addr = ""
+    if number and _STREET_RX.search(slug_addr):
         addr = slug_addr
-    if not addr:
-        m_addr = _ADDR_COMMA_RE.search(text) or _ADDR_RE.search(text)
-        if m_addr:
+    else:
+        # 只在标题中找街址。人数、报价和描述中的 place / Court 不能用于定位。
+        header = _CARD_TERMS.split(text, maxsplit=1)[0]
+        m_addr = _ADDR_COMMA_RE.search(header) or _ADDR_RE.search(header)
+        if m_addr and (not number or re.match(r"\d+", m_addr[1])[0] == number[0]):
             addr = re.sub(r"\s+", " ", m_addr.group(1)).strip(" ,")
             addr = _ADDR_FIX.sub(r"\1 ", addr)
+        elif (re.fullmatch(r"\d{1,6} [A-Za-z][A-Za-z .'-]{1,39}", slug_addr)
+              and any(_slug(line) == _slug(slug_addr) for line in header.splitlines())):
+            # 90 Discovery 这类不带道路后缀的地址须在链接和卡片标题中一致。
+            addr = slug_addr
     # 卡片常把人数、面积区间和起租价写在同一行。仅保留清晰的面积供展示；
     # 价格必须由同一挂牌详情确认，绝不能用区间的一端计算月租。
     price, area, _ = _terms(text)
     addr = _strip_floor(addr)
-    ppl = _ppl_of(text)
+    capacity = _capacity(text)
     if addr and state and not re.search(rf",\s*{re.escape(state)}\b", addr, re.I):
         addr = f"{addr}, {city}, {state}" if city else f"{addr}, {state}"
-    return {"address": addr, "price": price, "area": area or _ppl_label(ppl),
-            "area_ppl": ppl, "undisclosed": not price, "price_uncertain": True, "raw_price": raw_quote(text)}
+    return {"address": addr, "price": price, "area": area or (f"{capacity} PPL" if capacity else ""),
+            "area_ppl": _ppl_of(text), "undisclosed": not price, "price_uncertain": True, "raw_price": raw_quote(text)}
 
 
 def _listing_id(url: str) -> str:
@@ -318,14 +330,18 @@ _DETAIL_JS = r"""
         const text = card.querySelector("input,textarea,form") ? "" : card.innerText;
         if (links.length || text) contacts.push({name: names[0].innerText.trim(), links, text});
     }
-    const imgs = [...document.querySelectorAll("main img")]
-        .map(i => i.currentSrc || i.src || "")
-        .filter(s => s.startsWith("http"));
+    // 主相册在 main 外；main 内经常只有经纪人头像和附近其他房源的轮播。
+    const imgs = [...document.images]
+        .filter(i => /^Photo\s+\d+\s+of\s+/i.test(i.alt || "") &&
+                     !i.closest('[class*="related"],[class*="nearby"]') &&
+                     !/^\/[a-z]{2}\/[^/]+\/\d+-/i.test(i.closest('a[href]')?.pathname || ''))
+        .map(i => i.currentSrc || i.src || "");
+    if (!imgs.length) imgs.push(document.querySelector('meta[property="og:image"]')?.content || "");
     const contact_form = [...root.querySelectorAll('form')].some(f => f.getClientRects().length &&
         !f.closest('footer,nav,[class*="related"],[class*="nearby"]') &&
         f.querySelector('input[type=email],input[name*="email" i]') &&
         f.querySelector('textarea,input[type=tel]') && /inquir|contact|send/i.test(f.innerText));
-    return {text: t, imgs: imgs.slice(0, 10), contacts, contact_form};
+    return {text: t, imgs, contacts, contact_form};
 }
 """
 
@@ -337,10 +353,11 @@ _MIN_SANE_AREA = 50
 
 def _terms(text: str) -> tuple[str, str, bool]:
     """只在一个房源或套间块内配对明确报价与面积。容量范围不等于面积范围。"""
+    text = "\n".join(line for line in text.splitlines() if not _PPL_NOTE.search(line))
     text = _PPL_RE.sub(" ", text)
     # 同行的 From 只修饰租金，仍应识别前面准确写出的 2,250 SF。
     text = re.sub(r"(?i)(?<=sf)\s*\)?\s*(?=(?:from|starting at|starts at|\$))", "\n", text)
-    price, size, uncertain = commercialcafe._terms(text)
+    price, size, uncertain = _area_terms(text)
     # 空格、大小写及千位分隔符由报价解析器统一处理；11 SF 等站点占位值不入库。
     if size and int(size) < _MIN_SANE_AREA:
         size = ""
@@ -353,6 +370,30 @@ def _terms(text: str) -> tuple[str, str, bool]:
     if re.search(r"\b(?:up to|maximum|minimum)\s*[\d,]+\s*(?:sq\.?\s*ft|sf)\b", text, re.I):
         size = ""
     return price, size, uncertain
+
+
+def _rent_table(lines: list) -> list:
+    """部分页面先显示楼栋概况，再显示排序栏和租赁表。描述中的套间不入表。"""
+    for i, line in enumerate(lines):
+        if line.casefold() in {"price", "size"} or _PPL_NOTE.search(line):
+            break
+        if re.match(r"(?i)^sort by\s*:", line):
+            lines = lines[i + 1:]
+            break
+    rows = []
+    description = False
+    for line in lines:
+        if _PPL_NOTE.search(line) or line.startswith("*OfficeSpace.com"):
+            break
+        if re.match(r"(?i)^description\b", line):
+            description = True
+        elif _STOP.match(line):
+            break
+        elif re.fullmatch(r"(?i)show (?:more|less)", line):
+            description = False
+        if not description:
+            rows.append(line)
+    return rows
 
 
 def _table_spaces(lines: list) -> list:
@@ -375,16 +416,19 @@ def _table_spaces(lines: list) -> list:
             continue
         size = lines[j + 1]
         j += 2
+        capacity = ""
         if lines[j].rstrip("*").casefold() == "can fit":
-            if j + 1 >= len(lines) or not _PPL_RE.fullmatch(lines[j + 1]):
+            people = _PPL_RE.fullmatch(lines[j + 1]) if j + 1 < len(lines) else None
+            if not people:
                 continue
+            capacity = _capacity(people[0])
             j += 2
         if j + 1 >= len(lines) or lines[j].casefold() != "price":
             continue
         # 人数折算说明、商场总面积及其他房间的报价都不属于当前行。
         quote = rent_part(lines[j + 1])
         rate, area, ambiguous = _terms(size + "\n" + quote)
-        if not commercialcafe._SIZE_RE.fullmatch(size):
+        if not _AREA_LINE.fullmatch(size):
             area = ""
         ambiguous = ambiguous or not commercialcafe._PRICE_RE.fullmatch(quote) or not area or not rate
         if j + 2 < len(lines) and not re.match(
@@ -408,7 +452,7 @@ def _table_spaces(lines: list) -> list:
         monthly = monthly_price(rate, area) if not ambiguous else None
         if name[0].isdigit() and " " not in name:
             name = "Suite " + name
-        result.append({"name": name, "size": area, "rate": rate, **_lease_metadata(block),
+        result.append({"name": name, "size": area, "capacity": capacity, "rate": rate, **_lease_metadata(block),
                        "raw_price": lines[j + 1],
                        "monthly": round(monthly, 2) if monthly else None,
                        "price_uncertain": ambiguous})
@@ -429,9 +473,8 @@ def _detail_fields(data: dict) -> dict:
     metadata["building_sf"] = _lease_metadata(lines)["building_sf"]
     if table is not None:
         count = int(lines[table].split()[0])
-        rows = lines[table + 1:]
-        end = next((i for i, s in enumerate(rows) if _STOP.match(s) or s.startswith("*OfficeSpace.com")), len(rows))
-        row_metadata = _lease_metadata(rows[:end])
+        rows = _rent_table(lines[table + 1:])
+        row_metadata = _lease_metadata(rows)
         unnamed = count == 1 and rows and rows[0].casefold() == "size"
         spaces = _table_spaces(["整租", *rows] if unnamed else rows) if count else []
         # 旧页没有列标签时保留明确的套间行，不能把残缺的表格当成整租。
@@ -442,9 +485,9 @@ def _detail_fields(data: dict) -> dict:
         if len(spaces) > count:
             spaces = []
         size = spaces[0]["size"] if count == 1 and len(spaces) == 1 else ""
-        price, ppl, uncertain = "", 0, True
+        price, capacity, uncertain = "", "", True
     else:
-        price, size, ppl, uncertain, spaces = _freeform_terms(lines, addr)
+        price, size, capacity, uncertain, spaces = _freeform_terms(lines, addr)
     for space in spaces:
         for key, value in metadata.items():
             if not space.get(key):
@@ -467,7 +510,8 @@ def _detail_fields(data: dict) -> dict:
     broker = commercialcafe._broker_fields(broker_text, contacts)
     if re.search(r"@(?:[\w.-]+\.)?officespace\.com$", broker["email"], re.I):
         broker["email"] = ""
-    return {"address": addr, "area": size or _ppl_label(ppl), "area_ppl": ppl,
+    label = f"{capacity} PPL" if capacity else ""
+    return {"address": addr, "area": size or label, "area_ppl": _ppl_of(label),
             "price": price, "price_uncertain": uncertain or not size or not price,
             "spaces": spaces, **metadata, "contact_form": contact_form, **broker}
 
@@ -477,7 +521,7 @@ def _freeform_terms(lines: list, addr: str) -> tuple:
     blocks = []
     summary = []
     for line in lines:
-        if _STOP.match(line) or line.startswith("*OfficeSpace.com"):
+        if _STOP.match(line) or line.startswith("*OfficeSpace.com") or _PPL_NOTE.search(line):
             break
         room = _ROOM.match(line)
         if room:
@@ -487,7 +531,7 @@ def _freeform_terms(lines: list, addr: str) -> tuple:
         else:
             summary.append(line)
     header = "\n".join(summary)
-    ppl = _ppl_of(header)
+    capacity = _capacity(header) if not blocks else ""
     price, size, uncertain = _terms(header)
     if blocks:
         price, size, uncertain = "", "", True
@@ -501,19 +545,49 @@ def _freeform_terms(lines: list, addr: str) -> tuple:
         if not (rate or area or ambiguous):
             continue
         monthly = monthly_price(rate, area) if rate and not ambiguous else None
-        spaces.append({"name": block[0], "size": area, "rate": rate, **_lease_metadata(block[1:]),
+        spaces.append({"name": block[0], "size": area, "capacity": _capacity(terms),
+                       "rate": rate, **_lease_metadata(block[1:]),
                        "raw_price": raw_quote(terms),
                        "monthly": round(monthly, 2) if monthly else None,
                        "price_uncertain": ambiguous})
-    return price, size, ppl, uncertain, spaces
+    return price, size, capacity, uncertain, spaces
+
+
+def _gallery_urls(urls):
+    """只接受房源图库中的 OfficeSpace 图片，按相片 ID 合并原图和站内尺寸代理。"""
+    photos = {}
+    for url in urls or ():
+        if not isinstance(url, str):
+            continue
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+        if parsed.netloc in ("www.officespace.com", "officespace.com") and parsed.path == "/api/image":
+            src = parse_qs(parsed.query).get("url", [""])[0]
+        else:
+            src = url
+        photo = re.fullmatch(r"https://images\.officespace\.com/images/(\d+)/r/(\d{1,6})/s/.+", src, re.I)
+        if parsed.scheme != "https" or not photo:
+            continue
+        width = int(photo[2])
+        # 缩略图可能先于大图出现。保留首个位置，比较完同 ID 的全部尺寸再截取。
+        if width >= 320 and (photo[1] not in photos or width > photos[photo[1]][0]):
+            photos[photo[1]] = (width, url)
+    return [url for _, url in photos.values()][:8]
 
 
 def fetch_broker_info(listing_url: str) -> dict:
     info = {"price": "", "agent": "", "phone": "", "email": "", "area": "",
             "area_ppl": 0, "spaces": [], "photo_urls": [], "address": "",
             "area_raw": ""}
-    if not _listing_id(listing_url):
+    try:
+        expected = _listing_id(listing_url)
+    except ValueError:
         return info
+    if not expected:
+        return info
+    empty = info.copy()
     pg = browser.new_page_in(_PROFILE)
     try:
         browser.goto_retry(pg, listing_url, timeout=60000, wait=2000)
@@ -528,7 +602,7 @@ def fetch_broker_info(listing_url: str) -> dict:
             pg.wait_for_timeout(1500)
         # 只允许同一站点且同一挂牌 ID。跳回搜索或别的挂牌时丢弃整页。
         low = text.lower()
-        if (not _listing_id(listing_url) or _listing_id(listing_url) != _listing_id(pg.url)
+        if (expected != _listing_id(pg.url)
                 or any(k in low for k in ("start a new search below", "no longer available", "listing not found"))):
             info["gone"] = True
             return info
@@ -538,10 +612,12 @@ def fetch_broker_info(listing_url: str) -> dict:
         info.update(_detail_fields(data))
         if info.get("agent"):
             info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
-        info["photo_urls"] = [u for u in (data.get("imgs") or [])
-                              if "logo" not in u.lower() and "icon" not in u.lower()]
+        info["photo_urls"] = _gallery_urls(data.get("imgs") or [])
+        # 展开联系方式或读取相册期间可能发生异步跳转。
+        if _listing_id(pg.url) != expected:
+            return {**empty, "gone": True}
     except Exception:
-        info["status"] = "fail"
+        return {**empty, "status": "fail"}
     finally:
         browser.safe_close(pg)
     return info

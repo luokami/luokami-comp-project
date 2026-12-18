@@ -229,6 +229,7 @@ class Evidence:
         return dict(checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
                     contact_channels=channels, spaces_total=c.get("spaces_total"),
                     building_source=c.get("building_source"),
+                    shared_gallery=bool(c.get("shared_gallery") or c.get("is_campus")),
                     spaces_incomplete=bool(c.get("spaces_incomplete")),
                     building_sf=t.get("building_sf") or c.get("building_sf"),
                     **{k: lease.get(k) for k in ("available_date", "availability", "office_status", "use_type")},

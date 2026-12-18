@@ -92,6 +92,27 @@ class OfficeSpacePipelineTests(unittest.TestCase):
         self.assertEqual(row["area"], "2250")
         self.assertEqual(row["conclusion"], "通过")
 
+    def test_only_selected_suite_capacity_reaches_excel(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from openpyxl import load_workbook
+        from server import excel_export
+        row = self.run_office("2 Spaces Available\nProperty Details\nProperty Size\n82,729 sqft\nSort by:\n"
+                              "Private Office\n302\nSize\n485 SF\nCan fit*\n1 - 3 PPL\nPrice\n$1,500 /MO\n"
+                              "Description\nSuite 999\nSize\n125 SF\nPrice\n$600 /MO\nShow more\n"
+                              "Private Office\nSuite 102\nSize\n215 SF\nCan fit*\n3 PPL\nPrice\n$1,200 /MO\n"
+                              "*OfficeSpace.com is suggesting 1 person = 125 SF.", budget=1300)
+        self.assertEqual((row["conclusion"], row["area"]), ("通过", "215"))
+        self.assertEqual(row["quality"]["terms"]["capacity"], "3")
+        with TemporaryDirectory() as folder, patch.object(excel_export, "start_photo_backfill_async"):
+            path = excel_export.export_records([row], out_path=str(Path(folder) / "check.xlsx"))
+            wb = load_workbook(path)
+            try:
+                self.assertEqual(wb.active["E2"].value, 215)
+                self.assertEqual(wb.active["E2"].number_format, '#,##0" SF · 约 3 人"')
+            finally:
+                wb.close()
+
     def test_john_hawkins_detail_confirms_starting_price_and_comma_area(self):
         row = self.run_office("Size\n2,250 SF\nPrice\n$3,375/MO",
                               street="3075 John Hawkins Pkwy", budget=3500,

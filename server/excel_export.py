@@ -5,8 +5,7 @@
       [smarty截图1..N][房源照片1..N][查重截图1..N] | 邮箱 | 数据源
   截图列按本批记录中各类图片的最大数量动态展开：记录里有多少张可用截图
   就导多少张，每张独占一列，不再封顶 4 张，也不会互相重叠。
-  仍按既有规则排除未裁剪的原始截图（_maps_时间戳 / _streetview_时间戳）；
-  _photo_sv* 是已裁好的街景兜底展示图，照常计入房源照片。
+  房源照片包括来源图、入选街景和旧版留存的未复筛街景。
 """
 import mimetypes
 import re
@@ -18,12 +17,14 @@ from pathlib import Path
 mimetypes.add_type("image/webp", ".webp")
 
 from openpyxl import Workbook
+from openpyxl.comments import Comment
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from . import config, store
+from . import config, proxy_runtime, store
 from . import browser
+from .photo_quality import dedupe_photos
 
 COLUMNS = ["编码", "序号", "地址", "价格", "面积/人数", "中介姓名", "电话",
            "网址", "smarty截图", "房源照片", "查重截图", "邮箱", "数据源"]
@@ -32,9 +33,34 @@ COLUMNS = ["编码", "序号", "地址", "价格", "面积/人数", "中介姓�
 # 每张图片独占一列，列宽按 _IMG_W 留够，图片不会溢出压到下一列。
 _IMG_W = 150          # 内嵌图显示宽度（像素）
 _IMG_COL_W = 24       # 150px 单图列宽（留余量）
-_BASE_WIDTHS = [8, 6, 42, 10, 9, 16, 15, 40]
+_BASE_WIDTHS = [8, 6, 42, 10, 19, 16, 15, 40]
 _TAIL_WIDTHS = [26, 12]   # 邮箱 / 数据源
 _ROW_H = 100  # 截图行高（像素换算 pt：px * 0.75）
+
+
+def _write_area(cell, record: dict) -> None:
+    """面积保留可排序数值。只有本套间有面积证据时才标 SF，人数只作展示。"""
+    raw = str(record.get("area") or "").strip()
+    terms = (record.get("quality") or {}).get("terms") or {}
+    sf = terms.get("area_sf")
+    if not raw:
+        cell.value = "未取得"
+    elif re.fullmatch(r"\d+(?:\s*[-–]\s*\d+)?\s*PPL", raw, re.I):
+        cell.value = re.sub(r"(?i)\s*PPL$", " 人（网站估算）", raw)
+    elif (isinstance(sf, (int, float)) and sf > 0
+          and re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*SF)?", raw, re.I)
+          and float(re.sub(r"(?i)[, ]|SF$", "", raw)) == sf):
+        cell.value = sf
+        fmt = '#,##0' if float(sf).is_integer() else '#,##0.0#####'
+        people = str(terms.get("capacity") or "")
+        if re.fullmatch(r"\d{1,3}(?:–\d{1,3})?", people):
+            cell.number_format = fmt + f'" SF · 约 {people} 人"'
+            cell.parent.column_dimensions["E"].width = 32
+        else:
+            cell.number_format = fmt + '" SF"'
+    else:
+        # 旧记录缺少套间证据，不能把未核实的数字标成已确认的平方英尺。
+        cell.value = raw + "（待核）" if raw.isdigit() else raw
 
 
 def _price_display(price: str, area: str) -> str:
@@ -69,29 +95,49 @@ def _source_display(source: str) -> str:
     return _SOURCE_NAMES.get(s, s.upper() if s else "")
 
 
-def _classify_shots(screenshots: list) -> tuple:
-    """把记录的截图归到 smarty / 房源照片 / 查重 三组，全部保留。
+# 新版用 maps_review 表示待复核，只有 photo_sv_ok 可作为合格街景导出。
+# 旧版其他视角只带时间戳，新版还记录经纬度、方向和全景 ID。
+_MAP_SHOT = re.compile(r"^r\d+_(?:maps|streetview)(?:_|\.|$)", re.I)
+_STREET_VIEW = re.compile(
+    r"r\d+_(?:maps(?:_retry)?|streetview)_"
+    r"(?:-?[\d.]+_-?[\d.]+_\d+_[\w-]+_)?\d+\.png", re.I)
 
-    房源照片包括数据源原图和已裁好的街景兜底图（_photo_sv*）；
-    只排除未裁剪的原始核查截图（_maps_时间戳 / _streetview_时间戳，
-    带网页元素不能进展示）。不再只取第一张/前两张。"""
+
+def is_street_photo(name: str) -> bool:
+    return bool(_STREET_VIEW.fullmatch(name) or re.fullmatch(
+        r"r\d+_(?:photo_sv[\w.\-]*|maps_review_-?[\d.]+_-?[\d.]+_\d+_[\w-]+_\d+)\.(?:png|jpe?g|webp)", name, re.I))
+
+
+def _classify_shots(screenshots: list, street_export=None) -> tuple:
+    """按记录顺序保留网页中的图片，每个文件只导一次，排除地图错误页。"""
     smarty, photos, oc = [], [], []
-    raw_sv = re.compile(r"^r\d+_(?:maps|streetview)(?:_|\.|$)", re.I)
+    seen = set()
     for p in screenshots or []:
         if not p:
             continue
-        name = Path(p).name
-        low = name.lower()
-        if raw_sv.search(name) or not Path(p).is_file():
+        path = Path(p)
+        if path in seen or not path.is_file():
             continue
-        if "smarty" in low:
+        seen.add(path)
+        low = path.name.lower()
+        if is_street_photo(low) and isinstance(street_export, dict) and path.name in street_export:
+            if street_export[path.name] is True:
+                photos.append(p)
+        elif "_maps_review_" in low:
+            continue
+        elif _MAP_SHOT.match(low):
+            if _STREET_VIEW.fullmatch(low):
+                photos.append(p)
+        elif "_photo_sv" in low:
+            photos.append(p)
+        elif "smarty" in low:
             smarty.append(p)
         elif "opencorp" in low:
             oc.append(p)
         else:
             # photo* 以及任何未归类的可用截图都落到房源照片区，保证全导。
             photos.append(p)
-    return smarty, photos, oc
+    return smarty, dedupe_photos(photos, collapse_pans=not street_export), oc
 
 
 def _embed(ws, col_idx: int, row_idx: int, img_path: str):
@@ -130,7 +176,8 @@ def _image_layout(records: list) -> tuple:
     一类图一个独立列组：smarty照片1..N / 房源照片1..N / 查重截图1..N。
     每张图独占一列，列宽统一 _IMG_COL_W，因此永远不会叠在一起。
     """
-    groups = [_classify_shots(r.get("screenshots")) for r in records]
+    groups = [_classify_shots(r.get("screenshots"), (r.get("quality") or {}).get("street_export"))
+              for r in records]
     n_sm = max([len(g[0]) for g in groups] + [1])
     n_ph = max([len(g[1]) for g in groups] + [1])
     n_oc = max([len(g[2]) for g in groups] + [1])
@@ -161,14 +208,6 @@ def backfill_status() -> dict:
     return dict(_BACKFILL_STATE)
 
 
-def _backfill_write_back(rid: int, paths: list) -> None:
-    """把补到的图并进记录 screenshots（重新读库合并，避免覆盖并发写入）。"""
-    cur = store.get_record(rid) or {}
-    shots = [s for s in (cur.get("screenshots") or []) if s]
-    shots += [p for p in paths if p and p not in shots]
-    store.update_record(rid, screenshots=shots)
-
-
 def _bprint(msg: str) -> None:
     """后台线程安全打印：GBK 等控制台下 ✓/✗ 可能触发 UnicodeEncodeError
     直接打断补图线程（表现为「提示结束了一堆没补」），这里兜底转义。"""
@@ -197,29 +236,47 @@ def _backfill_one(r: dict, mode: str) -> list:
         if src == "cbre" or "cbre.com" in url.lower():
             return []
         try:
-            return streetview.grab_listing_photos(url, tag=tag) or []
+            return streetview.grab_listing_photos(url, tag=tag, address=r.get("address") or "") or []
         except Exception:
             return []
     addr = (r.get("address") or "").strip()
     if not addr:
         return []
+    # 从新电脑首次导出时也先核对来源。未经证实的街景只写入复核区。
+    photos = _backfill_one(r, "source")
+    quality = r.get("quality") or {}
     try:
-        return streetview.grab_streetview_as_photo(addr, tag) or []
-    except Exception:
-        return []
+        result = streetview.check_street_view(
+            addr, tag=tag, photos=photos,
+            require_original=(r.get("source") or "").lower() not in ("", "cbre"),
+            shared_gallery=bool(quality.get("shared_gallery") or quality.get("building_source")))
+        if result["status"] != "pass":
+            _bprint(f"  [街景] #{rid} {result.get('message', '未能确认目标建筑')}")
+        return [p for p in [*photos, result.get("screenshot"), *(result.get("extra_shots") or [])] if p]
+    except Exception as exc:
+        _bprint(f"  [街景] #{rid} 核查异常（{type(exc).__name__}），保留已获取的挂牌原图")
+        return photos
 
 
 def _has_photo(record):
-    return any("_photo" in Path(p).name.lower() and Path(p).is_file()
+    return any(("_photo" in Path(p).name.lower() or _STREET_VIEW.fullmatch(Path(p).name))
+               and Path(p).is_file()
                for p in record.get("screenshots") or [] if p)
 
 
+def _needs_photo(record):
+    # 尚待人工确认的街景不算展示图，也不要每次导出都重新调用付费识图。
+    return not _has_photo(record) and not any(
+        "_maps_review_" in Path(p).name.lower() and Path(p).is_file()
+        for p in record.get("screenshots") or [] if p)
+
+
 def _backfill_parallel(records: list) -> None:
-    """旧版按文件名捡最后两张，可能导出黑屏、街道或旧地址。只用已筛选的展示图。"""
+    """只为没有可用照片或街景的记录补拍，不从目录猜测图片归属。"""
     import queue as _queue
     import threading
 
-    remaining = [r for r in records if not _has_photo(r) and (r.get("address") or "").strip()]
+    remaining = [r for r in records if _needs_photo(r) and (r.get("address") or "").strip()]
     total = len(remaining)
     _BACKFILL_STATE["total"] = total
     if not total:
@@ -231,10 +288,10 @@ def _backfill_parallel(records: list) -> None:
         q.put(r)
     lock = threading.Lock()
     _bprint(f"[导出兜底] {len(remaining)} 条记录无可用展示图，后台并行补抓开始"
-            f"（{n_workers} 线程直出 Google 街景）...")
+            f"（{n_workers} 线程核对来源与 Google 街景）...")
 
     def worker(wid: int) -> None:
-        ns = f"_w{wid + 1}"   # _w2/_w3/_w4 独立配置目录，绝不与主配置或彼此冲突
+        ns = f"_photo_w{wid + 1}"  # 不占用主任务的 _w2 / _w3 / _w4 配置目录。
         browser.set_worker_ns(ns)
         try:
             while not _BACKFILL_STATE["stop"]:
@@ -244,21 +301,29 @@ def _backfill_parallel(records: list) -> None:
                     return
                 rid = r["id"]
                 try:
-                    sv = _backfill_one(r, "streetview")
+                    current = store.get_record(rid)
+                    sv = (_backfill_one(r, "streetview") if store.same_photo_record(current, r)
+                          and _needs_photo(current) else [])
                 except Exception:
                     sv = []
                 if sv:
                     try:
-                        _backfill_write_back(rid, sv)
-                    except Exception:
-                        pass
+                        if not store.save_photo_backfill(r, sv):
+                            _bprint(f"  [补图] #{rid} 记录已变更，跳过写回")
+                            sv = []
+                    except Exception as exc:
+                        _bprint(f"  [街景] #{rid} 写回失败（{type(exc).__name__}）")
+                        sv = []
+                selected = any(Path(p).name.startswith(f"r{rid}_photo") for p in sv)
                 with lock:
                     _BACKFILL_STATE["done"] += 1
-                    if sv:
+                    if selected:
                         _BACKFILL_STATE["ok"] += 1
                     done, ok = _BACKFILL_STATE["done"], _BACKFILL_STATE["ok"]
-                if sv:
-                    _bprint(f"  [街景{wid}] #{rid} ✓ Google 街景充当展示图（成功{ok}/已办{done}/{total}）")
+                if selected:
+                    _bprint(f"  [补图{wid}] #{rid} ✓ 已保存可用展示图（成功{ok}/已办{done}/{total}）")
+                elif sv:
+                    _bprint(f"  [街景{wid}] #{rid} 已保留候选，请人工选图（已办{done}/{total}）")
                 else:
                     _bprint(f"  [街景{wid}] #{rid} ✗ 街景不可得（已办{done}/{total}）")
                 q.task_done()
@@ -280,6 +345,9 @@ def _backfill_parallel(records: list) -> None:
 def _backfill_worker(records: list) -> None:
     """后台线程入口：并行补图并永久写回记录。导出本身不再等它。"""
     try:
+        if not proxy_runtime.check_once():
+            _bprint("[导出兜底] 未找到可用网络路径，本次跳过后台补图，已有图片照常导出")
+            return
         _backfill_parallel(records)
     finally:
         print(f"[导出兜底] 后台补图结束（本轮成功 {_BACKFILL_STATE['ok']}"
@@ -306,19 +374,21 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
     缺照片的记录不在本次导出里等（导出立即完成）；后台线程补图写库，
     下次导出就带上。前端在导出后轮询 /api/photo-backfill-status 提示用户。"""
     missing = [r for r in records
-               if not _has_photo(r)
+               if _needs_photo(r)
                and ((r.get("address") or "").strip()
                     or (r.get("listing_url") or "").strip())]
     if missing:
         # 先复用库里现成的：上次后台补图可能刚写完
         fresh = {r["id"]: r for r in store.list_records()}
-        for r in records:
-            if r["id"] in fresh:
-                r["screenshots"] = fresh[r["id"]].get("screenshots") or r.get("screenshots")
-        still = [r for r in records
-                 if not _has_photo(r)
-                 and ((r.get("address") or "").strip()
-                      or (r.get("listing_url") or "").strip())]
+        still = []
+        for r in missing:
+            current = fresh.get(r["id"])
+            if not store.same_photo_record(current, r):
+                continue
+            r["screenshots"] = current.get("screenshots") or []
+            r["quality"] = current.get("quality") or {}
+            if _needs_photo(r):
+                still.append(r)
         if still:
             started = start_photo_backfill_async(still)
             print(f"[导出兜底] {len(still)} 条缺照片，本次导出先用现有图；"
@@ -363,6 +433,8 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
         ]
         for c, v in enumerate(values, 1):
             cell = ws.cell(row=row, column=c, value=v)
+            if c == 5:
+                _write_area(cell, r)
             cell.font = body_font
             cell.border = thin
             cell.alignment = left if c in (3, 8, email_col) else center
@@ -372,6 +444,13 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
             _embed(ws, sm_start + k, row, p)
         for k, p in enumerate(photos):
             _embed(ws, ph_start + k, row, p)
+            name = Path(p).name.lower()
+            choices = (r.get("quality") or {}).get("street_export") or {}
+            if Path(p).name in choices and is_street_photo(name):
+                ws.cell(row=row, column=ph_start + k).comment = Comment("人工选定的街景。", "核查系统")
+            elif _STREET_VIEW.fullmatch(name) or ("_photo_sv" in name and "_photo_sv_ok_" not in name):
+                ws.cell(row=row, column=ph_start + k).comment = Comment(
+                    "旧版街景，未按新版规则复筛目标建筑，请核对。", "核查系统")
         if not photos:
             ws.cell(row=row, column=ph_start, value="无房源照片")
         for k, p in enumerate(oc):

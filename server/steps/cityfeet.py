@@ -52,6 +52,7 @@ _PAGES_JS = r"""
 _DETAIL_JS = r"""
 () => {
     const root = document.querySelector("main") || document.body;
+    if (!root) return {};
     const body = root.innerText || "";
     const relevant = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible' &&
         !el.closest("nav,footer,[class*='related'],[class*='nearby'],[class*='similar']");
@@ -68,7 +69,7 @@ _DETAIL_JS = r"""
             .filter(a => relevant(a) && !/[*•]/.test(a.innerText)).map(a => a.getAttribute('href'));
         contacts.push({name:names[0].innerText.trim(), links, text:card.innerText || ""});
     }
-    return {body, rows, contacts};
+    return {body, rows, contacts, loading: document.readyState === "loading"};
 }
 """
 
@@ -359,40 +360,23 @@ def fetch_broker_info(listing_url: str) -> dict:
     pg = None
     try:
         pg = browser.new_listing_page()
-        response = browser.goto_retry(pg, listing_url, timeout=20000, wait=1500, retries=0,
-                                      return_response=True)
-        status = response.status if response else None
-        error = listing_access.check_access("CityFeet", status, "", "")
-        if error:
-            return {**info, **error, "http_status": status}
-        data = {}
-        for _ in range(8):
-            if browser.stop_requested():
-                return info
-            data = pg.evaluate(_DETAIL_JS) or {}
-            if (data.get("rows") or []) or data.get("body"):
-                break
-            pg.wait_for_timeout(1000)
-        body = data.get("body") or ""
-        error = listing_access.check_access("CityFeet", status, pg.title(), body)
-        if error:
-            return {**info, **error, "http_status": status}
-        if isinstance(pg.url, str):
-            final = urlsplit(pg.url)
-            if (final.scheme != "https" or final.netloc.lower() not in {"www.cityfeet.com", "cityfeet.com"}
-                    or final.path.rstrip("/") != target.path.rstrip("/")):
-                return {**info, "unverified_address": True}
-        info = parse_detail_text(body, rows=data.get("rows"), contacts=data.get("contacts"))
-        if info["address"]:
-            info["photo_urls"] = _photo_urls(pg)
-        if info["agent"]:
-            info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
-            info["broker_url"] = extract_broker_url(pg, info["agent"], listing_url)
+        detail, body = listing_access.detail_page(
+            pg, "CityFeet", listing_url, _DETAIL_JS,
+            lambda d: parse_detail_text(d["body"], rows=d.get("rows"), contacts=d.get("contacts")),
+            client=browser)
+        if not body:
+            return {**info, **detail}
+        detail["photo_urls"] = _photo_urls(pg)
+        if detail["agent"]:
+            detail["profile_url"] = extract_profile_url(pg, detail["agent"], listing_url)
+            detail["broker_url"] = extract_broker_url(pg, detail["agent"], listing_url)
+        if not listing_access.same_detail(pg.url, listing_url):
+            return {**info, "unverified_address": True}
+        return detail
     except Exception as e:
         return {**info, **listing_access.navigation_error("CityFeet", e)}
     finally:
         browser.safe_close(pg)
-    return info
 
 
 def candidates_from_urls(urls: list) -> dict:

@@ -1028,30 +1028,45 @@ def candidates_from_urls(urls: list) -> dict:
 
 
 _PHOTOS_JS = r"""
-(limit) => {
-    const urls = [];
-    const og = document.querySelector("meta[property='og:image']");
-    if (og && og.content) urls.push(og.content);
-    for (const img of document.querySelectorAll('img')) {
-        const s = img.currentSrc || img.src || '';
-        if (!s.startsWith('http')) continue;
-        if (/logo|icon|sprite|avatar|placeholder|favicon/i.test(s)) continue;
-        if (img.naturalWidth && img.naturalWidth < 500) continue;
-        urls.push(s);
-        if (urls.length >= limit) break;
-    }
-    return [...new Set(urls)];
-}
+() => [
+    document.querySelector("meta[property='og:image']")?.content,
+    ...Array.from(document.images, i => i.currentSrc || i.src)
+].filter(Boolean)
 """
 
 
-def _photo_urls(pg, limit: int = 8) -> list:
-    """在当前详情页取房源大图 URL（不下载，只记 URL，价格过关后再下）。"""
+def _lease_photos(urls, listing_id, limit=8):
+    """限定当前挂牌编号；遇到同一文件的展示图和缩略图，优先图库中的大图。"""
+    if not listing_id:
+        return []
+    images = {}
+    for u in urls:
+        if not isinstance(u, str):
+            continue
+        match = re.fullmatch(
+            r"https://(?:www\.)?crexi\.com/images/([^/]+)/lease-assets/(\d+)/([^/?#]+)(?:\?[^#]*)?", u, re.I)
+        if not match or match[2] != listing_id:
+            continue
+        size = re.search(r"(?:^|,)width=(\d+)", match[1])
+        width = int(size[1]) if size else 0
+        if size and width < 320:
+            continue
+        if match[3] not in images or width > images[match[3]][0]:
+            images[match[3]] = (width, u)
+    return [u for _, u in images.values()][:limit]
+
+
+def _photo_urls(pg, limit: int = 8, *, expected_id: str = "") -> list:
     try:
-        urls = pg.evaluate(_PHOTOS_JS, limit) or []
+        expected = expected_id or _listing_id(pg.url)
+        if not expected:
+            return []
+        urls = pg.evaluate(_PHOTOS_JS) or []
+        if _listing_id(pg.url) != expected:
+            return []
+        return _lease_photos(urls, expected, limit)
     except Exception:
         return []
-    return [u for u in urls if isinstance(u, str) and u.startswith("http")]
 
 
 def fetch_broker_info(listing_url: str) -> dict:
@@ -1064,6 +1079,11 @@ def fetch_broker_info(listing_url: str) -> dict:
             "spaces": [], "photo_urls": []}
     if not listing_url:
         return info
+    expected = _listing_id(listing_url)
+    if not expected:
+        # 无法核实挂牌 ID，不能把取详情失败当成房东未公开报价。
+        return {**info, "status": "fail"}
+    empty = info.copy()
     pg = browser.new_page()
     try:
         # 不再固定空等：实测价格/套间表约 2.4s 就绪，改为"等元素出现即走"。
@@ -1122,9 +1142,12 @@ def fetch_broker_info(listing_url: str) -> dict:
             pg.wait_for_timeout(800)
         except Exception:
             pass
-        info["photo_urls"] = _photo_urls(pg)
+        info["photo_urls"] = _photo_urls(pg, expected_id=expected)
+        # 懒加载和滚动可能使整页换成别的挂牌，此时不能沿用已解析的任何字段。
+        if _listing_id(pg.url) != expected:
+            return {**empty, "gone": True}
     except Exception:
-        info["status"] = "fail"
+        return {**empty, "status": "fail"}
     finally:
         browser.safe_close(pg)
     return info

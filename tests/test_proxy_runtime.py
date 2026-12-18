@@ -151,10 +151,12 @@ class RouteTests(unittest.TestCase):
     def test_street_photos_can_retry_without_repeating_ai(self):
         with p.task(lambda: False, Mock()), \
                 patch.object(streetview, "_read_maps", side_effect=[RuntimeError(OFFLINE), ["a.png"]]), \
-                patch.object(streetview.deepseek_client, "compare_images", return_value={"conclusion": "pass"}) as ai:
+                patch.object(streetview, "_select_views", return_value=(["selected.png"], [])) as select, \
+                patch.object(streetview.deepseek_client, "compare_images", return_value={"conclusion": "pass", "valid_views": [1]}) as ai:
             result = streetview.check_street_view("test", photos=["b.png"])
             self.assertEqual(result["status"], "pass")
             ai.assert_called_once()
+            select.assert_called_once_with(["a.png"], [1])
 
 
 class ProxyQueueTests(unittest.TestCase):

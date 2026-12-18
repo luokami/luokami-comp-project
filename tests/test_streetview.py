@@ -47,7 +47,7 @@ class StreetViewTests(unittest.TestCase):
         self.assertIsNone(sv._panorama(url.replace("36.85,-121.4", "0,0")))
         self.assertIn("Stevens", sv._strip_unit("123 Stevens St #5"))
 
-    def test_four_directions_locked_to_one_panorama(self):
+    def test_fallback_stays_near_target_heading(self):
         page, headings = Mock(), []
 
         def navigate(page, url, **kwargs):
@@ -60,25 +60,34 @@ class StreetViewTests(unittest.TestCase):
         with patch.multiple(sv, _open_address_view=Mock(return_value=(1, 2, 268.6, "pano_id")),
                             _google_throttle=Mock(), _goto_retry=navigate, _google_blocked=Mock(return_value=False),
                             shot=lambda page, tag: tag, _crop_clean=lambda s: s,
-                            _usable_street_image=lambda s: True, _img_diff=lambda a, b: 100):
-            self.assertEqual(len(sv._capture_street_views(page, "address", "r35")), 4)
-        self.assertEqual(headings, [269, 359, 89, 179])
+                            _usable_street_image=lambda s: True):
+            self.assertEqual(len(sv._capture_street_views(page, "address", "r35")), 3)
+        self.assertEqual(headings, [269, 251, 287])
 
     def test_best_view_used_once_in_review_and_export(self):
         for with_source in (True, False):
             with self.subTest(with_source=with_source):
-                shots = [self.file(f"r35_maps_1_2_{i}_test_{int(with_source)}.png") for i in (0, 90)]
+                shots = [self.file(f"r35_maps_review_1_2_{i}_test_{int(with_source)}.png") for i in (0, 90)]
                 photos = [self.file("r35_photo0.jpg")] if with_source else []
                 with patch.object(sv, "read_with_recovery", return_value=shots), \
                      patch.object(ai, "compare_images", return_value={"best_view": 2, "conclusion": "pass"}), \
                      patch.object(ai, "pick_best_streetviews", return_value=[2]):
                     res = sv.check_street_view("address", tag="r35", photos=photos)
                 main = res["screenshot"]
-                self.assertIn("_photo_sv_1_2_90_", main)
+                self.assertIn("_photo_sv_ok_1_2_90_", main)
                 self.assertEqual(res["photos"], photos)
                 paths = [main, *res["extra_shots"], *res["photos"]]
                 self.assertTrue(all(Path(p).exists() for p in paths))
                 self.assertEqual(excel_export._classify_shots(paths)[1], [main, *photos])
+                self.assertEqual(res["extra_shots"], [shots[0]])
+
+    def test_backfill_keeps_other_directions_after_selection(self):
+        shots = [self.file(f"r35_maps_review_1_2_{i}_pano_1.png") for i in (0, 90, 180, 270)]
+        with patch.object(sv, "_read_maps", return_value=shots.copy()), \
+             patch.object(ai, "pick_best_streetviews", return_value=[3, 1, 4]):
+            paths = sv.grab_streetview_as_photo("address", "r35")
+        self.assertEqual(paths, [shots[i].replace("_maps_review_", "_photo_sv_ok_") for i in (2, 0, 3)])
+        self.assertEqual(excel_export._classify_shots(paths)[1], paths)
 
     def test_unusable_views_cannot_pass(self):
         with patch.object(ai.config, "DEEPSEEK_API_KEY", "test"), \

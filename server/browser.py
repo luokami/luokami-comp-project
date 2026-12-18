@@ -188,7 +188,7 @@ def _profile_pids(profile_dir: str) -> set:
           "Select-Object -ExpandProperty ProcessId")
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                             capture_output=True, text=True, timeout=30,
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=30,
                              creationflags=subprocess.CREATE_NO_WINDOW).stdout
         return {int(x) for x in out.split() if x.strip().isdigit()}
     except Exception:
@@ -206,10 +206,12 @@ def _all_profile_pids() -> dict:
     dirs = [str(d) for d in _profile_registry]
     if not dirs:
         return {}
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+    # Windows PowerShell 默认输出编码随系统语言变化。两端约定 UTF-8，保留中文路径。
+    ps = ("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+          "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
           "ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }")
     out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                         capture_output=True, text=True, timeout=30,
+                         capture_output=True, encoding="utf-8", errors="replace", timeout=30,
                          creationflags=subprocess.CREATE_NO_WINDOW).stdout
     mapping: dict = {}
     for line in out.splitlines():

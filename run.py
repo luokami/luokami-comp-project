@@ -64,6 +64,9 @@ def api_records(conclusion: str = "", keyword: str = "", source: str = "",
                               source=source.strip().lower(), date=date.strip(), direct_only=direct_only)
     for row in rows:
         row["direct_links"] = direct_links(row.get("agent"), row.get("phone"), row.get("email"))
+        saved = (row.get("quality") or {}).get("street_export") or {}
+        row["street_views"] = {Path(p).name: saved.get(Path(p).name, "_maps_review_" not in Path(p).name.lower())
+                               for p in row.get("screenshots") or [] if p and excel_export.is_street_photo(Path(p).name)}
     return rows
 
 
@@ -206,6 +209,27 @@ def api_record_update(record_id: int, body: dict):
            ("address", "price", "area", "agent", "phone", "email", "listing_url", "source")):
         fields["quality"] = {}  # 手工改过字段，不能沿用旧的核价及来源。
     store.update_record(record_id, **fields)
+    return {"ok": True}
+
+
+@app.put("/api/records/{record_id}/street-views")
+def api_street_views(record_id: int, body: dict):
+    old = store.get_record(record_id)
+    if old is None:
+        raise HTTPException(404, "记录已删除")
+    choices = body.get("choices")
+    if not isinstance(choices, dict) or not choices or any(type(v) is not bool for v in choices.values()):
+        raise HTTPException(400, "请选择本条记录的街景")
+    # 请求只能给已归档的截图勾选或取消，不接受文件路径，也不能把地图错误页选为街景。
+    available = {Path(p).name: Path(p) for p in old["screenshots"] if p
+                 and excel_export.is_street_photo(Path(p).name)}
+    if set(choices) != set(available) or body.get("previous") != old["quality"].get("street_export"):
+        raise HTTPException(409, "街景或选图结果已变化，请重新打开复核页")
+    for name, use in choices.items():
+        if use and (available[name].resolve().parent != SHOTS or not available[name].is_file()):
+            raise HTTPException(400, "勾选的街景原文件不可用，请取消勾选后再保存")
+    if not store.save_street_export(record_id, old, choices):
+        raise HTTPException(409, "记录已变化，请重新打开复核页")
     return {"ok": True}
 
 

@@ -584,14 +584,58 @@ _CONTACT_JS = r"""
 """
 
 
+_DETAIL_JS = r"""
+() => ({body: document.body?.innerText || "", loading: document.readyState === "loading"})
+"""
+
+
 _PHOTO_JS = r"""
 () => {
-    const urls = [document.querySelector('meta[property="og:image"]')?.content];
-    for (const img of document.querySelectorAll('main img, [class*="gallery"] img, [class*="carousel"] img')) {
-        if (img.naturalWidth < 400 || img.closest('nav,footer,[class*="similar"],[class*="related"],[class*="broker"],[class*="nearby"]')) continue;
-        urls.push(img.currentSrc || img.src);
+    const norm = s => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const street = norm(document.title.split(",")[0]);
+    const city = location.pathname.toLowerCase().startsWith('/cont/listing/');
+    const photos = [], others = [];
+    // 同一美国挂牌在不同网络出口可能返回 LoopNet 的英国图片域。
+    const imageId = src => /^https:\/\/(?:(?:[\w-]+\.)*(?:loopnet|cityfeet|costar)\.com|images\d*\.loopnet\.co\.uk)\/i[123]\/([^/]+)\//i.exec(src)?.[1];
+    const bestSource = img => {
+        const fallback = [img.currentSrc, img.src].find(imageId);
+        const id = imageId(fallback);
+        let best = fallback, score = 0;
+        for (const part of (img.srcset || "").split(",")) {
+            const match = part.trim().match(/^(\S+)\s+([\d.]+)(w|x)$/i);
+            if (!match) continue;
+            let url;
+            try { url = new URL(match[1], document.baseURI).href; } catch { continue; }
+            const key = imageId(url);
+            if (!key || (id && key !== id)) continue;
+            const size = Number(match[2]) * (match[3] === "x" ? img.naturalWidth || 400 : 1);
+            if (size > score) { best = url; score = size; }
+        }
+        return best;
+    };
+    // CityFeet 的非首图尚未解码（宽度 0）；LoopNet 同一主图组的其他照片可能只有 359px。
+    // 只有当前挂牌主轮播中的图片可以不依赖 naturalWidth。
+    const selector = city ? '.space-carousel .item.photo img' :
+        '.primary-carousel-container img, img.primary-carousel-slide-img';
+    const gallery = document.querySelectorAll(selector);
+    for (const img of gallery) {
+        if (img.closest('nav,footer,aside,[class*="similar" i],[class*="related" i],[class*="broker" i],'
+            + '[class*="nearby" i],[class*="recommend" i],[class*="lister" i]')) continue;
+        const link = img.closest('a[href*="/listing/" i]');
+        if (link && link.pathname.replace(/\/$/, "") !== location.pathname.replace(/\/$/, "")) continue;
+        const caption = norm(img.alt.replace(/^(?:primary photo|more photos) of\s+/i, ""));
+        if (/^\d/.test(street) && /^\d/.test(caption) &&
+            !(caption + " ").startsWith(street + " ")) continue;
+        if (/floor plan|site plan|logo|headshot|map view/i.test(img.alt)) continue;
+        const src = bestSource(img);
+        if (!src || (img.naturalWidth && img.naturalWidth < 240 && !img.srcset)) continue;
+        const primary = /building photo|exterior|frontage|primary photo/i.test(img.alt);
+        (primary ? photos : others).push(src);
     }
-    return [...new Set(urls.filter(Boolean))];
+    const og = document.querySelector('meta[property="og:image"]')?.content;
+    // 页级分享图只在当前页没有主轮播，或它确属主轮播时采用。
+    if (og && !gallery.length) photos.push(og);
+    return [...new Set([...photos, ...others])];
 }
 """
 
@@ -605,7 +649,7 @@ def _photo_urls(page):
     urls = []
     for url in candidates if isinstance(candidates, list) else []:
         if not isinstance(url, str) or not re.match(
-                r"^https://(?:[\w-]+\.)*(?:loopnet|cityfeet|costar)\.com/i[123]/", url, re.I):
+                r"^https://(?:(?:[\w-]+\.)*(?:loopnet|cityfeet|costar)\.com|images\d*\.loopnet\.co\.uk)/i[123]/", url, re.I):
             continue
         if not re.search(r"logo|avatar|placeholder|headshot|icon|sprite", url, re.I) and url not in urls:
             urls.append(url)
@@ -627,26 +671,14 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
         if browser.stop_requested():
             return {**empty, "status": "fail"}
         page = browser.new_listing_page()
-        response = browser.goto_retry(page, listing_url, timeout=20000, wait=1500,
-                                      retries=0, return_response=True)
-        status = response.status if response else None
-        error = listing_access.check_access("LoopNet", status, "", "")
-        if not error:
-            text = page.evaluate("() => document.body.innerText") or ""
-            error = listing_access.check_access("LoopNet", status, page.title(), text)
-        if error:
-            if error.get("blocked"):
+        info, text = listing_access.detail_page(
+            page, "LoopNet", listing_url, _DETAIL_JS, lambda d: parse_detail_text(d["body"]), client=browser)
+        if not text:
+            if info.get("blocked"):
                 _record_block()
                 if screenshot:
-                    error["screenshot"] = browser.shot(page, "manual_loopnet_denied", pending_fonts=True)
-            return {**empty, **error, "http_status": status}
-        final = urlsplit(page.url)
-        if (final.scheme != "https" or final.netloc.lower() not in {"www.loopnet.com", "loopnet.com"}
-                or final.path.rstrip("/") != target.path.rstrip("/")):
-            return {**empty, "unverified_address": True}
-        info = parse_detail_text(text)
-        if info["unverified_address"]:
-            return {**empty, "unverified_address": True}
+                    info["screenshot"] = browser.shot(page, "manual_loopnet_denied", pending_fonts=True)
+            return {**empty, **info}
         info["photo_urls"] = _photo_urls(page)
         try:
             # 两站的具名卡片格式相同，复用相同的公开联系方式筛选规则。
@@ -665,6 +697,8 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
             info["broker_url"] = extract_broker_url(page, info["agent"], listing_url)
         if screenshot:
             info["screenshot"] = browser.shot(page, "manual_loopnet", pending_fonts=True)
+        if not listing_access.same_detail(page.url, listing_url):
+            return {**empty, "unverified_address": True}
         return info
     except Exception as exc:
         return {**empty, **listing_access.navigation_error("LoopNet", exc)}

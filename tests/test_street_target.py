@@ -1,0 +1,106 @@
+"""Offline tests of target geometry with browser navigation replaced by a fake."""
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from server.steps import streetview as sv
+
+
+def panorama(lat, lon, heading, pano):
+    return f"/@{lat},{lon},3a,90y,{heading}h,96t/data=!1s{pano}!2e0!6s"
+
+
+class StreetTargetTests(unittest.TestCase):
+    def setUp(self):
+        self.page = Mock()
+        self.goto = Mock()
+        self.shot = Mock(side_effect=lambda page, tag: tag)
+        self.blocked = False
+        self.enterContext(patch.multiple(
+            sv, _google_throttle=Mock(), _google_blocked=lambda page: self.blocked,
+            _goto_retry=self.goto, stop_requested=lambda: False, shot=self.shot,
+            _geocode=Mock(return_value=None), _crop_clean=lambda s: s,
+            _usable_street_image=lambda s: True))
+
+    def test_preview_coordinates_are_not_the_camera_or_heading(self):
+        pano = "a" * 22
+        preview = self.page.locator.return_value.first.locator.return_value.first
+        preview.get_attribute.return_value = f"https://example.test/?panoid={pano}&yaw=180"
+
+        def navigate(page, url, **kw):
+            if "/search/" in url:
+                page.url = "/place/address/data=!3d35.0002!4d-118.0"
+            else:
+                page.url = panorama(35, -118, 180, pano)
+
+        self.goto.side_effect = navigate
+        self.assertEqual(sv._open_address_view(self.page, "address"),
+                         (35, -118, 0, pano, (35.0002, -118)))
+
+    def test_shift_left_and_right_reaims_at_the_same_pin(self):
+        pin = (35.0002, -118)
+        self.enterContext(patch.object(sv, "_open_address_view", return_value=(35, -118, 0, "main", pin)))
+        cameras = []
+
+        def navigate(page, url, **kw):
+            args = parse_qs(urlsplit(url).query)
+            lat, lon = map(float, args["viewpoint"][0].split(","))
+            if "pano" in args:
+                pid, heading = args["pano"][0], int(args["heading"][0])
+                cameras.append((lat, lon, heading, pid))
+            else:
+                pid, heading = ("left" if lon < -118 else "right"), 180
+            page.url = panorama(lat, lon, heading, pid)
+
+        self.goto.side_effect = navigate
+        paths = sv._capture_street_views(self.page, "address", "r10")
+        self.assertEqual(len(paths), 3)
+        self.assertEqual(self.goto.call_count, 5)
+        self.assertEqual([p[-1] for p in cameras], ["main", "left", "right"])
+        for (lat, lon, heading, pid), path in zip(cameras, paths):
+            self.assertAlmostEqual(heading, sv._bearing(lat, lon, *pin), delta=0.51)
+            self.assertIn(f"_{heading}_{pid}", path)
+
+    def test_map_or_drift_never_saved(self):
+        self.enterContext(patch.object(sv, "_open_address_view", return_value=(35, -118, 0, "main")))
+        for url in ("/@35,-118,17z", panorama(35, -118, 0, "other"),
+                    panorama(35.1, -118, 0, "main"), panorama(35, -118, 162, "main")):
+            self.page.url = url
+            self.assertFalse(sv._capture_street_views(self.page, "address", "r10"))
+        self.shot.assert_not_called()
+
+    def test_repeated_or_far_panorama_uses_only_small_offsets(self):
+        pin = (35.0002, -118)
+        self.enterContext(patch.object(sv, "_open_address_view", return_value=(35, -118, 0, "main", pin)))
+        self.enterContext(patch.object(sv, "_view_near", side_effect=[
+            (35, -118, 0, "main"), (35.03, -118, 0, "other")]))
+
+        def navigate(page, url, **kw):
+            args = parse_qs(urlsplit(url).query)
+            page.url = panorama(35, -118, int(args["heading"][0]), args["pano"][0])
+
+        self.goto.side_effect = navigate
+        paths = sv._capture_street_views(self.page, "address", "r10")
+        self.assertEqual(paths, [f"r10_maps_review_35.0_-118.0_{h}_main" for h in (0, 342, 18)])
+
+    def test_secondary_challenge_stops_without_requesting_another_angle(self):
+        pin = (35.0002, -118)
+        self.enterContext(patch.object(sv, "_open_address_view", return_value=(35, -118, 0, "main", pin)))
+
+        def navigate(page, url, **kw):
+            if "heading=" not in url:
+                self.blocked = True
+            page.url = panorama(35, -118, 0, "main")
+
+        self.goto.side_effect = navigate
+        self.assertEqual(len(sv._capture_street_views(self.page, "address", "r10")), 1)
+        self.assertEqual(self.goto.call_count, 2)
+        self.assertEqual(self.shot.call_count, 1)
+
+    def test_reject_far_camera_and_blocked_page(self):
+        for lat in (35.01, 35.000001):
+            self.assertIsNone(sv._aim((35, -118, 0, "main"), (lat, -118)))
+        self.blocked = True
+        self.assertEqual(sv._capture_street_views(self.page, "address", "r10"), [])
+        self.assertEqual(self.goto.call_count, 1)
+        self.shot.assert_not_called()

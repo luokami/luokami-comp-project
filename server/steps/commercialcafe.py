@@ -120,7 +120,8 @@ _DETAIL_JS = r"""
             .map(a => a.getAttribute("href"));
         contacts.push({name: names[0].innerText.trim(), links, text: card.innerText});
     }
-    return {body: root.innerText || "", contacts};
+    const galleryLabel = document.querySelector('.metro-gallery .metro-photo img[alt]')?.alt || "";
+    return {body: root.innerText || "", contacts, galleryLabel};
 }
 """
 
@@ -668,6 +669,46 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             "page_ok": True if cur_page else None}
 
 
+_PROPERTY_IMAGES_JS = r"""
+() => {
+    // CommercialCafe 和 CommercialSearch 共用图库，正文其余部分有经纪人及附近挂牌。
+    const urls = [document.querySelector('meta[property="og:image"]')?.content];
+    for (const img of document.querySelectorAll('.metro-gallery .metro-photo img, .metro-gallery img')) {
+        if (img.closest('.blur-photo, .card-rail-item, .broker-profile, .clickableCard')) continue;
+        urls.push(img.currentSrc || img.src, img.dataset.src);
+    }
+    return [...new Set(urls.filter(Boolean))];
+}
+"""
+
+
+def _property_images(pg):
+    # 取相册原图，排除 ILSContent 的 no_property_photo 占位图和小尺寸联系人头像。
+    urls = pg.evaluate(_PROPERTY_IMAGES_JS) or []
+    return [s for s in dict.fromkeys(urls) if isinstance(s, str) and re.match(
+        r"^https://cdn\.(?:commercialcafe|commercialsearch)\.com/images/[^/]+/[^/]+\.(?:jpe?g|png|webp)(?:\?|$)",
+        s, re.I) and not re.search(r"no_property_photo|placeholder|[?&]height=\d{1,2}(?:&|$)", s, re.I)][:8]
+
+
+def _shared_gallery(address, *labels):
+    """详情可能给出单个地址，但相册标题明确列了同一街道的两栋楼。"""
+    street = re.match(r"^\s*(\d+)\s+([\w.]+)", address or "")
+    if not street:
+        return False
+    pair = re.compile(r"\b(\d+)\s*(?:&|and|[-–—/])\s*(\d+)\s+"
+                      + re.escape(street[2].rstrip(".")) + r"\b", re.I)
+    return any(a != b and street[1] in (a, b) for text in labels if isinstance(text, str)
+               for a, b in pair.findall(text))
+
+
+def _same_property(requested, current):
+    if not isinstance(current, str):
+        return True  # 非浏览器调用没有可比较的网址
+    initial, final = urlsplit(requested), urlsplit(current)
+    return (initial.path.rstrip("/") == final.path.rstrip("/")
+            and (initial.hostname or "").removeprefix("www.") == (final.hostname or "").removeprefix("www."))
+
+
 def fetch_broker_info(listing_url: str, *, parse_detail=None) -> dict:
     info = {"price": "", "agent": "", "phone": "", "email": "", "area": "",
             "spaces": [], "photo_urls": []}
@@ -683,12 +724,7 @@ def fetch_broker_info(listing_url: str, *, parse_detail=None) -> dict:
         if response and isinstance(response.status, int) and response.status >= 400:
             return {**info, "status": "fail", "http_status": response.status}
         _wait_challenge(pg)
-        path = urlsplit(listing_url).path.rstrip("/")
-        if isinstance(pg.url, str) and (
-            urlsplit(pg.url).path.rstrip("/") != path or
-            (urlsplit(pg.url).hostname or "").removeprefix("www.") !=
-            (urlsplit(listing_url).hostname or "").removeprefix("www.")
-        ):
+        if not _same_property(listing_url, pg.url):
             info["gone"] = True
             return info
         expanded = False
@@ -712,17 +748,19 @@ def fetch_broker_info(listing_url: str, *, parse_detail=None) -> dict:
         if not body.strip():
             return {**info, "blocked": True}
         info.update((parse_detail or _detail_fields)(data))
+        if _shared_gallery(info.get("address"), data.get("galleryLabel"), title):
+            info["shared_gallery"] = True
         if info.get("agent"):
             info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
             site = "commercialsearch" if parse_detail else "commercialcafe"
             info["brokerage"] = extract_brokerage(body, info["agent"], site)
             info["broker_url"] = extract_broker_url(pg, info["agent"], listing_url)
         try:
-            info["photo_urls"] = pg.evaluate(
-                "() => [...new Set([...document.querySelectorAll('img')].map(i=>i.currentSrc||i.src)"
-                ".filter(s=>s.startsWith('http') && !/logo|icon|sprite/i.test(s)))].slice(0,8)") or []
+            info["photo_urls"] = _property_images(pg)
         except Exception:
             pass
+        if not _same_property(listing_url, pg.url):
+            return {"gone": True, "photo_urls": [], "spaces": [], "address": ""}
     except Exception:
         info["status"] = "fail"
     finally:

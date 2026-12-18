@@ -145,6 +145,17 @@ class CbrePipelineTests(unittest.TestCase):
         self.assertIn("1250", row["price"].replace(",", ""))
         self.assertIn("101", row["price"])
 
+    def test_grouped_suite_area_is_stored_in_full(self):
+        row = self.run_local(detail("Suite 101\n1，232 sqft\nLease Rate\n$1.15/sqft/mo"))
+        self.assertEqual((row["conclusion"], row["area"]), ("通过", "1232"))
+        from server.excel_export import _price_display
+        self.assertEqual(_price_display(row["price"], row["area"]), "$1,417/月")
+
+    def test_over_budget_suite_cannot_pass_on_last_three_digits(self):
+        # 800 SF would be within the test budget. 12,800 SF is above it.
+        row = self.run_local(detail("Suite 101\n12\u202f800 sqft\nLease Rate\n$1.15/sqft/mo"))
+        self.assert_rejected(row)
+
     def test_unitless_rate_is_not_assumed_to_be_annual_per_square_foot(self):
         row = self.run_local(detail("Suite 101\n800 sqft\nLease Rate\n$24.50"))
         self.assert_rejected(row, expected="待核查")
