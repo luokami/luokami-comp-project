@@ -207,6 +207,16 @@ class BrokerCache:
             future.set_result(result)
         return future.result()
 
+    def discard_unavailable(self):
+        """仅清理本批失败的免费读取，保留付费请求、有效结果和在途请求。"""
+        with self._lock:
+            for key, future in list(self._members.items()):
+                if future.done() and isinstance(result := future.result(), dict) and result.get("status") == "unavailable":
+                    del self._members[key]
+            for url, future in list(self._pages.items()):
+                if future.done() and not future.result():
+                    del self._pages[url]
+
     def read(self, url):
         if url not in _CA_TEAMS.values() and not _official_url(url)[0]:
             return ""

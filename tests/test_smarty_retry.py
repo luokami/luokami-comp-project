@@ -44,7 +44,8 @@ class SmartyRetryTests(unittest.TestCase):
 
     def test_preconnect_recovery_and_quota_count(self):
         self.query.side_effect = [httpx.ConnectError("sample-secret"), httpx.ConnectTimeout("sample-secret"),
-                                  {"analysis": {"dpv_match_code": "Y"}}]
+                                  {"analysis": {"dpv_match_code": "Y"}, "delivery_line_1": "123 Example St",
+                                   "components": {"city_name": "Birmingham", "state_abbreviation": "AL", "zipcode": "35203"}}]
         result = self.check()
         self.assertEqual(result["status"], "pass")
         self.assertEqual(result["smarty_retry"]["retries"], 2)
@@ -154,7 +155,8 @@ class SmartyRetryTests(unittest.TestCase):
         def query(_):
             entered.set()
             self.assertTrue(proceed.wait(3))
-            return {"analysis": {"dpv_match_code": "Y"}}
+            return {"analysis": {"dpv_match_code": "Y"}, "delivery_line_1": "123 Example St",
+                    "components": {"city_name": "Birmingham", "state_abbreviation": "AL", "zipcode": "35203"}}
 
         def count():
             if entered.is_set():

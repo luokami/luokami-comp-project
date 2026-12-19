@@ -35,13 +35,14 @@ _MULTI_UNIT = re.compile(r"^\s*(?:[&/+–—-]|and\b|to\b|,\s*\d+\b)", re.I)
 def unit_key(address: str) -> str:
     """只认明确且唯一的房号。不要把一组房号的第一个当作整条挂牌。"""
     text = str(address or "")
+    text = re.sub(r"(?i)\b(?:two|three|four|\d+)-room\b", "", text)
     matches = list(_UNIT.finditer(text))
     if not matches or len({m[1].casefold() for m in matches}) != 1:
         return ""
     if any(_MULTI_UNIT.match(text[m.end():]) for m in matches):
         return ""
     unit = matches[0][1].casefold()
-    if re.fullmatch(r"\d+-\d+|available|unknown|tbd|none|n-a|number|no", unit):
+    if re.fullmatch(r"\d+-\d+|available|unknown|tbd|none|n-a|number|no|suite|ste|room|unit|apt|rm", unit):
         return ""
     return unit
 

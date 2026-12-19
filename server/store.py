@@ -7,6 +7,7 @@ import time
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
@@ -15,6 +16,28 @@ from .shot_paths import local_shots, repair_renamed_views
 from .steps.contact_quality import has_direct_contact
 
 _lock = threading.Lock()
+_automatic = threading.local()
+
+
+class ManualReviewPreserved(RuntimeError):
+    pass
+
+
+@contextmanager
+def automatic_record_updates():
+    previous = getattr(_automatic, "active", False)
+    _automatic.active = True
+    try:
+        yield
+    finally:
+        _automatic.active = previous
+
+
+def _protect_manual(con, record_id):
+    if getattr(_automatic, "active", False):
+        row = con.execute("SELECT reviewed FROM records WHERE id=?", (record_id,)).fetchone()
+        if row and row["reviewed"]:
+            raise ManualReviewPreserved("已人工复核，保留人工结论")
 
 # ID 表达式最多展开多少个 ID，避免误输入超大范围拖垮页面/导出。
 _ID_EXPR_LIMIT = 100000
@@ -246,6 +269,14 @@ def add_failed_address(address: str, step: str = "", reason: str = "",
             con.close()
 
 
+def _obsolete_rejection(step, reason):
+    """旧经营、查重及投递拒绝保留档案，允许按新政策重查。"""
+    if step in ("预筛", "街景"):
+        return True
+    return step == "Smarty" and any(s in (reason or "") for s in (
+        "CMRA", "私人邮箱", "空置", "NoStat", "投递点", "R7", "EWS", "后缀"))
+
+
 def is_failed_address(address: str):
     """候选是否命中失败档案。返回 (是否跳过, 原因)。
     规则：精确级命中任何候选都跳过；楼栋级只跳过"无房号"候选
@@ -255,13 +286,13 @@ def is_failed_address(address: str):
     try:
         row = con.execute("SELECT reason, step FROM failed_addresses"
                           " WHERE address_norm=? AND level='exact'", (exact,)).fetchone()
-        if row:
+        if row and not _obsolete_rejection(row["step"], row["reason"]):
             return True, row["reason"] or row["step"] or "此前验证失败"
         if not addrutil.unit_key(address):
             row = con.execute("SELECT reason, step FROM failed_addresses"
                               " WHERE address_norm=? AND level='building'",
                               (normalize(address),)).fetchone()
-            if row:
+            if row and not _obsolete_rejection(row["step"], row["reason"]):
                 return True, row["reason"] or row["step"] or "此前验证失败"
         return False, ""
     finally:
@@ -304,6 +335,9 @@ def _assign_list_seq(con: sqlite3.Connection, record_id: int, conclusion: str) -
 
 def _migrate(con: sqlite3.Connection) -> None:
     """轻量迁移：只加列，不动既有数据（线上 app.db 已存在，不能靠建表语句）。"""
+    if not any(r["name"] == "from_review" for r in con.execute("PRAGMA table_info(known_addresses)")):
+        # 历史收录没有来源，按独立导入保留，不能因一条改判而删除。
+        con.execute("ALTER TABLE known_addresses ADD COLUMN from_review INTEGER NOT NULL DEFAULT 0")
     cols = {r["name"] for r in con.execute("PRAGMA table_info(records)")}
     if "source" not in cols:
         con.execute("ALTER TABLE records ADD COLUMN source TEXT DEFAULT ''")
@@ -480,12 +514,36 @@ _UNKNOWN_PRICE = re.compile(
     r"预算内套间缺少有效面积|详情页被反爬拦截，(?:价格字段缺失|整栋折算))")
 
 
+def _legacy_policy_retry(row, budget, check) -> bool:
+    """旧版整楼用途或邮递限制可重新核实，公司数门槛继续保留。"""
+    if row["conclusion"] not in ("不通过", "待核查", "待人工"):
+        return False
+    note = row["notes"] or ""
+    if not ((note.startswith("Smarty 未通过") and _obsolete_rejection("Smarty", note))
+            or note.startswith(("经营核查：同楼存在经营", "经营核查：首层办公布局",
+                                "经营核查：商户归属", "经营核查：同址检索", "经营核查：已启用的同址"))
+            or (note.startswith("AI 预筛") and re.search(r"同楼|楼上|纯办公", note))):
+        return False
+    quality = _quality_dict(row["quality"])
+    if quality.get("admission_policy") == "simple-office-v1":
+        return False
+    low, high = budget
+    terms = quality.get("terms") or {}
+    monthly = check.get("monthly") or []
+    if monthly and not any(low <= m <= high for m in monthly):
+        return False
+    return not any(isinstance(m, (float, int)) and (m > high or m < low) for m in
+                   (terms.get("base_monthly"), terms.get("known_monthly")))
+
+
 def _can_retry_price(row, budget) -> bool:
     if not budget or not row["source"] or row["reviewed"]:
         return False
     check = json.loads(row["price_check"] or "{}")
     if check.get("manual"):
         return False
+    if _legacy_policy_retry(row, budget, check):
+        return True
     if row["conclusion"] == "待重试":
         # 步骤 2 断点在专用队列领取，不能同时被列表卡片从头重跑。
         if check.get("smarty_hold"):
@@ -618,7 +676,7 @@ def city_listing_addresses(city: str, budget=None) -> list:
     try:
         if budget:
             rows = con.execute(
-                "SELECT address,source,conclusion,reviewed,step2,step3,step4,price_check,notes FROM records "
+                "SELECT address,source,conclusion,reviewed,step2,step3,step4,price_check,notes,quality FROM records "
                 "WHERE instr(lower(address),lower(?))>0", (city,))
             entries = [(r["address"], r["source"], _can_retry_price(r, budget)) for r in rows]
             entries.extend((r[0], "", False) for r in con.execute(
@@ -845,8 +903,9 @@ def save_photo_backfill(original, paths):
             con.close()
 
 
-def update_record(record_id: int, *, price_check=None, **fields) -> None:
-    old = get_record(record_id)
+def update_record(record_id: int, *, price_check=None, expected_record=None, **fields) -> bool | None:
+    """指定快照时仅在记录仍一致时写入并返回成功标志。无快照时保留原有返回值。"""
+    old = expected_record if expected_record is not None else get_record(record_id)
     old_conclusion = (old or {}).get("conclusion") or ""
     if (old and fields.get("quality") == {} and "street_export" in old["quality"]
             and all(k not in fields or fields[k] == old[k] for k in ("address", "listing_url", "screenshots"))):
@@ -878,27 +937,28 @@ def update_record(record_id: int, *, price_check=None, **fields) -> None:
         cols.append(k)
         vals.append(v)
     if not cols:
-        return
+        return False if expected_record is not None else None
     with _lock:
         con = _con()
         try:
+            if expected_record is not None:
+                con.execute("BEGIN IMMEDIATE")
+                current = con.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
+                if not current or _row_to_dict(current) != expected_record:
+                    return False
+            _protect_manual(con, record_id)
             con.execute(f"UPDATE records SET {', '.join(f'{c}=?' for c in cols)} WHERE id=?",
                         (*vals, record_id))
-            con.commit()
-        finally:
-            con.close()
-    # 结论变化时维护三套固定 ID：新列表分配末尾号，旧列表重排递补
-    new_conclusion = str(fields.get("conclusion") or "")
-    if new_conclusion and new_conclusion != old_conclusion and (new_conclusion in _SEQ_COL or old_conclusion in _SEQ_COL):
-        with _lock:
-            con = _con()
-            try:
+            # 编号与结论一并提交，避免退出写锁后人工改判导致二次重排。
+            new_conclusion = str(fields.get("conclusion") or "")
+            if new_conclusion and new_conclusion != old_conclusion:
                 _assign_list_seq(con, record_id, new_conclusion)
                 if old_conclusion in _SEQ_COL:
                     _renumber_list(con, old_conclusion)
-                con.commit()
-            finally:
-                con.close()
+            con.commit()
+            return True if expected_record is not None else None
+        finally:
+            con.close()
 
 
 def set_record_display_address(record_id: int, address: str) -> None:
@@ -912,6 +972,7 @@ def set_record_display_address(record_id: int, address: str) -> None:
     with _lock:
         con = _con()
         try:
+            _protect_manual(con, record_id)
             con.execute("UPDATE records SET address=? WHERE id=?", (address, record_id))
             con.commit()
         finally:
@@ -1294,6 +1355,55 @@ def is_known_address(address: str) -> bool:
         con.close()
 
 
+def apply_manual_review(record_id, conclusion, notes, expected):
+    """在同一个事务里校验房源身份、锁定人工结论并同步收录地址。"""
+    with _lock:
+        con = _con()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            old = con.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
+            if (not old or expected.get("expected_created_at") != old["created_at"]
+                    or expected.get("expected_listing_url") != old["listing_url"]
+                    or (not old["listing_url"] and expected.get("expected_address") != old["address"])):
+                return False
+            con.execute("""UPDATE records SET conclusion=?,reviewed=1,notes=COALESCE(?,notes),
+                        price_check='{"manual":true}' WHERE id=?""", (conclusion, notes, record_id))
+            if old["conclusion"] != conclusion:
+                _assign_list_seq(con, record_id, conclusion)
+                _renumber_list(con, old["conclusion"])
+            address = old["address"]
+            norm = normalize(address)
+            if conclusion == "通过" and norm:
+                con.execute("INSERT OR IGNORE INTO known_addresses(address_norm,raw,from_review) VALUES (?,?,1)",
+                            (norm, address))
+            elif old["conclusion"] == "通过":
+                others = con.execute("SELECT address FROM records WHERE conclusion='通过'")
+                if not any(normalize(r["address"]) == norm for r in others):
+                    con.execute("DELETE FROM known_addresses WHERE address_norm=? AND from_review=1", (norm,))
+            con.commit()
+            return True
+        finally:
+            con.close()
+
+
+def finalize_automatic_pass(record_id, address):
+    """自动通过与收录在同一事务内，不能跨越人工复核写入。"""
+    with _lock:
+        con = _con()
+        try:
+            _protect_manual(con, record_id)
+            old = con.execute("SELECT conclusion FROM records WHERE id=?", (record_id,)).fetchone()
+            con.execute("UPDATE records SET conclusion='通过' WHERE id=?", (record_id,))
+            con.execute("INSERT OR IGNORE INTO known_addresses(address_norm, raw, from_review) VALUES (?,?,1)",
+                        (normalize(address), address))
+            _assign_list_seq(con, record_id, "通过")
+            if old and old["conclusion"] in _SEQ_COL and old["conclusion"] != "通过":
+                _renumber_list(con, old["conclusion"])
+            con.commit()
+        finally:
+            con.close()
+
+
 def import_known_addresses(addresses, source: str = "") -> int:
     """批量收录（source 参数保留兼容旧调用，如 'auto'/'manual'）。返回新增条数。"""
     n = 0
@@ -1308,6 +1418,8 @@ def import_known_addresses(addresses, source: str = "") -> int:
                     "INSERT OR IGNORE INTO known_addresses (address_norm, raw) VALUES (?,?)",
                     (normalize(raw), raw))
                 n += cur.rowcount
+                if not cur.rowcount and source != "auto":
+                    con.execute("UPDATE known_addresses SET from_review=0 WHERE address_norm=?", (normalize(raw),))
             con.commit()
         finally:
             con.close()
@@ -1387,7 +1499,7 @@ def update_known_batch(items) -> dict:
                     dup += 1
                     continue
                 cur = con.execute(
-                    "UPDATE known_addresses SET address_norm=?, raw=? WHERE id=?",
+                    "UPDATE known_addresses SET address_norm=?, raw=?, from_review=0 WHERE id=?",
                     (norm, addr, kid))
                 if cur.rowcount:
                     ok += 1
@@ -1411,7 +1523,7 @@ def update_known_address(kid: int, new_address: str) -> str:
         try:
             try:
                 cur = con.execute(
-                    "UPDATE known_addresses SET address_norm=?, raw=? WHERE id=?",
+                    "UPDATE known_addresses SET address_norm=?, raw=?, from_review=0 WHERE id=?",
                     (normalize(new_address), new_address, int(kid)))
                 con.commit()
             except sqlite3.IntegrityError:
@@ -1425,7 +1537,7 @@ def update_known_address(kid: int, new_address: str) -> str:
 def list_known() -> list[dict]:
     con = _con()
     try:
-        rows = con.execute("SELECT * FROM known_addresses ORDER BY id DESC").fetchall()
+        rows = con.execute("SELECT id, address_norm, raw FROM known_addresses ORDER BY id DESC").fetchall()
         return [dict(r) for r in rows]
     finally:
         con.close()
@@ -1437,7 +1549,8 @@ def smarty_cache_key(address: str) -> str:
     """没有标准地址的失败结果也要隔离邮编，避免影响相同街道的其他投递区。"""
     parts = addrutil.listing_parts(address)
     zipcode = parts[3] if parts else ""
-    return f"zip:{zipcode}|{listing_key(address)}"
+    # 隔离旧投递限制的 fail 和曾把 DPV S 当成有效地址的标准化缓存。
+    return f"address-v2|zip:{zipcode}|{listing_key(address)}"
 
 
 def smarty_cache_get(address_norm: str):
@@ -1487,7 +1600,7 @@ def backfill_standard_addresses() -> dict:
                 key = smarty_cache_key(address)
                 hit = con.execute("SELECT standard, status FROM smarty_cache WHERE address_norm IN (?,?) "
                                   "ORDER BY address_norm=? DESC LIMIT 1", (key, listing_key(address), key)).fetchone()
-                if hit and hit["status"] != "pass":
+                if hit and hit["status"].partition("|")[0] != "pass":
                     continue
                 if not hit or not hit["standard"] or hit["standard"] == row["address"]:
                     continue

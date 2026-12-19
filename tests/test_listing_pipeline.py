@@ -240,7 +240,8 @@ class ListingPipelineTests(unittest.TestCase):
             {"status": "pass", "message": "Verified", "standard_address": other},
         ]
         row = self.run_listing("crexi", {}, spaces=[suite(101, 800, 1250)])
-        self.assertEqual(row["conclusion"], "不通过")
+        self.assertEqual(row["conclusion"], "待核查")
+        self.assertTrue(row["step2"].startswith("warn"))
         self.assertNotIn("202", row["address"])
         self.assertEqual(store.list_known(), [])
         self.assertEqual([call.args[0] for call in pipeline.smarty.verify_address.call_args_list],
@@ -257,7 +258,8 @@ class ListingPipelineTests(unittest.TestCase):
              "standard_address": "123 Example St STE 202, Birmingham, AL 35203"},
         ]
         row = self.run_listing("crexi", {}, spaces=[suite(101, 800, 1250)])
-        self.assertEqual(row["conclusion"], "不通过")
+        self.assertEqual(row["conclusion"], "待核查")
+        self.assertTrue(row["step2"].startswith("warn"))
         self.assertNotIn("202", row["address"])
         self.assertEqual(store.list_known(), [])
         pipeline.smarty.api_mine_suites.assert_not_called()

@@ -15,6 +15,8 @@ def office_use(label):
     text = str(label or "").strip()
     if not text:
         return "unknown"
+    if re.search(r"\b(?:non[- ]office|not (?:an? )?office)\b", text, re.I):
+        return "exclude"
     private = re.search(r"\b(?:private|dedicated|executive) offices?\b", text, re.I)
     if _DESK.search(text) or (_SHARED.search(text) and not private):
         return "review" if private else "exclude"

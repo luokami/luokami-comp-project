@@ -221,7 +221,7 @@ def _result_card(tag: str, address: str, ok: bool, lines: list) -> str:
     """把 API 结果渲染成结果卡并截图（绿勾=通过项，红叉=未过项，即“双绿”凭证）。"""
     rows = ""
     for label, good, detail in lines:
-        icon = "✅" if good else "❌"
+        icon = "⚠️" if good is None else "✅" if good else "❌"
         rows += (f"<tr><td style='padding:10px 18px;font-size:20px'>{icon}</td>"
                  f"<td style='padding:10px 6px;font-weight:600'>{html.escape(label)}</td>"
                  f"<td style='padding:10px;color:#555'>{html.escape(detail)}</td></tr>")
@@ -290,47 +290,70 @@ def _footnote_codes(analysis: dict) -> list:
     """脚注按 2 字符一组切片（"AABBR1" → ["AA","BB","R1"]）。
     脚注码都是 2 字符，不能用子串包含判定（会误伤 "ABBR5" 这类拼接）。"""
     foot = analysis.get("dpv_footnotes") or ""
-    foot = ",".join(foot) if isinstance(foot, list) else str(foot)
-    return [foot[i:i + 2].upper() for i in range(0, len(foot), 2)
-            if len(foot[i:i + 2]) == 2]
+    parts = foot if isinstance(foot, list) else [foot]
+    return [code for part in parts for word in re.findall(r"[A-Z0-9]+", str(part).upper())
+            for code in re.findall(r"..", word)]
 
 
-def _deliverability_reject(analysis: dict) -> tuple:
-    """可投递性完整判定（USPS 官方公式 + 反欺诈标记）。
-
-    官方公式：USPS 可投递 = dpv_vacant=N 且 dpv_no_stat=N 且脚注无 R7。
-    返回 (是否淘汰, 红卡行标签, 明细文案)；不淘汰返回 ("", "", "")。
-    已含 dpv_match=Y 前提下调用（dpv!=Y 的走原有 fail 分支）。
-    """
+def _delivery_warnings(analysis: dict) -> list[str]:
+    """仅记录已匹配地址的邮政投递风险；独立办公室仍由挂牌和街景核实。"""
     codes = _footnote_codes(analysis)
-    # 1) CMRA：dpv_cmra=Y 或脚注 RR/R1——私人邮箱代办点，官网红色感叹号（2026-11-30 用户要求）
+    warnings = []
     if analysis.get("dpv_cmra") == "Y" or any(k in codes for k in ("RR", "R1")):
-        return (True, "CMRA 私人邮箱",
-                "dpv_cmra = Y（该地址是商业邮件代收机构/私人邮箱，Smarty 显示红色感叹号）")
-    # 2) 空置：90 天以上无邮件往来，官网红旗
+        warnings.append("CMRA 商业邮件代收标记")
     if analysis.get("dpv_vacant") == "Y":
-        return (True, "房产占用状态", "dpv_vacant = Y（房产空置）")
-    # 3) NoStat：投递点未建立/已被 USPS 停设，非可投递地址
+        warnings.append("Vacant 空置标记")
     if analysis.get("dpv_no_stat") == "Y":
-        return (True, "投递点状态", "dpv_no_stat = Y（USPS 无投递点，不可投递）")
-    # 4) R7：邮编级不可投递（phantom route）
+        warnings.append("NoStat 投递点状态异常")
     if "R7" in codes:
-        return (True, "投递范围", "footnotes 含 R7（该邮编区域不可投递）")
-    # 5) 其余 R 系早期预警码（R2/R3/R5…，EWS 在建/暂不可投递；RR/R1/R7 已在前面处理）
-    ews = [c for c in codes if c.startswith("R") and c != "RR" and c[1:].isdigit()]
+        warnings.append("R7 投递范围异常")
+    ews = [c for c in codes if c not in ("R1", "R7") and re.fullmatch(r"R\d", c)]
     if ews:
-        return (True, "早期预警", f"footnotes 含 {ews}（地址在建/暂不可投递，EWS 早期预警）")
-    return ("", "", "")
+        warnings.append("邮政预警 " + "/".join(ews))
+    return warnings
+
+
+def _warning_text(warnings):
+    return "；投递提示：" + "、".join(warnings) if warnings else ""
+
+
+def _cache_pass(norm, standard, warnings):
+    status = "pass|" + json.dumps(warnings, ensure_ascii=False) if warnings else "pass"
+    store.smarty_cache_put(norm, status, standard)
+
+
+def _standard_fields(candidate):
+    """DPV Y 也须返回可用于和挂牌比对的街址、城市和州。"""
+    comp = candidate.get("components")
+    if not isinstance(comp, dict):
+        return "", "", "", ""
+    street = candidate.get("delivery_line_1")
+    city = comp.get("city_name") or comp.get("default_city_name") or comp.get("city")
+    state = comp.get("state_abbreviation") or comp.get("state")
+    if not all(isinstance(v, str) and v.strip(" ,") for v in (street, city, state)):
+        return "", "", "", ""
+    city, state = city.strip(), state.strip()
+    zipcode = str(comp.get("zipcode") or "").strip()
+    if zipcode and comp.get("plus4_code"):
+        zipcode += f"-{comp['plus4_code']}"
+    standard = f"{street.strip()}, {city} {state} {zipcode}".rstrip()
+    return standard, city, state, zipcode
 
 
 def _cached_address(address, norm):
     from ..listing_quality import standard_matches
 
     cached = store.smarty_cache_get(norm)
-    if not cached:
-        old = store.smarty_cache_get(store.listing_key(address))
-        if old and old.get("status") == "pass" and old.get("standard"):
-            cached = old
+    if cached and cached.get("status", "").startswith("pass|"):
+        try:
+            warnings = json.loads(cached["status"].partition("|")[2])
+        except ValueError:
+            return None
+        if not isinstance(warnings, list) or not all(isinstance(w, str) for w in warnings):
+            return None
+        cached = dict(cached, status="pass", warnings=warnings)
+    if cached and cached.get("status") == "pass" and not cached.get("standard"):
+        return None
     if cached and cached.get("standard") and not standard_matches(address, cached["standard"]):
         return None
     return cached
@@ -345,8 +368,9 @@ def standardize_address(address: str, tag: str = "smarty") -> dict:
     norm = store.smarty_cache_key(address)
     cached = _cached_address(address, norm)
     if cached and cached.get("standard"):
-        return {"status": cached.get("status") or "pass", "standard": cached["standard"],
-                "cached": True, "message": "Smarty 缓存命中（未耗额度）"}
+        warnings = cached.get("warnings", [])
+        return {"status": cached["status"], "standard": cached["standard"], "warnings": warnings,
+                "cached": True, "message": "Smarty 缓存命中（未耗额度）" + _warning_text(warnings)}
 
     if not (config.SMARTY_AUTH_ID and config.SMARTY_AUTH_TOKEN):
         return {"status": "suspect", "standard": "", "cached": False,
@@ -378,24 +402,20 @@ def standardize_address(address: str, tag: str = "smarty") -> dict:
     dpv = analysis.get("dpv_match_code") or analysis.get("dpv_match", "")
     fn = analysis.get("dpv_footnotes") or ""
     foot = ",".join(fn) if isinstance(fn, list) else str(fn)
-    comp = r.get("components") or {}
-    city = (comp.get("city_name") or comp.get("default_city_name")
-            or comp.get("city") or "")
-    state = (comp.get("state_abbreviation") or comp.get("state") or "")
-    zipcode = comp.get("zipcode", "") + (f"-{comp['plus4_code']}" if comp.get("plus4_code") else "")
-    standard = f"{r.get('delivery_line_1', '')}, {city} {state} {zipcode}".strip(" ,")
+    standard = _standard_fields(r)[0]
+    if dpv == "Y" and not standard:
+        return {"status": "suspect", "standard": "", "cached": False,
+                "message": "Smarty 未返回完整的标准街址、城市和州，地址待重试"}
 
-    status = ("pass" if dpv in ("Y", "S") else
-              "missing" if dpv == "D" or "N1" in foot.upper() else "fail")
-    # 可投递性完整判定与 verify_address 对齐（CMRA/空置/NoStat/R7/EWS）
+    missing = dpv == "D" or bool({"C1", "N1"}.intersection(_footnote_codes(analysis)))
+    status = "missing" if missing else "pass" if dpv == "Y" else "fail"
+    warnings = _delivery_warnings(analysis) if status == "pass" else []
     if status == "pass":
-        reject, _l, _d = _deliverability_reject(analysis)
-        if reject:
-            status = "fail"
-    if status in ("pass", "missing"):
+        _cache_pass(norm, standard, warnings)
+    elif status == "missing":
         store.smarty_cache_put(norm, status, standard)
-    return {"status": status, "standard": standard, "cached": False,
-            "message": f"dpv={dpv or 'N'} footnotes={foot or '无'}"}
+    return {"status": status, "standard": standard, "cached": False, "warnings": warnings,
+            "message": f"dpv={dpv or 'N'} footnotes={foot or '无'}" + _warning_text(warnings)}
 
 
 def verify_address(address: str, tag: str = "smarty") -> dict:
@@ -406,11 +426,14 @@ def verify_address(address: str, tag: str = "smarty") -> dict:
     if cached:
         status = cached["status"]
         if status == "pass":
+            warnings = cached.get("warnings", [])
             shot = _result_card(tag, address, ok=True, lines=[
                 ("DPV 送验匹配", True, "dpv_match_code = Y（缓存命中，未耗额度）"),
                 ("USPS 标准化地址", True, cached["standard"] or address),
+                *(("投递提示", None, w) for w in warnings),
             ])
-            return {"status": "pass", "message": "Smarty API 验证有效（双绿，缓存命中）",
+            return {"status": "pass", "message": "Smarty API 验证有效（双绿，缓存命中）" + _warning_text(warnings),
+                    "warnings": warnings,
                     "screenshot": shot, "standard_address": cached["standard"] or ""}
         if status == "missing":
             # 缺房间号（N1）类失败：消息含"缺房间号"以触发上层 Suite 挖掘
@@ -472,54 +495,34 @@ def verify_address(address: str, tag: str = "smarty") -> dict:
     fn = analysis.get("dpv_footnotes") or ""
     footnotes = ",".join(fn) if isinstance(fn, list) else str(fn)
     components = r.get("components") or {}
-    # Smarty 官方键名是 city_name / state_abbreviation（此前用错导致城市州显示为空）
-    city = (components.get("city_name") or components.get("default_city_name")
-            or components.get("city") or "")
-    state = (components.get("state_abbreviation") or components.get("state") or "")
-    zipcode = components.get("zipcode", "") + (f"-{components['plus4_code']}" if components.get("plus4_code") else "")
-    standard = f"{r.get('delivery_line_1', '')}, {city} {state} {zipcode}".strip(" ,")
+    standard, city, state, zipcode = _standard_fields(r)
+    if dpv == "Y" and not standard:
+        return {"status": "suspect", "standard_address": "", "screenshot": "",
+                "message": "Smarty 未返回完整的标准街址、城市和州，地址待重试"}
 
     # SOP 常见问题：地址为数字区间（如 202-208 W 4th St）→ 采用 Smarty 给出的具体门牌号
     range_note = ""
     if re.search(r"\b\d+\s*[-–]\s*\d+\s+\w", address):
         range_note = f"（输入为门牌号区间，已采用 Smarty 门牌号：{components.get('primary_number', '')}）"
 
-    if dpv == "Y":
-        # 可投递性完整判定：CMRA/空置/NoStat/R7/EWS（官方公式，详见 _deliverability_reject）
-        reject, rlabel, rdetail = _deliverability_reject(analysis)
-        if reject:
-            store.smarty_cache_put(norm, "fail")
-            shot = _result_card(tag, address, ok=False, lines=[
-                ("DPV 送验匹配", True, f"dpv_match = Y（footnotes: {footnotes or '无'}）"),
-                (rlabel, False, rdetail),
-            ])
-            return {"status": "fail",
-                    "message": f"{rlabel}：{rdetail.split('（')[0].strip()}，按 SOP 直接淘汰",
-                    "screenshot": shot, "standard_address": ""}
-        # 防御性 C1（官方组合 dpv=Y 不带 C1，若出现视为缺房间号而非双绿）
-        if "C1" in _footnote_codes(analysis):
-            store.smarty_cache_put(norm, "missing")
-            shot = _result_card(tag, address, ok=False, lines=[
-                ("DPV 送验匹配", True, f"dpv_match = Y（footnotes: {footnotes or '无'}）"),
-                ("房间号（二级地址）", False, "次要信息必需但未匹配（C1）"),
-            ])
-            return {"status": "fail",
-                    "message": "地址有效但缺房间号（footnotes 含 C1），missing secondary",
-                    "screenshot": shot, "standard_address": ""}
-        store.smarty_cache_put(norm, "pass", standard)
+    missing = dpv == "D" or bool({"C1", "N1"}.intersection(_footnote_codes(analysis)))
+    if dpv == "Y" and not missing:
+        warnings = _delivery_warnings(analysis)
+        _cache_pass(norm, standard, warnings)
         shot = _result_card(tag, address, ok=True, lines=[
             ("DPV 送验匹配", True, f"dpv_match = Y（footnotes: {footnotes or '无'}）"),
             ("ZIP / 城市-州", True, f"{city}, {state} {zipcode}"),
             ("USPS 标准化地址", True, standard),
+            *(("投递提示", None, w) for w in warnings),
         ])
         msg = "Smarty API 验证有效（双绿）"
         if range_note:
             msg += range_note
-        return {"status": "pass", "message": msg,
+        return {"status": "pass", "message": msg + _warning_text(warnings), "warnings": warnings,
                 "screenshot": shot, "standard_address": standard}
 
     # Cycle O 后 C1=次要信息必需但未匹配，与 N1（缺失必需次要）同路 → Suite 挖掘
-    if dpv == "D" or "N1" in footnotes.upper() or "C1" in _footnote_codes(analysis):
+    if missing:
         # 主地址有效但缺二级（房间号）→ 触发 Suite 挖掘重验
         # 缓存状态用 missing 区分于普通 fail（命中时才能继续触发 Suite 挖掘）
         store.smarty_cache_put(norm, "missing")

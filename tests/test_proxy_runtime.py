@@ -29,6 +29,16 @@ def wait_for(predicate):
 
 
 class RouteTests(unittest.TestCase):
+    def test_email_batch_reuses_ready_route_and_waits_for_active_probe(self):
+        self.assertTrue(p.check_once(reuse_ready=False, timeout=1))
+        self.assertTrue(p.check_once(reuse_ready=True, timeout=1))
+        self.probe.assert_called_once()
+        with p.task(lambda: False, lambda *args: None):
+            p._runtime.info["state"] = "checking"
+            with patch.object(p, "wait_ready", return_value=True) as wait:
+                self.assertTrue(p.check_once(timeout=1))
+                wait.assert_called_once_with(timeout=1)
+
     def setUp(self):
         self.enterContext(patch.multiple(config, PROXY_MODE="auto", PROXY_URL=OLD, FILE_PROXY_URL=""))
         self.enterContext(patch.object(p, "_runtime", p._Runtime()))

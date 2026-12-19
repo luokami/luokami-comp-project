@@ -59,7 +59,10 @@ def due(city, state, budget, sources, domains, *, limit=20):
                         or not resume["after"] <= now < resume["expires"]):
                     continue
                 terms = row["quality"].get("terms", {})
-                if (not terms.get("area_sf") or not budget[0] <= terms["base_monthly"] <= budget[1]
+                payable = max(terms.get("base_monthly") or 0, terms.get("known_monthly") or 0,
+                              terms.get("quoted_total_monthly") or 0)
+                if (not terms.get("base_monthly") or not terms.get("area_sf")
+                        or not budget[0] <= payable <= budget[1]
                         or row["quality"].get("conflicts")):
                     continue
             elif (row["conclusion"] != "待核查" or check.get("budget") != list(budget)

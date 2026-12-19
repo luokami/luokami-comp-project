@@ -284,6 +284,14 @@ def _suite_quote(size: int, prices: dict) -> dict:
         # 单价可能仅显示到美分，总价可能四舍五入到整美元。
         precision = max(2, len(str(amount).partition(".")[2])) if "SF/" in suffix else 0
         bucket.append((rate, amount * factor, 0.5 * 10 ** -precision * factor))
+    # 同一套间的年、月总价完全相符时，年单价也可能只是已舍入的月单价乘 12。
+    # 只有两对年/月字段分别等值、总价反算落在月单价显示精度内，才沿用月单价误差。
+    if not all_in and len(bases) == len(totals) == 2:
+        annual, monthly_rate = bases
+        if (abs(annual[1] - monthly_rate[1]) < 1e-7
+                and abs(totals[0][1] - totals[1][1]) < 1e-7
+                and abs(monthly_rate[1] - totals[0][1]) < monthly_rate[2]):
+            bases = [monthly_rate]
     for group in ([bases, all_in + totals] if all_in else [bases + totals]):
         for rate, monthly, margin in group[1:]:
             original, expected, rounding = group[0]

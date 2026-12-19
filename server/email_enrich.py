@@ -20,15 +20,24 @@ from .steps.contact_quality import (_email_ok, _phone_key, _site, has_direct_con
 
 
 _batch_cache = ContextVar("email_batch_cache", default=None)
+_batch_progress = ContextVar("email_batch_progress", default=None)
+
+
+def _stage(name):
+    callback = _batch_progress.get()
+    if callback:
+        callback(name)
 
 
 @contextmanager
-def contact_batch():
+def contact_batch(progress=None):
     """同一后台任务内复用原始查询结果，结束或中断均清空上下文。"""
     token = _batch_cache.set(directory.BrokerCache())
+    progress_token = _batch_progress.set(progress)
     try:
-        yield
+        yield _batch_cache.get()
     finally:
+        _batch_progress.reset(progress_token)
         _batch_cache.reset(token)
 
 
@@ -334,6 +343,7 @@ class _EmailTrace:
                 pass
 
     def call(self, name, fn):
+        _stage(name)
         try:
             result = fn()
         except Exception:
@@ -501,6 +511,7 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
         query["phone"] = member["phone"]
         who["phone"] = _phone_key(member["phone"])
     if who["domain"]:
+        _stage("经纪公司官网")
         try:
             found = directory.lookup_broker(query, cache=cache)
         except Exception:
@@ -602,6 +613,7 @@ def enrich_record(row, *, dry_run=False, emit=None, **kwargs):
         return {"status": "changed"}
     try:
         from . import store
+        _stage("保存补查结果")
         if not store.save_verified_email(row, result, trace_only=not fields):
             return {"status": "changed"}
     except Exception:

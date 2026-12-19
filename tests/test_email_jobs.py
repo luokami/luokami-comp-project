@@ -69,6 +69,71 @@ class EmailJobTests(unittest.TestCase):
         self.assertEqual((result["completed"], result["hits"]), (1, 1))
         self.enrich.assert_called_once()
 
+    def test_network_recovery_does_not_replay_paid_queries(self):
+        self.proxy.side_effect = [False, True, True]
+        self.enrich.side_effect = [{"status": "miss"}, {"status": "page_unavailable"}]
+        with patch.object(run._email_stop, "wait", return_value=False):
+            run.api_email_start(self.body)
+            result = self.finished()
+        self.assertEqual(result["counts"], {"miss": 1, "page_unavailable": 1})
+        self.assertEqual([c.args[0]["id"] for c in self.enrich.call_args_list], [1, 2])
+        self.assertTrue(self.proxy.call_args.kwargs["reuse_ready"])
+
+    def test_only_failed_free_lookups_are_cleared(self):
+        with email_enrich.contact_batch() as cache:
+            for paid in (True, False):
+                cache.members("query", lambda: {"status": "unavailable"}, paid=paid)
+            cache.members("valid", lambda: {"status": "hit"})
+            cache.discard_unavailable()
+            self.assertEqual(cache.members("query", lambda: "new"), "new")
+            self.assertEqual(cache.members("query", lambda: "new", paid=True)["status"], "unavailable")
+            self.assertEqual(cache.members("valid", lambda: "new")["status"], "hit")
+
+    def test_outage_keeps_remaining_separate_from_errors(self):
+        self.proxy.side_effect = [True, False, False, False]
+        self.enrich.return_value = {"status": "api_error"}
+        with patch.object(run._email_stop, "wait", return_value=False):
+            run.api_email_start(self.body)
+            result = self.finished()
+        self.assertEqual(result["counts"], {"api_error": 1})
+        self.assertEqual((result["completed"], result["interrupted_id"]), (1, 2))
+        self.assertTrue(result["error"])
+        self.enrich.assert_called_once()
+
+    def test_failed_page_revalidates_before_next_record(self):
+        for status in ("directory_unavailable", "page_unavailable", "api_error"):
+            self.enrich.side_effect = [{"status": status}, {"status": "miss"}]
+            run.api_email_start(self.body)
+            self.assertEqual(self.finished()["counts"], {status: 1, "miss": 1})
+            self.assertFalse(self.proxy.call_args.kwargs["reuse_ready"])
+
+    def test_stop_during_network_check(self):
+        def probe(**kwargs):
+            self.entered.set()
+            self.release.wait(3)
+            return True
+        self.proxy.side_effect = probe
+        job = run.api_email_start(self.body)
+        self.assertTrue(self.entered.wait(2))
+        self.assertIn("检测网络", run.api_email_status()["stage"])
+        run.api_email_stop(job)
+        self.release.set()
+        result = self.finished()
+        self.assertTrue(result["stopped"])
+        self.assertFalse(result["error"])
+        self.enrich.assert_not_called()
+
+    def test_changed_during_probe_not_sent(self):
+        def edit(**kwargs):
+            self.rows[1]["agent"] = "Changed"
+            return True
+        self.proxy.side_effect = edit
+        self.enrich.return_value = {"status": "no_key"}
+        run.api_email_start(self.body)
+        result = self.finished()
+        self.assertEqual(result["counts"], {"changed": 1, "no_key": 1})
+        self.enrich.assert_called_once()
+
     def test_target_rechecked_before_each_record(self):
         self.enrich.side_effect = self.blocked
         run.api_email_start(self.body)

@@ -55,7 +55,7 @@ class FutureChecks(unittest.TestCase):
         verify.side_effect = None
         self.assertEqual(self.case.rerun(high=4000)["conclusion"], "通过")
 
-    def test_technical_failure_does_not_hide_definite_rejection(self):
+    def test_definite_company_excess_rejects_even_when_streetview_unfinished(self):
         pipeline.streetview.check_street_view.return_value = result("suspect", "未完成渲染")
         pipeline.opencorporates.check_duplicates.return_value = result("fail", "公司数超标")
         row = self.case.initial(budget=4000)

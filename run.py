@@ -115,13 +115,15 @@ def api_records_delete_batch(body: dict):
 
 _email_record_lock = threading.Lock()  # 三个手动入口共用，整批结束前不重复启动。
 _email_job_lock = threading.Lock()
+_email_stop = threading.Event()
 _email_expected_fields = ("created_at", "agent", "address", "phone", "listing_url")
 
 
 def _new_email_job(total=0):
     return dict(ok=True, job_id=uuid.uuid4().hex if total else "", running=bool(total),
                 stopping=False, stopped=False, total=total, completed=0, hits=0,
-                phones=0, failed=0, current_id=None, error="")
+                phones=0, failed=0, current_id=None, error="", interrupted_id=None,
+                stage="", counts={}, last_id=None, last_status="", network="")
 
 
 _email_job = _new_email_job()
@@ -145,7 +147,7 @@ def _email_target(item):
     return rid, {k: expected[k] for k in _email_expected_fields}
 
 
-def _check_email_record(rid, expected, refresh):
+def _check_email_record(rid, expected, refresh, network=None):
     from server.email_enrich import enrich_record, is_missing
     row = store.get_record(rid)
     if (not row or row["conclusion"] != "通过" or not is_missing(row["email"])
@@ -153,8 +155,17 @@ def _check_email_record(rid, expected, refresh):
         return {"status": "changed"}
     if not store.config.EMAIL_ENRICH_ENABLED:
         return {"error": "邮箱补全已关闭"}
-    if not proxy_runtime.check_once():
-        return {"error": "网络尚未就绪，请检查代理状态"}
+    if network:
+        if not network():
+            return {"error": "网络检测未通过，本批已中断。请在新建核查任务页重新检测网络"}
+        # 检测期间可能发生编辑，不能用旧联系人继续付费查询。
+        current = store.get_record(rid)
+        if (not current or current["conclusion"] != "通过" or not is_missing(current["email"])
+                or any(expected[k] != current[k] for k in _email_expected_fields)):
+            return {"status": "changed"}
+        row = current
+    elif not proxy_runtime.check_once():
+        return {"error": proxy_runtime.status()["message"] or "网络未就绪"}
     return enrich_record(row, allow_paid=True, allow_paid_fallback=False,
                          serper_only_paid=True, refresh_miss=refresh)
 
@@ -181,20 +192,55 @@ def _run_email_job(targets, refresh):
     """在服务进程内串行执行。停止只阻止下一条发起，不丢弃已计费的结果。"""
     job = _email_job
     error = ""
+    validated = False
+
+    def stage(name):
+        with _email_job_lock:
+            job["stage"] = name
+
+    def network():
+        nonlocal validated
+        for attempt in range(3):
+            if job["stopping"]:
+                return False
+            stage(f"检测网络（第 {attempt+1}/3 次）")
+            ready = proxy_runtime.check_once(reuse_ready=validated, timeout=15, stop_event=_email_stop)
+            info = proxy_runtime.status()
+            with _email_job_lock:
+                job["network"] = (info["source"] or "网络已就绪") if ready else info["message"]
+            if job["stopping"]:
+                return False
+            if ready:
+                validated = True
+                stage("核对经纪人身份")
+                return True
+            validated = False
+            if attempt < 2:
+                stage("等待网络恢复，3 秒后重试")
+                if _email_stop.wait(3):
+                    return False
+        return False
+
     try:
         from server.email_enrich import contact_batch
-        with contact_batch():
+        with contact_batch(progress=stage) as cache:
             for rid, expected in targets:
                 with _email_job_lock:
                     if job["stopping"]:
                         break
-                    job["current_id"] = rid
-                result = _check_email_record(rid, expected, refresh)
+                    job.update(current_id=rid, stage="检查补查条件")
+                result = _check_email_record(rid, expected, refresh, network)
                 if result.get("error"):
-                    error = result["error"]
+                    if not job["stopping"]:
+                        error = result["error"]
                     break
                 status = result["status"]
+                if status in {"api_error", "page_unavailable", "directory_unavailable"}:
+                    validated = False
+                    cache.discard_unavailable()
                 with _email_job_lock:
+                    job.update(last_id=rid, last_status=status,
+                               counts={**job["counts"], status: job["counts"].get(status, 0) + 1})
                     job["completed"] += 1
                     job["hits"] += int(status == "hit")
                     job["phones"] += int(status == "phone_only")
@@ -206,7 +252,8 @@ def _run_email_job(targets, refresh):
     finally:
         with _email_job_lock:
             stopped = job["stopping"] and job["completed"] < job["total"] and not error
-            job.update(running=False, stopping=False, stopped=stopped, current_id=None, error=error)
+            job.update(running=False, stopping=False, stopped=stopped, stage="",
+                       interrupted_id=job["current_id"] if error else None, current_id=None, error=error)
             _email_record_lock.release()
 
 
@@ -225,6 +272,7 @@ def api_email_start(body: dict):
         if not _email_record_lock.acquire(blocking=False):
             return dict(_email_job, ok=False, error="已有邮箱正在补查，请稍后再试")
         try:
+            _email_stop.clear()
             _email_job.update(_new_email_job(len(targets)))
             threading.Thread(target=_run_email_job, args=(targets, body.get("refresh_miss", False)),
                              name="email-enrich", daemon=True).start()
@@ -248,6 +296,7 @@ def api_email_stop(body: dict):
             return dict(_email_job, ok=False, error="补查任务已变更，请刷新进度")
         if _email_job["running"]:
             _email_job["stopping"] = True
+            _email_stop.set()
         return dict(_email_job)
 
 
@@ -348,6 +397,19 @@ def api_record_update(record_id: int, body: dict):
     conclusion = fields.get("conclusion")
     if conclusion is not None and conclusion not in _CONCLUSIONS:
         raise HTTPException(400, f"conclusion 只能是 {'/'.join(_CONCLUSIONS)}")
+    manual_review = body.get("manual_review") is True
+    if manual_review:
+        if conclusion not in ("通过", "不通过", "待人工"):
+            raise HTTPException(400, "请选择人工复核结论")
+        if fields.keys() - {"conclusion", "notes", "reviewed"}:
+            raise HTTPException(400, "请将房源资料编辑和人工复核分开保存")
+        if not store.apply_manual_review(record_id, conclusion, fields.get("notes"), body):
+            raise HTTPException(409, "该房源记录已变化，请重新打开复核窗口")
+        return {"ok": True, "task_running": task_running(),
+                "recheck_running": bool(recheck_status().get("running"))}
+    if old["conclusion"] == "核查中" and conclusion in ("通过", "不通过", "待人工"):
+        # 即使选择保留待人工，也要阻止同一条记录的后台工作覆盖人工决定。
+        fields["reviewed"] = 1
     addr = fields.get("address", old.get("address", ""))
     if "address" in fields and not addr:
         raise HTTPException(400, "地址不能为空")
@@ -454,7 +516,7 @@ def api_proxy_recheck():
 
 @app.get("/api/status")
 def api_status():
-    """主任务与补充核查的运行状态（前端用它禁止任务进行中的人工判定）。
+    """主任务与补充核查的运行状态。运行期间可人工复核，补跑需等待空闲。
 
     附带当前任务 id 与步骤：页面刷新后靠它恢复运行界面、重连 SSE。"""
     st = recheck_status()

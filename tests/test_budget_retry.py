@@ -124,7 +124,7 @@ class BudgetRetryTests(unittest.TestCase):
     def test_known_and_failed_archives_still_win(self):
         self.legacy()
         store.add_failed_address(ADDRESS, "街景", "不通过")
-        self.assertFalse(store.insert_record({"address": ADDRESS}, budget=(0, 5000)))
+        self.assertTrue(store.insert_record({"address": ADDRESS}, budget=(0, 5000)))
         addr = "2 Main St, Birmingham, AL"
         self.legacy(address=addr, listing_url="")
         store.import_known_addresses([addr])

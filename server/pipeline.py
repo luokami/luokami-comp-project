@@ -23,7 +23,7 @@ from .shot_paths import listing_photos
 from .terms_quality import assess_terms
 from .steps import (cbre, commercialcafe, commercialsearch, crexi, cityfeet, loopnet,
                     officespace, smarty, streetview, opencorporates)
-from .steps import broker_directory, cross_lookup
+from .steps import broker_directory, business_check, cross_lookup
 
 # 步骤1 数据源注册表：source key → (模块, 展示名, 详情页域名)
 # 新数据源只要实现 search_candidates / fetch_broker_info（+ candidates_from_urls）
@@ -125,12 +125,16 @@ def _merge_crexi_spaces(listed: list, details: list, conflicts=None) -> list:
             elif name and _valid_monthly(merged[idx].get("monthly")) and _valid_monthly(row.get("monthly")):
                 old, new = assess_terms({}, previous), assess_terms({}, row)
                 tolerance = 0.01
+                whole_total = re.fullmatch(r"\$[\d,]+/MO", row.get("rate") or "", re.I)
+                old_whole_total = re.fullmatch(r"\$[\d,]+/MO", previous.get("rate") or "", re.I)
+                if whole_total or old_whole_total:
+                    tolerance = 0.50
                 if (re.fullmatch(r"\$[\d,]+\.\d{4}/SF/MO", previous.get("rate") or "", re.I)
                         and re.fullmatch(r"\$[\d,.]+/SF/YR", row.get("rate") or "", re.I)):
                     tolerance += (old["area_sf"] or 0) * 0.00005
                 if (old["area_sf"] and old["area_sf"] == new["area_sf"] and old["base_monthly"]
                         and new["base_monthly"] and abs(old["base_monthly"] - new["base_monthly"]) <= tolerance):
-                    if tolerance > 0.01:
+                    if tolerance > 0.01 and not whole_total:
                         merged[idx].update(rate=row["rate"], monthly=row["monthly"])
                     for field in ("quoted_total_monthly", "total_rate"):
                         if row.get(field):
@@ -1419,11 +1423,13 @@ class TaskRunner:
                         continue
                     contradictions.extend(terms["conflicts"])
                     if _valid_monthly(space.get("monthly")) and terms["base_monthly"]:
-                        priced.append(dict(space, monthly=terms["base_monthly"]))
+                        payable = max(terms.get("known_monthly") or 0,
+                                      terms.get("quoted_total_monthly") or 0, terms["base_monthly"])
+                        priced.append(dict(space, monthly=terms["base_monthly"], payable_monthly=payable))
                 if excluded + pending_use == len(spaces):
                     review_use(not pending_use and not cand.get("spaces_incomplete"), bool(unavailable_count))
                     return
-                in_budget = [s for s in priced if price_min <= s["monthly"] <= price_max]
+                in_budget = [s for s in priced if price_min <= s["payable_monthly"] <= price_max]
                 fitted = []
                 for s in in_budget:
                     size = str(s.get("size") or "").strip()
@@ -1471,17 +1477,28 @@ class TaskRunner:
                         reject_price(note)
                         self.emit(f"  {note}", "warn")
                         return
-                    cheapest = min(priced, key=lambda s: s["monthly"])
+                    cheapest = min(priced, key=lambda s: s["payable_monthly"])
                     note = (f"已报价套间均不在预算内：最低月租为 {cheapest['name']} "
-                            f"约 ${cheapest['monthly']:,.2f}/月（要求 ${price_min}–${price_max}/月）")
+                            f"约 ${cheapest['payable_monthly']:,.2f}/月（要求 ${price_min}–${price_max}/月，含已披露费用）")
                     complete = len(priced) + excluded == len(spaces)
                     if not complete:
                         note += "，其余套间报价不完整，待核查"
-                    reject_price(note, [s["monthly"] for s in priced] if complete else [])
+                    reject_price(note, [s["payable_monthly"] for s in priced] if complete else [])
                     self.emit(f"  {note}", "warn")
                     return
                 # 预算内取「面积最大」的那间（同样合规，空间更实用）
                 monthly, sp = max(fitted, key=lambda x: int(x[1]["size"]))
+                from .listing_quality import selected_range_building
+                selected_street = selected_range_building(addr, sp)
+                if selected_street:
+                    if (store.is_known_address(selected_street) or store.is_failed_address(selected_street)[0]
+                            or store.has_record_for_address(selected_street, exclude_id=record_id)):
+                        reject_price("所选具体门牌已有记录或已收录，需核对重复挂牌", price="")
+                        return
+                    addr = cand["address"] = selected_street
+                    cand["shared_gallery"] = True
+                    store.update_record(record_id, address=addr)
+                    self.emit(f"  套间原文确认区间内门牌：{addr}")
                 street = sp.get("building_address")
                 if cand.get("is_campus") and street:
                     cand["building_source"] = sp.get("building_source") or cand.get("listing_url")
@@ -1549,8 +1566,13 @@ class TaskRunner:
             if not evidence.terms.get("base_monthly") or not evidence.terms.get("area_sf"):
                 reject_price("月租或对应面积缺少可核实依据，待核查")
                 return
-            if (evidence.terms.get("known_monthly") or 0) > price_max:
-                evidence.terms["issues"].append("基础月租在预算内，但加上已知月费后超过预算上限")
+            payable = max(evidence.terms.get("known_monthly") or 0,
+                          evidence.terms.get("quoted_total_monthly") or 0,
+                          evidence.terms.get("base_monthly") or 0)
+            if payable > price_max:
+                known = payable
+                reject_price(f"计入已披露附加费用后月费 {known:,.2f} 美元超过预算 {price_max:,.2f} 美元", [known])
+                return
             if evidence.unit:
                 # 提前并行抓详情，同轮卡片尚未收齐时不能跳过跨站冲突检查。
                 if round_ready is not None and not round_ready.is_set():
@@ -1709,7 +1731,10 @@ class TaskRunner:
                     return
                 if not suite_pass:
                     note = "无法验证挂牌套间，不能用同楼其他房号代替，本轮跳过"
-                    store.update_record(record_id, conclusion="不通过", notes=note,
+                    evidence.address_status = "挂牌套间未核实"
+                    store.update_record(record_id, conclusion="待核查", notes=note,
+                                        step2="warn：楼栋验证不能确认挂牌套间，待核查",
+                                        quality=evidence.snapshot(),
                                         screenshots=[s for s in shots if s])
                     return
                 addr = suite_pass
@@ -1757,13 +1782,14 @@ class TaskRunner:
             if self.stopped:
                 return
             self.current_step = "步骤3/4 街景AI对比 + 查重（并行）"
-            self.emit("步骤3/4 并行：Google Maps 街景+AI 与 OpenCorporates 查重同时进行...")
+            self.emit("步骤3/4：Google Maps 外观基本对应及楼下铺面核查；同址注册公司数量须不超过5家")
             # 街景丢给常驻辅助线程（独立 Chrome/配置目录），本线程同时跑查重
             job = browser.submit(lambda: streetview.check_street_view(
                 check_addr, "" if c_source == "loopnet" else photo_listing,
                 tag=f"r{record_id}", photos=photos, require_original=c_source != "cbre",
                 shared_gallery=shared_gallery, check_business=True,
-                business_search=self.params.get("business_search")))
+                business_search=self.params.get("business_search"),
+                office_verified=business_check.office_listing_verified(evidence.snapshot())))
             try:
                 r4 = opencorporates.check_duplicates(check_addr, tag=f"r{record_id}")
             except Exception as e:
@@ -1824,7 +1850,7 @@ class TaskRunner:
                 self.emit(note, "warn")
                 return
             if r3["status"] != "pass":
-                reason = "街景AI已完成但证据不足，待人工复核（未发现明确建筑矛盾）"
+                reason = "街景AI证据不足，待人工复核：" + str(r3.get("message") or "未提供具体原因")[:240]
                 store.update_record(record_id, conclusion="待人工", notes=reason)
                 self.emit("步骤3 AI 证据不足，转待人工", "warn")
                 return
@@ -1841,11 +1867,14 @@ class TaskRunner:
                 evidence.collect_phone(self._broker_cache, lambda: self.stopped, allow_paid=True)
                 store.update_record(record_id, phone=cand.get("phone", ""), quality=evidence.snapshot())
             # 四步全过 → 通过并写入收录表（供后续查重）
-            store.update_record(record_id, conclusion="通过")
-            store.import_known_addresses([addr], source="auto")
+            store.finalize_automatic_pass(record_id, addr)
             # 达到目标数会取消联网，须在计数前完成最后一条的邮箱补全。
             if not self.stopped and email_enrich.is_missing(cand.get("email")) and cand.get("agent"):
                 email_enrich.after_pass(record_id, self._broker_cache, self.emit, lambda: self.stopped)
+            final_record = store.get_record(record_id)
+            if not final_record or final_record["conclusion"] != "通过":
+                self.emit("该房源已被人工调整结论，不计入本轮自动通过数")
+                return
             with approved_lock:
                 approved += 1
             with self._stats_lock:
@@ -1978,9 +2007,13 @@ class TaskRunner:
                                             started_at=time.time(), last="接收候选", level="info")
                     _dbg(f"worker {wid} got: {cand.get('address', '?')[:50]}")
                     try:
-                        _process_one(cand, wid)
+                        with store.automatic_record_updates():
+                            _process_one(cand, wid)
                         _dbg(f"worker {wid} done: {cand.get('address', '?')[:50]}")
-                    except Exception:
+                    except store.ManualReviewPreserved:
+                        self.emit("该房源已人工复核，保留人工结论并继续处理其他候选")
+                        inflight.pop(wid, None)
+                    except Exception as exc:
                         _dbg(f"worker {wid} EXC: {traceback.format_exc(limit=8)}")
                         _incomplete("候选处理", f"{feed_of(cand.get('source') or source)[1]} 处理异常，待重试")
                         err = traceback.format_exc(limit=6)
@@ -1988,7 +2021,7 @@ class TaskRunner:
                         rec = inflight.pop(wid, None)
                         if rec:
                             try:
-                                store.flush_running_records(rec, f"处理异常：{err[:120]}")
+                                store.flush_running_records(rec, f"处理异常：{type(exc).__name__}，读取或核查未完成，待重试。详见任务日志")
                             except Exception:
                                 pass
                     else:
@@ -2157,7 +2190,8 @@ def recheck_steps_34(record_id: int) -> dict:
             job = browser.submit(lambda: streetview.check_street_view(
                 addr, url, tag=tag, photos=photos, require_original=rec.get("source") != "cbre",
                 shared_gallery=bool(quality.get("shared_gallery") or quality.get("building_source")),
-                check_business=True))
+                check_business=True, office_verified=(not quality.get("conflicts")
+                    and business_check.office_listing_verified(quality.get("terms")))))
             try:
                 r4 = opencorporates.check_duplicates(addr, tag=tag)
             except Exception as e:
@@ -2206,13 +2240,15 @@ def recheck_steps_34(record_id: int) -> dict:
             # 异步期间若人工已修改结论，则不覆盖。
             current = store.get_record(record_id)
             if current and current == rec:
-                store.update_record(record_id, **updates)
+                saved = store.update_record(record_id, expected_record=rec, **updates)
+                if saved is False:
+                    return
                 if updates.get("conclusion", rec["conclusion"]) == "通过" and r3["status"] == "pass" and r4["status"] == "pass":
                     email_enrich.after_pass(record_id)
         except Exception:
             traceback.print_exc()
             if store.get_record(record_id) == rec:
-                store.update_record(record_id, conclusion="待重试", reviewed=1,
+                store.update_record(record_id, expected_record=rec, conclusion="待重试", reviewed=1,
                                     price_check={"manual": True, "retry34": True},
                                     notes="补充核查异常，请重试步骤3/4")
         finally:

@@ -569,7 +569,7 @@ def grab_streetview_as_photo(address: str, tag: str) -> list:
 def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
                       photos: list = None, *, require_original: bool = False,
                       shared_gallery: bool = False, check_business: bool = False,
-                      business_search=None) -> dict:
+                      business_search=None, office_verified: bool = False) -> dict:
     """网络重读只包裹图片采集，避免重复提交后续 AI 对比。"""
     street_shots = read_with_recovery(lambda: _read_maps(address, tag, photos))
     if isinstance(street_shots, dict):
@@ -589,7 +589,7 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
     result = {}
     picked = []
     try:
-        if not photos and (require_original or check_business):
+        if not photos and (require_original or check_business) and not office_verified:
             status, msg = "suspect", "无可核实的挂牌原图，不能确认同楼，街景仅供人工复核"
         elif not photos:
             picked = deepseek_client.pick_best_streetviews(
@@ -597,6 +597,14 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
             status = "pass" if picked else "suspect"
             msg = ("无房源原图，仅筛选目标街景，未做同楼比对" if picked else
                    result.get("review_note") or "识图已完成，未选出可信的目标建筑外观，需人工复核")
+            if check_business:
+                number = re.match(r"^\s*(\d+)\s", address)
+                visible = str(result.get("visible_number") or "").strip()
+                if not number or visible != number[1]:
+                    picked = []
+                    status, msg = "suspect", "缺少挂牌外观图，街景未核实目标门牌，需补证"
+                result.update(conclusion="pass" if status == "pass" else "suspect",
+                              valid_views=picked, best_view=picked[0] if picked else 0)
         else:
             result = deepseek_client.compare_images(
                 street_shots, photos[:3], address=address, shared_gallery=shared_gallery)
@@ -609,8 +617,23 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
             for key, label in (("matched_features", "吻合"), ("key_differences", "差异")):
                 if result.get(key):
                     msg += f" | {label}: {'; '.join(result[key])[:120]}"
+            # 室内挂牌图不能比对外墙。已有独立办公用途证据时，可用街景清晰门牌补证。
+            if (status == "suspect" and office_verified and not result.get("source_exteriors")
+                    and not deepseek_client._number_conflict(address, result)
+                    and not result.get("source_numbers")):
+                alternate = {}
+                views = deepseek_client.pick_best_streetviews(
+                    street_shots, limit=len(street_shots), address=address, details=alternate)
+                number = re.match(r"^\s*(\d+)\s", address)
+                if views and number and str(alternate.get("visible_number") or "").strip() == number[1]:
+                    result = dict(alternate, conclusion="pass", valid_views=views,
+                                  best_view=views[0], verification_method="visible_address")
+                    picked, status = views, "pass"
+                    msg = "挂牌用途为独立办公室，街景清晰门牌与已验证地址对应"
     except Exception as exc:
         status, msg = "suspect", f"DeepSeek 对比调用失败: {exc}"
+    # 展示去重不能删除已核实同楼的其他角度中的经营冲突。
+    matched_views = list(picked) if status == "pass" else []
     selected, review = _select_views(street_shots, picked if status == "pass" else [])
     if photos and status == "pass":
         indices = {Path(p).name.replace("_maps_review_", "_photo_sv_ok_", 1): i
@@ -623,10 +646,11 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
         if photos:
             result.update(conclusion="suspect", reason=msg)
     business = None
-    if check_business and not photos:
+    if check_business and not photos and status != "pass":
         business = {"status": "suspect", "reason": "缺少挂牌原图，不能确认同楼经营状态"}
     elif check_business and status == "pass":
-        business = business_check.assess(address, result, search_enabled=business_search)
+        business = business_check.assess(address, result, search_enabled=business_search,
+                                        office_verified=office_verified, matched_views=matched_views)
     if business:
         status = business["status"]
         msg = f"经营核查 {business['reason']} | {msg}"

@@ -179,11 +179,11 @@ class _Runtime:
         if emit:
             emit(log, "info" if route else "warn")
 
-    def wait(self, timeout=None):
+    def wait(self, timeout=None, stop_event=None):
         deadline = time.monotonic() + (NETWORK_WAIT_SECONDS if timeout is None else max(0, timeout))
         with self.cv:
             while True:
-                if self.cancel is not None and self.cancel():
+                if (stop_event is not None and stop_event.is_set()) or (self.cancel is not None and self.cancel()):
                     return False
                 state = self.info["state"]
                 if state == "ready":
@@ -216,14 +216,17 @@ def request_recheck():
         _runtime.start_check()
 
 
-def check_once():
+def check_once(*, reuse_ready=False, timeout=None, stop_event=None):
     """独立工具在没有主任务时主动检测一次，不进入自动重试循环。"""
     with _runtime.cv:
-        if _runtime.cancel is None:
+        state = _runtime.info["state"]
+        if _runtime.cancel is None and not (reuse_ready and state == "ready"):
             _runtime.start_check()
-        else:
-            return _runtime.info["state"] == "ready"
-    return wait_ready()
+        elif _runtime.cancel is not None and timeout is None:
+            return state == "ready"
+    if stop_event is not None:
+        return _runtime.wait(timeout=timeout, stop_event=stop_event)
+    return wait_ready(timeout=timeout)
 
 
 def wait_ready(timeout=None):

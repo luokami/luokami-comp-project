@@ -148,6 +148,9 @@ class SixSitePhotos(unittest.TestCase):
 
 
 class BuildingEvidence(unittest.TestCase):
+    def test_basic_correspondence_does_not_require_two_features(self):
+        self.assertEqual(self.answer(matched_features=["窗带"])["conclusion"], "pass")
+
     def answer(self, *, shared=False, **overrides):
         data = dict(conclusion="pass", visible_number="123", source_exteriors=[1],
                     source_checks=[dict(photo=1, scene="facade", subject="三层玻璃楼")],
@@ -168,8 +171,7 @@ class BuildingEvidence(unittest.TestCase):
     def test_incomplete_or_conflicting_original(self):
         for patch_data in (dict(source_exteriors=[]), dict(source_exteriors=[2]),
                            dict(source_checks=None), dict(source_numbers=[124]),
-                           dict(visible_number=999), dict(matched_features=["窗带", " 窗带 "]),
-                           dict(matched_features=["白墙", "屋顶轮廓与入口位置", "建筑整体形态", "周边绿化"]),
+                           dict(visible_number=999), dict(matched_features=[]),
                            dict(source_checks=[dict(photo=1, scene="context", subject="招牌后方邻店")])):
             with self.subTest(data=patch_data):
                 self.assertEqual(self.answer(**patch_data)["conclusion"], "suspect")

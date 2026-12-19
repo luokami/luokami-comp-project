@@ -14,7 +14,39 @@ from .terms_quality import assess_terms
 def standard_matches(requested, returned, expected_unit=""):
     """Smarty 用 City ST ZIP，挂牌通常用 City, ST ZIP。二者按同一格式比较。"""
     unit = (expected_unit or addrutil.unit_key(requested)).casefold()
-    return unit == addrutil.unit_key(returned) and addrutil.same_building(requested, returned)
+    if unit != addrutil.unit_key(returned):
+        return False
+    if addrutil.same_building(requested, returned):
+        return True
+    # 仅用于 USPS 返回值。邮政城市名可与挂牌不同，但完整街址、州、
+    # 双方明确提供的五位邮编及套间必须完全吻合，不能用于跨来源匹配。
+    left, right = addrutil.listing_parts(requested), addrutil.listing_parts(returned)
+    return bool(left and right and left[0] == right[0] and left[2] == right[2]
+                and left[3] and left[3] == right[3])
+
+
+def selected_range_building(address, space):
+    """区间挂牌只能采用套间原文明确写出的端点门牌。"""
+    parts = addrutil.listing_parts(address)
+    if not parts or not re.fullmatch(r"\d+-\d+", parts[0][0]):
+        return ""
+    location = addrutil.CITY_STATE_ZIP.search(address)
+    tail = address[location.start():]
+    for number in parts[0][0].split("-"):
+        concrete = re.sub(r"^\d+-\d+", number, address)
+        expected = addrutil.listing_parts(concrete)
+        # 用规范化完整街址核对原文，忽略后续独立的套间描述。
+        name = str(space.get("name") or "")
+        tokens = name.split()
+        for end in range(2, len(tokens) + 1):
+            remaining = " ".join(tokens[end:]).strip()
+            if remaining and not re.fullmatch(
+                    r"(?i)(?:(?:available\s+)?space\s+\d+|(?:suite|ste\.?|unit)\s*#?[\w-]+)", remaining):
+                continue
+            proposed = " ".join(tokens[:end]) + tail
+            if addrutil.listing_parts(proposed) == expected:
+                return concrete
+    return ""
 
 
 def space_unit(space):
@@ -348,6 +380,7 @@ class Evidence:
             channels.append("有联系方式被隐藏")
         lease = t or lease_fields(c)
         return dict(checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                    admission_policy="simple-office-v1",
                     contact_channels=channels, broker_context=self.broker_context,
                     smarty_checks=self.smarty_checks, business=self.business,
                     spaces_total=c.get("spaces_total"),

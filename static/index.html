@@ -286,7 +286,9 @@
   #mailPath footer div { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:4px 0 8px; }
   #mailPath [hidden] { display:none; }
   #mailPath button:disabled { opacity:.55; cursor:not-allowed; }
-  #mailProgress { color:var(--brand-dark); font-weight:600; overflow-wrap:anywhere; }
+  #mailProgress, #mailActivityText { white-space:pre-line; overflow-wrap:anywhere; }
+  #mailProgress { color:var(--brand-dark); font-weight:600; }
+  #mailBatchMeter { width:100%; height:7px; accent-color:var(--brand); }
   @media(max-width:640px) {
     .mail-entry span { display:none; }
     #mailPath header, #mailDetail { padding:14px; }
@@ -369,7 +371,7 @@
       </div>
       <div style="margin-top:12px;font-size:13px">
         <label><input type="checkbox" id="businessSearch"> 用 Serper 复核同址商户（额外消耗额度）</label>
-        <div class="steps">默认核对挂牌照片和街景。勾选后，对视觉判定为纯办公的候选加查一次，同楼有经营线索或检索失败时留待核查。</div>
+        <div class="steps">核对独立办公室、真实地址、预算及街景基本对应。明确发现楼下营业铺面则排除；勾选后额外查询的同址经营线索仅作提示。</div>
       </div>
       <div class="field" style="margin-top:16px">
         <label>手动房源链接（可选，一行一个；LoopNet / Crexi 详情页链接均可，反爬时兜底）</label>
@@ -388,7 +390,7 @@
         <button class="btn red" id="stopBtn" style="display:none">终止任务</button>
         <span class="hint" id="taskMeta"></span>
       </div>
-      <p class="note">流程全自动执行：收录表查重 → 步骤1（LoopNet 或 Crexi）→ Smarty 双绿 → 街景AI对比 → OpenCorporates ≤5；不确定项自动保守淘汰，无需人工介入。<br>
+      <p class="note">通过条件：挂牌为独立办公室且无明显商铺特征、地址真实、月费不超预算、Google Maps 基本对应。明确楼下有营业铺面则排除。同址注册公司数量须≤5；邮政投递标记仅作提示；缺证据或网络故障继续补查。<br>
         Crexi 未登录时详情页电话/邮箱被打码，这两项会留空（价格/面积/套间/经纪公司照常抓取），需要联系方式时用 LoopNet 跑或人工补。</p>
 
       <!-- 任务进度总览：时间 + 通过数 + 预计剩余 -->
@@ -535,6 +537,7 @@
     <div id="mailDetail" tabindex="0" aria-live="polite"></div>
     <footer>
       <p id="mailProgress" role="status"></p>
+      <progress id="mailBatchMeter" aria-label="邮箱补查进度" hidden></progress>
       <div>
         <button type="button" class="btn sm" id="mailRun">补查缺失邮箱</button>
         <button type="button" class="btn sm red" id="mailStop" hidden>停止后续</button>
@@ -1789,10 +1792,32 @@ function mailMessage(text) {
   $("#mailProgress").textContent = text;
   $("#mailActivityText").textContent = text;
   $("#mailActivity").hidden = !text;
-  $("#mailMeter").hidden = !mailJob?.running;
-  $("#mailMeter").style.display = mailJob?.running ? "block" : "none";
-  $("#mailMeter").max = mailJob?.total || 1;
-  $("#mailMeter").value = mailJob?.completed || 0;
+  for (const meter of [$("#mailMeter"), $("#mailBatchMeter")]) {
+    meter.hidden = !mailJob?.running;
+    meter.style.display = mailJob?.running ? "block" : "none";
+    meter.max = mailJob?.total || 1;
+    meter.value = mailJob?.completed || 0;
+  }
+}
+function mailJobSummary(job) {
+  if (!job.job_id) return "";
+  const record = id => {
+    const seq = mailRows.get(String(id))?.seq;
+    return seq ? "#" + seq : "数据库 ID " + id;
+  };
+  const state = job.running ? (job.stopping ? "正在停止" : "后台补查中") :
+    job.error ? "补查中断" : job.stopped ? "已停止" : "补查结束";
+  const remaining = job.total - job.completed;
+  const lines = [state + " · 已处理 " + job.completed + "/" + job.total +
+    (remaining ? " · 未完成 " + remaining : "")];
+  if (job.running && job.current_id) lines.push("当前 " + record(job.current_id) + " · " + job.stage);
+  if (job.network && (job.running || job.error)) lines.push("网络 · " + job.network);
+  const counts = Object.entries(job.counts || {}).filter(([key]) => !["hit","phone_only"].includes(key));
+  lines.push(["补齐邮箱 " + job.hits, "仅补电话 " + job.phones,
+    ...counts.map(([key, n]) => mailLabel(key, true) + " " + n)].join(" · "));
+  if (job.last_id) lines.push("最近完成 " + record(job.last_id) + " · " + mailLabel(job.last_status, true));
+  if (job.error) lines.push((job.interrupted_id ? "中断于 " + record(job.interrupted_id) + " · " : "") + job.error);
+  return lines.join("\n");
 }
 function mailControls(busy) {
   mailBusy = busy;
@@ -1827,11 +1852,7 @@ async function syncMail(action = "status", payload) {
     const refresh = !job.running && (previous?.running || action === "start" ||
       (job.job_id && previous?.job_id !== job.job_id && mailAppliedFilters));
     mailControls(job.running || !!refresh);
-    const state = job.stopping && job.running ? "正在完成当前记录" :
-      job.running ? "后台补查中" : job.error ? "补查中断" : job.stopped ? "已停止" : "补查结束";
-    const progress = job.job_id ? state + " · " + job.completed + "/" + job.total +
-      " · 补齐邮箱 " + job.hits + " · 仅补电话 " + job.phones +
-      (job.failed ? " · 异常或变更 " + job.failed : "") + (job.error ? " · " + job.error : "") : "";
+    const progress = mailJobSummary(job);
     mailMessage(progress + (job.running ? " · 可关闭弹窗或刷新页面" : ""));
     if (refresh) {
       try { await loadRecords(false, controller.signal); }
@@ -2022,7 +2043,7 @@ async function loadRecords(reset = true, signal = undefined) {
         ${[["步骤1",r.step1],["步骤2",r.step2],["步骤3",r.step3],["步骤4",r.step4]].filter(x => x[1]).map(x => `<details><summary>${x[0]}</summary><div>${esc(x[1])}</div></details>`).join("")}
       </td>
       <td><span class="${badge}">${esc(r.conclusion)}</span>${r.reviewed ? `<div class="review-tag">已人工复核</div>` : ""}${r.notes ? `<details class="record-details"><summary>查看备注</summary><div>${esc(r.notes)}</div></details>` : ""}</td>
-      <td>${shots}<button class="btn sm gray" style="margin-top:5px" onclick="openReview(${r.id})">查看对比图片</button>${r.conclusion === "待人工" ? `<button class="btn sm" style="margin-top:5px" onclick="openReview(${r.id})">人工复核</button>` : ""}${(r.conclusion === "通过" && !(r.step3 && r.step4)) || r.retry34 ? `<button class="btn sm" style="margin-top:5px" onclick="startRecheck34(${r.id})">进入步骤3/4</button>` : ""}</td>
+      <td>${shots}<button class="btn sm gray" style="margin-top:5px" onclick="openReview(${r.id})">查看图片与人工复核</button>${(r.conclusion === "通过" && !(r.step3 && r.step4)) || r.retry34 ? `<button class="btn sm" style="margin-top:5px" onclick="startRecheck34(${r.id})">补充街景核查</button>` : ""}</td>
       <td style="white-space:nowrap">
         <button class="btn sm gray" onclick="exportOne(${r.id})">导出</button>
         <button class="btn sm gray" style="margin-top:4px" onclick="openRecModal(${r.id})">编辑</button>
@@ -2135,6 +2156,7 @@ window.openReview = async id => {
   reviewingRecord = r;
   $("#reviewTitle").textContent = `人工复核 #${r.id}：${r.address || ""}`;
   $("#reviewSummary").innerHTML = `来源：${esc(r.source || "—")}　价格：${esc(r.price || "—")}　面积：${esc(r.area || "—")}<br>`
+    + (r.conclusion === "核查中" ? "<b>此条正在自动核查。保存后以人工结论为准，其他房源继续采集。</b><br>" : "")
     + `步骤3：${esc(r.step3 || "")}<br>备注：${esc(r.notes || "—")}`;
   const pics = [...new Set((r.screenshots || []).filter(Boolean))];
   const views = r.street_views || {};
@@ -2159,57 +2181,38 @@ window.openReview = async id => {
 $("#reviewClose").onclick = () => { $("#reviewModal").style.display = "none"; reviewingRecord = null; };
 $("#reviewModal").addEventListener("click", e => { if (e.target.id === "reviewModal") $("#reviewClose").click(); });
 async function decideReview(conclusion) {
-  if (!reviewingRecord) return;
+  const rec = reviewingRecord;
+  if (!rec) return;
   const label = conclusion === "通过" ? "通过" : conclusion === "不通过" ? "不通过" : "待人工";
   if (label !== "待人工" && !confirm(`确认将该地址标记为“${label}”？`)) return;
-  // 只有“通过”会触发后续步骤；主任务进行时禁止通过。
-  // “不通过”只是结束当前房源，不占用后续核查资源，允许随时执行。
-  if (label === "通过") {
-    try {
-      const st = await (await fetch("/api/status")).json();
-      if (st.task_running) return alert("主核查任务正在进行中，暂不允许判定通过，请等任务结束");
-      if (st.recheck_running) return alert("已有补充核查在进行，请稍候再判定通过");
-    } catch {}
-  }
-  const rec = reviewingRecord;
   if (!await saveStreetViews(rec) || rec !== reviewingRecord) return;
-  const old = rec.notes || "";
-  const note = label === "通过" ? "人工复核通过：综合建筑轮廓/设计语言/物理框架判断"
-             : label === "不通过" ? "人工复核不通过：确认不是同一建筑"
-             : old;
   const resp = await fetch(`/api/records/${rec.id}`, {method: "PUT",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({conclusion: label, reviewed: label === "待人工" ? 0 : 1, notes: note})});
+    body: JSON.stringify({conclusion: label, reviewed: 1, manual_review: true,
+      expected_created_at: rec.created_at, expected_listing_url: rec.listing_url, expected_address: rec.address,
+      ...(label === "待人工" ? {} : {notes: "人工复核" + label})})});
   if (!resp.ok) return alert((await resp.json()).detail || "保存复核结果失败");
-  $("#reviewClose").click();
+  const saved = await resp.json();
+  if (reviewingRecord === rec) $("#reviewClose").click();
   loadRecords();
-  // 只有人工判定“通过”且用户主动选择时，才补跑步骤3/4。
-  // “不通过”直接结束当前房源，不触发后续步骤，也不与主任务冲突。
-  if (label === "通过" && !(rec.step3 && rec.step4) &&
-      confirm("该记录还没有步骤3/4。现在进入步骤3（街景AI）和步骤4（查重）吗？\n\n选择“取消”可稍后再手动进入。")) {
-    const st = await (await fetch("/api/status")).json().catch(() => ({}));
-    if (st.task_running) {
-      return alert("主核查任务正在推进，暂时不能进入步骤3/4。你已判定通过，任务结束后可在记录中再次打开并手动补充核查。");
-    }
-    const rr = await fetch(`/api/records/${rec.id}/recheck34`, {method: "POST"});
-    if (rr.ok) {
-      pollRecheck(rec.id);
-    } else {
-      const e = await rr.json().catch(() => ({}));
-      alert(e.detail || "补充核查未能开始");
-    }
+  loadReviewQueue();
+  const needsCheck = label === "通过" && !(rec.step3 && rec.step4);
+  if (saved.task_running || saved.recheck_running) {
+    return alert("已保存人工结论“" + label + "”。" +
+      (needsCheck ? "任务结束后可在核查记录里补充街景核查。" : ""));
   }
+  if (needsCheck) await startRecheck34(rec.id);
 }
 async function startRecheck34(id) {
   const st = await (await fetch("/api/status")).json().catch(() => ({}));
-  if (st.task_running) return alert("主核查任务正在推进，暂时不能进入步骤3/4");
-  if (!confirm("确认现在进入步骤3（街景AI）和步骤4（查重）吗？")) return;
+  if (st.task_running || st.recheck_running) return alert("请等当前任务结束后再补充街景核查。");
+  if (!confirm("确认现在补充街景核查吗？")) return;
   const rr = await fetch(`/api/records/${id}/recheck34`, {method: "POST"});
   if (rr.ok) pollRecheck(id);
   else alert((await rr.json().catch(() => ({}))).detail || "补充核查未能开始");
 }
 async function pollRecheck(id) {
-  alert("已开始补充核查步骤3（街景AI对比）和步骤4（查重），完成后会弹窗提示，期间请勿开始新任务。");
+  alert("已开始补充街景核查，完成后会弹窗提示。");
   const timer = setInterval(async () => {
     let st;
     try { st = await (await fetch("/api/status")).json(); } catch { return; }
