@@ -92,7 +92,7 @@ _PAGES_JS = r"""
 _DETAIL_JS = r"""
 () => {
     const txt = e => e ? (e.innerText || "").trim() : "";
-    const out = {h1: "", price: "", building: "", brokers: [], brokerage: "", spaces: []};
+    const out = {h1: "", price: "", brokers: [], brokerage: "", spaces: []};
     out.text = (document.body.innerText || "").split(/\nSimilar Properties\s*\n/i)[0].slice(0, 60000);
     out.contact_form = [...document.querySelectorAll("form")].some(form =>
         form.getClientRects().length && form.querySelector("input[type=email]") &&
@@ -100,16 +100,16 @@ _DETAIL_JS = r"""
     out.h1 = txt(document.querySelector("h1"));
     const pp = document.querySelector("[data-cy=primary-price]");
     if (pp) out.price = (pp.innerText || "").split("\n")[0].trim();
-    // 建筑信息：label/value 成对出现；面积取 "Total Building SqFt"
-    for (const l of document.querySelectorAll("[data-cy=property-detail-summary] [data-cy=label]")) {
-        const label = (l.innerText || "").trim();
-        if (!/total building|building sqft|total building sqft/i.test(label)) continue;
-        let row = l.parentElement;
-        for (let i = 0; i < 3 && row; i++) {
-            const v = row.querySelector("[data-cy=value]");
-            if (v) { out.building = (v.innerText || "").trim(); break; }
-            row = row.parentElement;
-        }
+    // 保留同一行唯一配对的标签和值。上层容器还可能有套间数量、楼层数等其它字段。
+    const labels = document.querySelectorAll("[data-cy=property-detail-summary] [data-cy=label]");
+    if (labels.length) out.building_rows = [];
+    for (const label of labels) {
+        if (!/\bbuilding\b/i.test(txt(label))) continue;
+        const row = label.parentElement;
+        const values = row.querySelectorAll("[data-cy=value]");
+        if (row.querySelectorAll("[data-cy=label]").length === 1 && values.length === 1) {
+            out.building_rows.push([txt(label), txt(values[0])]);
+        } else out.building_rows.push([txt(label), null]);
     }
     // 只取同一名经纪人的可见链接。全页检索会混入页脚客服或另一位经纪人。
     const nameSelector = "[data-cy=broker-name-link]";
@@ -602,6 +602,42 @@ def _text_brokers(section: str) -> list:
     return result
 
 
+_SF_UNIT = r"(?:sq\.?\s*ft\.?|sf|square\s+feet)"
+_BUILDING_LABEL = rf"(?:total\s+)?building\s+(?:{_SF_UNIT}|(?:area|size)(?:\s*\({_SF_UNIT}\))?)"
+
+
+def _building_value(label, value):
+    """数值和标签至少有一处明确平方英尺，数量、英亩和其它单位均不能代入。"""
+    label = str(label).strip().rstrip(":").strip()
+    if not re.fullmatch(_BUILDING_LABEL, label, re.I):
+        return None
+    match = re.fullmatch(rf"({_AMOUNT})\s*({_SF_UNIT})?", str(value).strip(), re.I)
+    if not match or not (match[2] or re.search(rf"{_SF_UNIT}\)?$", label, re.I)):
+        return None
+    amount = _num(match[1])
+    return int(amount) if amount and amount.is_integer() else None
+
+
+def _detail_building(info, lines):
+    # 结构化面积标签配对失败时，禁止从扁平正文跨行补值；其它字段不影响正文读取。
+    rows = list(info.get("building_rows") or [])
+    unpaired = {str(label).strip().rstrip(":").casefold() for label, raw in rows if not raw}
+    if "building_rows" not in info:
+        rows.append(("Building Area", info.get("building")))  # 旧数据须自带 SF 单位。
+    for i, line in enumerate(lines):
+        match = re.fullmatch(rf"({_BUILDING_LABEL})(?:(?:\s*:\s*|\s+)(.*))?", line, re.I)
+        if match and match[1].casefold() not in unpaired:
+            rows.append((match[1], match[2] or (lines[i + 1] if i + 1 < len(lines) else "")))
+    return _building_values(rows)
+
+
+def _building_values(rows):
+    values = {value for label, raw in rows if (value := _building_value(label, raw))}
+    if len(values) > 1:
+        return None, "整栋面积字段不一致：" + " / ".join(f"{v:,} SF" for v in sorted(values))
+    return next(iter(values), None), ""
+
+
 def _building_check(space, building):
     if building:
         space["building_sf"] = building
@@ -622,9 +658,7 @@ def parse_detail_text(text: str, url: str, *, dom=None) -> dict:
     header, _, details = body.partition("Building Details")
     summary, _, units = details.partition("\nSpaces\n")
     summary_lines = [s.strip() for s in summary.splitlines() if s.strip()]
-    building_text = info.get("building") or _labeled_text(summary_lines, r"total building sqft\b")
-    building = _num(re.sub(r"\s*(?:sq\.?\s*ft|sf)$", "", str(building_text or ""), flags=re.I))
-    building = int(building) if building and building.is_integer() else None
+    building, building_conflict = _detail_building(info, summary_lines)
     use_type = _visible(_labeled_text(summary_lines, r"property type\b"))
     available = _availability(summary)
     raw_rows = info.get("spaces") or []
@@ -637,6 +671,9 @@ def parse_detail_text(text: str, url: str, *, dom=None) -> dict:
     spaces = _spaces_from_rows(selected_rows)
     for space in spaces:
         _building_check(space, building)
+        if building_conflict:
+            space.setdefault("term_conflicts", []).append(building_conflict)
+            space["price_uncertain"] = True
         space["use_type"] = space.get("use_type") or use_type
         space["available_date"] = space.get("available_date") or available
     if len(spaces) == len(selected_rows) == 1:
@@ -691,7 +728,8 @@ def parse_detail_text(text: str, url: str, *, dom=None) -> dict:
         "price_uncertain": not quote or bool(quote[2]) or not _num(quote[1])
                            or bool(spaces and all(not s["size"] for s in spaces)),
         "undisclosed": "undisclosed" in price.lower(), "listing_url": url, "spaces": spaces,
-        "term_conflicts": spaces[0].get("term_conflicts", []) if len(spaces) == 1 else [],
+        "term_conflicts": spaces[0].get("term_conflicts", []) if len(spaces) == 1 else (
+            [building_conflict] if building_conflict else []),
     }
 
 
@@ -866,7 +904,7 @@ def _api_page():
 def _item_spaces(item: dict) -> list:
     """将接口 leaseDetails 中每条可用面积与该套间自己的报价配对。"""
     out = []
-    building, use_type, available = _api_metadata(item)
+    building, use_type, available, building_conflict = _api_metadata(item)
     for i, d in enumerate(item.get("leaseDetails") or [], 1):
         if not isinstance(d, dict):
             continue
@@ -875,13 +913,18 @@ def _item_spaces(item: dict) -> list:
         lr = d.get("leaseRate") if isinstance(d.get("leaseRate"), dict) else {}
         # 只核对本套间，不能拿楼盘总占地面积覆盖其中的办公室。
         acres = _single_value(d, "rentableAcres")
-        unit = str(d.get("areaUnit") or d.get("sizeUnit") or "").strip()
+        units = [str(d[k]).strip() for k in ("areaUnit", "sizeUnit") if str(d.get(k) or "").strip()]
         if (acres or _num(d.get("rentableAcresMin")) or _num(d.get("rentableAcresMax"))
-                or re.fullmatch(r"acres?|ac\.?", unit, re.I)
-                or ((subtype or use_type).casefold() == "land"
-                    and not re.fullmatch(r"sq\.?\s*ft\.?|sf", unit, re.I))):
+                or (units and all(re.fullmatch(r"acres?|ac\.?", unit, re.I) for unit in units))
+                or ((subtype or use_type).casefold() == "land" and not units)):
             area_raw = f"{acres} Acres" if acres else ""
             out.append(_land_space(name, area_raw, _range_quote(lr)))
+            continue
+        if any(not re.fullmatch(_SF_UNIT, unit, re.I) for unit in units):
+            raw = f"{d.get('rentableSqft') or ''} {' / '.join(units)}".strip()
+            out.append(dict(name=name, size="", area_raw=raw, rate="", raw_price=_range_quote(lr),
+                            monthly=None, price_uncertain=True, use_type=subtype or use_type,
+                            term_conflicts=[f"可租面积单位非平方英尺或存在冲突：{raw}"]))
             continue
         size = _single_value(d, "rentableSqft")
         if not size or not size.is_integer():
@@ -895,19 +938,26 @@ def _item_spaces(item: dict) -> list:
             **_suite_quote(int(size), lr),
         }
         _building_check(space, building)
+        if building_conflict:
+            space.setdefault("term_conflicts", []).append(building_conflict)
+            space.update(monthly=None, price_uncertain=True)
         _check_offer(space)
         out.append(space)
     return out
 
 
 def _api_metadata(item):
-    building = _num(item.get("totalBuildingSqft") or item.get("buildingSqft"))
+    units = [str(item.get(k) or "").strip() for k in ("buildingAreaUnit", "buildingSizeUnit")]
+    building, conflict = None, ""
+    if all(not unit or re.fullmatch(_SF_UNIT, unit, re.I) for unit in units):
+        building, conflict = _building_values(
+            ("Building SqFt", item.get(k)) for k in ("totalBuildingSqft", "buildingSqft"))
     use_type = item.get("propertyType") or item.get("propertyTypes")
     if isinstance(use_type, list):
         use_type = ", ".join(v for v in use_type if isinstance(v, str))
-    return (int(building) if building and building.is_integer() else None,
+    return (building,
             _visible(use_type) if isinstance(use_type, str) else "",
-            _visible(item.get("availableOn") or item.get("availableDate")))
+            _visible(item.get("availableOn") or item.get("availableDate")), conflict)
 
 
 def _range_quote(rng: dict) -> str:
@@ -928,7 +978,7 @@ def _candidate_from_item(item: dict) -> dict:
     addrs = item.get("address") or []
     addr = (addrs[0].get("fullAddress") if addrs and isinstance(addrs[0], dict) else "") or ""
     broker = _broker_contact(item.get("brokers"))
-    building, use_type, available = _api_metadata(item)
+    building, use_type, available, building_conflict = _api_metadata(item)
     spaces = _item_spaces(item)
     rng = item.get("leaseRateRange")
     rng = rng if isinstance(rng, dict) else {}
@@ -964,10 +1014,12 @@ def _candidate_from_item(item: dict) -> dict:
         **broker,
         "area": area,
         "building_sf": building, "use_type": use_type, "available_date": available,
-        "term_conflicts": spaces[0].get("term_conflicts", []) if len(spaces) == 1 else [],
+        "term_conflicts": spaces[0].get("term_conflicts", []) if len(spaces) == 1 else (
+            [building_conflict] if building_conflict else []),
         "raw_price": raw,
         "undisclosed": not bool(raw),
-        "price_uncertain": not bool(priced or total_monthly) or bool(spaces and all(not s["size"] for s in spaces)),
+        "price_uncertain": bool(building_conflict) or not bool(priced or total_monthly)
+                           or bool(spaces and all(not s["size"] for s in spaces)),
         "listing_url": url,
         "spaces": spaces,
     }

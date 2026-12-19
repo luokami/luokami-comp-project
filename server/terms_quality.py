@@ -57,8 +57,17 @@ def monthly_price(price_text: str, area: str = "") -> float | None:
     return amount if math.isfinite(amount) and amount > 0 else None
 
 
+_FEE_UNIT = re.compile(
+    rf"^\s*\(\s*Per\s+{AREA_UNIT}\s*/\s*(MO|YR)\s*\)\s*", re.I)
+
+
 def is_fee_label(text: str) -> bool:
-    return bool(_FEE.fullmatch(text.strip(" :|\t")))
+    text = text.strip(" :|\t")
+    label = _FEE.match(text)
+    if not label:
+        return False
+    rest = text[label.end():]
+    return not rest or bool(_FEE_UNIT.fullmatch(rest))
 
 
 def rent_part(line: str) -> str:
@@ -82,7 +91,8 @@ def raw_quote(text: str) -> str:
             if value.startswith("$") or re.fullmatch(r"included|not included", value, re.I):
                 keep.append(line + " " + value[:240])
             else:
-                keep.append(line)
+                # 保留未知费用与后续租金之间的边界，重复清洗时不能借用后续金额。
+                keep.append(line + " [未披露金额]")
         elif i and is_fee_label(lines[i - 1]) and line.startswith("$"):
             continue
         elif ("$" in line or _QUALIFIED.fullmatch(line) or _FEE.match(line)
@@ -102,11 +112,19 @@ def _fees(raw: str, size: float | None) -> list:
             kind = label.lastgroup
             # 未标金额的 NNN 租约不代表另收了与基础租金相同的费用。
             value = (part[:label.start()] + " " + part[label.end():]).strip(" :|\t")
+            unit = _FEE_UNIT.match(value) if label.start() == 0 else None
+            if unit:
+                value = value[unit.end():].strip()
             included = bool(re.search(r"\bincluded\b", value, re.I)
                             and not re.search(r"\bnot included\b", value, re.I))
             amount = None
             if label.start() == 0 and kind not in ("parking", "deposit"):
-                amount = monthly_price(value, size)
+                quote = _QUOTE.fullmatch(value)
+                if unit and re.fullmatch(rf"\$\s*{NUMBER}", value):
+                    amount = monthly_price(value + "/SF/" + unit[1], size)
+                elif not unit or (quote and quote[2] and
+                        quote[3].lower().startswith("mo" if unit[1].lower() == "mo" else "y")):
+                    amount = monthly_price(value, size)
             entry = {"kind": kind, "raw": part, "monthly": _money(amount) if amount else None,
                      "included": included}
             if entry not in rows:

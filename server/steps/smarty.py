@@ -65,12 +65,26 @@ def _smarty_client_reset():
     _smarty_route = None
 
 
+class _CurlConnectError(httpx.ConnectError):
+    """消息仅含本地固定分类和进程退出码。"""
+
+
+class _CurlTransferError(httpx.TransportError):
+    """传输状态不明时禁止重放计费请求。"""
+
+
+def _request_error_message(exc):
+    # 外部异常可能附带带密钥的 URL。只允许本模块构造的固定错误描述。
+    detail = str(exc) if isinstance(exc, (_CurlConnectError, _CurlTransferError)) else type(exc).__name__
+    return f"Smarty API 请求异常（{detail}）"
+
+
 def _smarty_query_via_curl(params: dict) -> dict:
     """独立子进程 curl 通道：绕开主进程的 CPU/GIL 竞争。"""
     url = f"{_SMARTY_URL}?{urllib.parse.urlencode(params)}"
     # -q 必须是首个选项：禁读 curlrc，显式覆盖系统代理变量及 NO_PROXY 例外。
     cmd = [_CURL, "-q", "-sS", "--max-time", "30", "--proxy", proxy_runtime.url(), "--noproxy", ""]
-    cmd += ["-w", "\n%{http_code}", url]
+    cmd += ["-w", "\n%{http_code}|%{size_request}|%{time_appconnect}", url]
     kw = {}
     if os.name == "nt":
         # CREATE_NO_WINDOW：避免每个请求闪一个控制台窗口
@@ -81,15 +95,20 @@ def _smarty_query_via_curl(params: dict) -> dict:
         # TimeoutExpired 默认包含完整命令行及密钥，且此时不能确认请求是否已经发送。
         raise httpx.ReadTimeout("Smarty curl 超时") from None
     if proc.returncode in (5, 6, 7):
-        raise httpx.ConnectError(f"Smarty curl 连接失败（{proc.returncode}）")
+        raise _CurlConnectError(f"curl {proc.returncode}，连接失败")
+    body, sep, metrics = (proc.stdout if isinstance(proc.stdout, bytes) else b"").rpartition(b"\n")
+    metrics = metrics.rstrip(b"\r\n")
     if proc.returncode:
-        raise httpx.TransportError(f"Smarty curl 传输失败（{proc.returncode}）")
-    body, _, code_b = (proc.stdout or b"").rpartition(b"\n")
-    code = code_b.decode("ascii", "replace").strip()
-    req = httpx.Request("GET", url)
-    if not code.isdigit() or int(code) == 0:
-        raise httpx.TransportError("Smarty curl 未取得响应码")
+        # 只在明确无 HTTP 响应、未发送请求、TLS 未完成时允许恢复一次。
+        if (proc.returncode == 35 and sep and body in (b"", b"\r")
+                and re.fullmatch(rb"000\|0\|0(?:\.0+)?", metrics)):
+            raise _CurlConnectError("curl 35，TLS 握手失败，请求未发送")
+        raise _CurlTransferError(f"curl {proc.returncode}，传输失败，请求发送状态未确认")
+    code = metrics.partition(b"|")[0].decode("ascii", "replace")
+    if not sep or not re.fullmatch(r"[1-5][0-9]{2}", code):
+        raise _CurlTransferError("curl 未取得有效 HTTP 响应码")
     if code != "200":
+        req = httpx.Request("GET", _SMARTY_URL)
         resp = httpx.Response(int(code), request=req, content=body)
         raise httpx.HTTPStatusError(f"HTTP {code}", request=req, response=resp)
     return (json.loads(body.decode("utf-8", "replace")) or [{}])[0]
@@ -285,7 +304,7 @@ def standardize_address(address: str, tag: str = "smarty") -> dict:
                 "message": f"Smarty API 请求失败（HTTP {e.response.status_code}）"}
     except Exception as e:
         return {"status": "suspect", "standard": "", "cached": False,
-                "message": f"Smarty API 请求异常（{type(e).__name__}）"}
+                "message": _request_error_message(e)}
 
     store.quota_incr()
     if not r:
@@ -371,7 +390,7 @@ def verify_address(address: str, tag: str = "smarty") -> dict:
                 "message": f"Smarty API 请求失败（HTTP {e.response.status_code}）"}
     except Exception as e:
         return {"status": "suspect", "screenshot": "", "standard_address": "",
-                "message": f"Smarty API 请求异常（{type(e).__name__}）"}
+                "message": _request_error_message(e)}
 
     store.quota_incr()
 
