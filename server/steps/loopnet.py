@@ -399,6 +399,7 @@ _BURST = 3            # 连续请求达到该次数后插入一次长冷却
 _COOL = 90.0          # 长冷却时长（秒）
 _STATE = config.DATA_DIR / "loopnet_state.json"
 _throttle_lock = threading.Lock()
+_state_lock = threading.Lock()
 _last_req = {"t": 0.0, "n": 0}
 
 
@@ -422,23 +423,29 @@ def _save_state(d: dict) -> None:
 
 def _throttle() -> None:
     """串行限制请求，记录拒绝次数以延长后续间隔。"""
-    with _throttle_lock:
-        st = _load_state()
+    with browser.cooperative_lock(_throttle_lock, "等待LoopNet限速队列"):
+        with _state_lock:
+            st = _load_state()
         factor = 1 + min(int(st.get("blocks", 0)), 3) * 0.6      # 最多放慢到 2.8 倍
         gap = _MIN_GAP * factor + random.uniform(0, _JITTER * factor)
         wait = _last_req["t"] + gap - time.time()
         if wait > 0:
-            browser.interruptible_sleep(wait)
+            with browser.read_wait("LoopNet请求间隔", wait):
+                browser.interruptible_sleep(wait)
         _last_req["n"] += 1
         if _last_req["n"] % _BURST == 0:
-            browser.interruptible_sleep((_COOL + random.uniform(0, 15)) * factor)
+            cooldown = (_COOL + random.uniform(0, 15)) * factor
+            with browser.read_wait("LoopNet限流冷却", cooldown):
+                browser.interruptible_sleep(cooldown)
         _last_req["t"] = time.time()
-        st["reqs"] = int(st.get("reqs", 0)) + 1
-        _save_state(st)
+        with _state_lock:
+            st = _load_state()
+            st["reqs"] = int(st.get("reqs", 0)) + 1
+            _save_state(st)
 
 
 def _record_block() -> None:
-    with _throttle_lock:
+    with _state_lock:
         st = _load_state()
         st["blocks"] = int(st.get("blocks", 0)) + 1
         _save_state(st)

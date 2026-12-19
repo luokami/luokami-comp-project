@@ -66,6 +66,15 @@ class ListingPipelineTests(unittest.TestCase):
         self.assertEqual(store.count_known(), runner.approved)
         return rows[0]
 
+    def test_shared_gallery_cannot_reject_before_address_check(self):
+        pipeline.streetview.download_photo_urls.return_value = ["gallery.jpg"]
+        pipeline.deepseek_client.check_office_photos.return_value = {"conclusion": "not_office"}
+        self.run_listing("crexi", dict(shared_gallery=True, spaces=[suite(100, 800, 1250)],
+                                      photo_urls=["https://example.org/a.jpg"]))
+        pipeline.deepseek_client.check_office_photos.assert_called_once()
+        pipeline.smarty.verify_address.assert_called_once()
+        self.assertTrue(pipeline.streetview.check_street_view.call_args.kwargs["shared_gallery"])
+
     def test_collection_saves_phone_before_approval_and_exports_it(self):
         from server import excel_export
         from openpyxl import load_workbook

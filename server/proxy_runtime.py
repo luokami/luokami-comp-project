@@ -10,6 +10,7 @@ import httpx
 from . import config, proxy_discovery
 
 RETRY_SECONDS = 30
+NETWORK_WAIT_SECONDS = 60.0
 PROBE_TARGETS = ("https://www.google.com/generate_204", "https://www.microsoft.com/robots.txt")
 PROBE_TIMEOUTS = (5.0, 8.0)
 PROBE_RETRY_DELAY = 0.5
@@ -178,7 +179,8 @@ class _Runtime:
         if emit:
             emit(log, "info" if route else "warn")
 
-    def wait(self):
+    def wait(self, timeout=None):
+        deadline = time.monotonic() + (NETWORK_WAIT_SECONDS if timeout is None else max(0, timeout))
         with self.cv:
             while True:
                 if self.cancel is not None and self.cancel():
@@ -195,7 +197,10 @@ class _Runtime:
                         return False
                     if time.time() >= self.info["retry_at"]:
                         self.start_check()
-                self.cv.wait(0.25)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self.cv.wait(min(0.25, remaining))
 
 
 _runtime = _Runtime()
@@ -221,8 +226,8 @@ def check_once():
     return wait_ready()
 
 
-def wait_ready():
-    return _runtime.wait()
+def wait_ready(timeout=None):
+    return _runtime.wait(timeout=timeout)
 
 
 def generation():
@@ -262,7 +267,7 @@ def task(cancel, emit):
             _runtime.cv.notify_all()
 
 
-def recover(error, generation):
+def recover(error, generation, *, timeout=None):
     """只恢复连接故障。HTTP 拒绝、配额、业务错误不切换网络。"""
     if not network_error(error):
         return False
@@ -271,7 +276,7 @@ def recover(error, generation):
             return False
         if _runtime.version == generation and _runtime.info["state"] == "ready":
             _runtime.start_check()
-    return wait_ready()
+    return wait_ready() if timeout is None else wait_ready(timeout=timeout)
 
 
 def run_connected(fn):

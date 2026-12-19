@@ -106,6 +106,9 @@ class Evidence:
         self.address_status = "仅挂牌"
         self.unit = addrutil.unit_key(card.get("address", ""))
         self.attempts = []
+        self.smarty_checks = []
+        self.business = None
+        self.supplements = []
 
     def merge_detail(self, info):
         # CBRE 搜索页只列一位联系人，详情页可能由同挂牌另一位经纪人负责。
@@ -262,6 +265,12 @@ class Evidence:
                 diffs.append("月租")
             if positive(area) and positive(size) and area != size:
                 diffs.append("面积")
+            if other.get("office_status") == "exclude" or re.search(
+                    r"\b(?:retail|medical|dental|clinic|warehouse|industrial|restaurant|counseling)\b",
+                    other.get("use_type") or "", re.I):
+                diffs.append("办公用途")
+            if other.get("availability") == "unavailable":
+                diffs.append("可租状态")
             self.comparisons.append(dict(identity, raw_price=other.get("raw_price") or peer.get("price"),
                                          monthly=monthly, area=size, differences=diffs))
             if diffs:
@@ -340,6 +349,7 @@ class Evidence:
         lease = t or lease_fields(c)
         return dict(checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
                     contact_channels=channels, broker_context=self.broker_context,
+                    smarty_checks=self.smarty_checks, business=self.business,
                     spaces_total=c.get("spaces_total"),
                     building_source=c.get("building_source"),
                     shared_gallery=bool(c.get("shared_gallery") or c.get("is_campus")),
@@ -347,7 +357,7 @@ class Evidence:
                     building_sf=t.get("building_sf") or c.get("building_sf"),
                     **{k: lease.get(k) for k in ("available_date", "availability", "office_status", "use_type")},
                     filled=len(fields) - len(missing), total=len(fields), missing=missing,
-                    spaces=self.spaces, unit=self.unit, address_status=self.address_status, terms=t,
+                    supplements=self.supplements, spaces=self.spaces, unit=self.unit, address_status=self.address_status, terms=t,
                     card_price=self.raw_card, detail_price=self.detail_price,
                     listing=provenance(c, "挂牌"), contacts=self.origins, comparisons=self.comparisons,
                     conflicts=self.conflicts, quote_warnings=self.quote_warnings, attempts=self.attempts, contact_warnings=self.contact_warnings)

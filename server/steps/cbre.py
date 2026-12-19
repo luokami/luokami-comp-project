@@ -117,11 +117,14 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
     """
     for i in range(tries):
         response = None
+        navigation_ms = browser.navigation_timeout(60000)
         try:
             if i == 0:
-                response = pg.goto(url, timeout=60000, wait_until="domcontentloaded")
+                response = pg.goto(url, timeout=navigation_ms, wait_until="domcontentloaded")
             else:
-                response = pg.reload(wait_until="domcontentloaded")
+                response = pg.reload(timeout=navigation_ms, wait_until="domcontentloaded")
+        except browser.ReadDeadlineExceeded:
+            raise
         except Exception as exc:
             if note_navigation_error(exc):
                 raise
@@ -130,10 +133,12 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
                 raise PermissionError(f"HTTP {response.status}")
             raise RuntimeError(f"HTTP {response.status}")
         delay = wait if i == 0 else retry_wait
+        content_ms = browser.navigation_timeout(delay)
         try:
-            pg.wait_for_function(ready, timeout=delay, polling=500)
+            pg.wait_for_function(ready, timeout=content_ms, polling=500)
         except Exception:
             pass
+        browser.navigation_timeout(1)  # 截止后不再启动新的页面脚本。
         try:
             if pg.evaluate(ready):
                 return True

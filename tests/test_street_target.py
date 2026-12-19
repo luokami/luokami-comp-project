@@ -11,6 +11,25 @@ def panorama(lat, lon, heading, pano):
 
 
 class StreetTargetTests(unittest.TestCase):
+    def test_retry_empty_or_timeout_with_fresh_page(self):
+        for failure in ([], sv.PlaywrightTimeout("slow")):
+            with patch.object(sv, "new_page", side_effect=[1, 2]), patch.object(sv, "safe_close") as close, \
+                    patch.object(sv, "_capture_street_views", side_effect=[failure, ["ok"]]) as take:
+                self.assertEqual(sv._read_maps("120 Bishops Way, Ste #110, Brookfield WI 53005-0017", "r", []), ["ok"])
+                take.assert_called_with(2, "120 Bishops Way, Brookfield WI 53005", "r")
+                self.assertEqual(close.call_count, 2)
+
+    def test_no_more_than_one_retry_or_none_when_blocked(self):
+        for self.blocked in (False, True):
+            with patch.object(sv, "new_page"), patch.object(sv, "safe_close"), \
+                    patch.object(sv, "_capture_street_views", return_value=[]) as take:
+                result = sv._read_maps("123 Main St", "r", [])
+                self.assertEqual(take.call_count, 1 if self.blocked else 2)
+                if self.blocked:
+                    from server.pipeline import _street_unavailable
+                    self.assertTrue(_street_unavailable(result))
+                    self.assertEqual(result["status"], "suspect")
+
     def setUp(self):
         self.page = Mock()
         self.goto = Mock()

@@ -1,4 +1,6 @@
 """先核对公开具名名片，再按需调用已配置的付费接口。只处理缺失的个人工作邮箱。"""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 import hashlib
 import json
@@ -15,6 +17,19 @@ from .steps import broker_directory as directory
 from .steps import serper_enrich, sior_directory
 from .steps.contact_quality import (_email_ok, _phone_key, _site, has_direct_contact, identity,
                                     personal_name, same_agent, is_missing_contact)
+
+
+_batch_cache = ContextVar("email_batch_cache", default=None)
+
+
+@contextmanager
+def contact_batch():
+    """同一后台任务内复用原始查询结果，结束或中断均清空上下文。"""
+    token = _batch_cache.set(directory.BrokerCache())
+    try:
+        yield
+    finally:
+        _batch_cache.reset(token)
 
 
 def is_missing(email):
@@ -154,7 +169,12 @@ def _known_contact(row, who, query=None):
         if current_license and other_license and current_license != other_license:
             return {"status": "conflict"}
         proof = (peer["quality"].get("contacts") or {}).get("email") or {}
-        if proof.get("kind") not in ("挂牌", "挂牌详情", "经纪公司官网", "SIOR 会员名录", "CCIM 会员名录"):
+        if proof.get("kind") in ("Google定位公司官网", "经纪公司官网宣传 PDF"):
+            if (proof.get("source") != "Serper" or proof.get("score") != 95 or not who.get("domain")
+                    or not serper_enrich._is_candidate_team_url(proof.get("url") or "", who["name"], who)
+                    or store.shared_broker_phone(row["agent"], who["phone"])):
+                continue
+        elif proof.get("kind") not in ("挂牌", "挂牌详情", "经纪公司官网", "SIOR 会员名录", "CCIM 会员名录"):
             continue
         if identity(context[0]["city"])[0] != identity(who["city"])[0]:
             # 历史名片中的公用号码不能充当跨城市的个人身份锚点。
@@ -167,7 +187,8 @@ def _known_contact(row, who, query=None):
         return {"status": "conflict"}
     if matches:
         address, proof = matches.popitem()
-        return dict(status="hit", email=address, score=100, kind="同名同公司同电话公开名片",
+        return dict(status="hit", email=address, score=95 if proof.get("source") == "Serper" else 100,
+                    kind="同名同公司同电话公开名片",
                     source=proof.get("source", ""), url=proof.get("url", ""))
     return {}
 
@@ -448,6 +469,7 @@ def _paid(provider, who, stopped):
 
 def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allow_paid_fallback=False, stopped=lambda: False, trace=None, serper_only_paid=False, refresh_miss=False):
     trace = trace or _EmailTrace()
+    cache = cache or _batch_cache.get()
     if not config.EMAIL_ENRICH_ENABLED or not is_missing(row.get("email")):
         trace.mark("补全条件", "existing" if not is_missing(row.get("email")) else "disabled")
         return {"status": "skip"}
@@ -464,6 +486,9 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
         trace.mark("历史名片（缺少电话或记录）", "skip")
         known = None
     if known:
+        minimum = config.EMAIL_ENRICH_MIN_CONF if min_conf is None else min_conf
+        if known.get("status") == "hit" and known["score"] < minimum:
+            return {"status": "low_score"}
         return known
     member = association_contact(row, cache, stopped, context=context, trace=trace)
     if member["status"] == "no_identity":
@@ -502,7 +527,7 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
     phone_hit = None
     if config.SERPER_API_KEY and config.SERPER_API_KEY != "test-api-key":
         result = trace.call("Serper", lambda: serper_enrich.lookup(
-            who, stopped=stopped, mark=trace.mark, refresh_miss=refresh_miss))
+            who, stopped=stopped, mark=trace.mark, refresh_miss=refresh_miss, cache=cache))
         if result["status"] not in ("hit", "phone_only", "miss"):
             return result
         if result["status"] == "hit":

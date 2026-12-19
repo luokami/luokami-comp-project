@@ -575,9 +575,12 @@ def _detail_fields(data: dict) -> dict:
     for space in spaces:
         # 园区出租单元可能以另一门牌命名，不能将其报价直接归到页面标题的门牌。
         street = space.get("name", "").strip()
+        street = re.sub(r"(?i)[\s,–-]*(?:#|\b(?:suite|ste\.?|unit)\s*#?)\s*[\w-]+"
+                        r"(?:\s*[-–—]\s*#?[\w-]+)?$", "", street)
         if address and re.fullmatch(
                 r"(?i)\d+\S*\s+.+\s+(?:street|st|avenue|ave|road|rd|drive|dr|way|lane|ln|"
-                r"boulevard|blvd|parkway|pkwy|circle|cir|court|ct|pike|highway|hwy)\.?", street):
+                r"boulevard|blvd|parkway|pkwy|circle|cir|court|ct|pike|highway|hwy)\.?"
+                r"(?:\s+(?:[ns][ew]?|[ew]))?", street):
             if not same_building(address, street + "," + address.partition(",")[2]):
                 issue = f"套间门牌 {street} 与挂牌地址 {address} 不一致，待核查"
                 space.update(building_unverified=True, price_uncertain=True, monthly=None)
@@ -589,6 +592,8 @@ def _detail_fields(data: dict) -> dict:
         for key in attributes:
             if len({row[key] for row in spaces}) == 1:
                 attributes[key] = spaces[0][key]
+    if any(space.get("building_unverified") for space in spaces):
+        attributes["shared_gallery"] = True
     if len(spaces) == 1 and spaces[0].get("rate") and total <= 1:
         rate = _PRICE_RE.fullmatch(spaces[0]["rate"])
         for match in re.finditer(rf"(?i)\bavailable at\s+(\${_NUM}(?:\.\d+)?)\s+per square foot\b", body):

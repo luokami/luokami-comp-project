@@ -20,6 +20,7 @@ from pathlib import Path
 import httpx
 
 from .. import browser, config, proxy_runtime, store
+from ..smarty_retry import current_policy, retry_after
 
 
 # Smarty 请求走独立子进程 curl（勿改回主进程 httpx）：
@@ -35,6 +36,37 @@ _CURL = shutil.which("curl") or shutil.which("curl.exe")
 _smarty_lock = threading.Lock()
 _smarty_client = None
 _smarty_route = None
+_quota_gate = threading.Condition()
+_reserved = 0
+
+
+class _QuotaExhausted(Exception):
+    pass
+
+
+def _counted_query(address):
+    """主核验和批量标准化共享额度预留，等待和网络传输不占用数据库锁。"""
+    global _reserved
+    with _quota_gate:
+        while True:
+            policy = current_policy.get()
+            if policy:
+                policy.check_stop()
+            remaining = config.SMARTY_DAILY_LIMIT - store.quota_today()
+            if remaining <= 0:
+                raise _QuotaExhausted
+            if remaining > _reserved:
+                _reserved += 1
+                break
+            _quota_gate.wait(timeout=0.25)
+    try:
+        result = _smarty_query(address)
+        store.quota_incr()
+        return result
+    finally:
+        with _quota_gate:
+            _reserved -= 1
+            _quota_gate.notify_all()
 
 
 def _smarty_client_get() -> httpx.Client:
@@ -79,12 +111,40 @@ def _request_error_message(exc):
     return f"Smarty API 请求异常（{detail}）"
 
 
+def _candidate(payload):
+    # 仅合法空列表代表查无此地址。异常响应不能写成永久无效地址。
+    if payload == []:
+        return {}
+    if not isinstance(payload, list) or not isinstance(payload[0], dict) or not payload[0]:
+        raise ValueError("Smarty 响应结构异常")
+    return payload[0]
+
+
+def _curl_response(data, code):
+    """剥离 CONNECT、临时响应及最终响应头，仅保留最终 Retry-After。"""
+    headers = {}
+    while data.startswith(b"HTTP/"):
+        parts = re.split(rb"\r?\n\r?\n", data, maxsplit=1)
+        if len(parts) != 2:
+            raise _CurlTransferError("curl 响应头不完整")
+        block, data = parts
+        lines = block.splitlines()
+        headers = {}
+        if lines[0].split()[1:2] == [code.encode()]:
+            values = [v.strip() for line in lines[1:] for k, _, v in [line.partition(b":")]
+                      if k.lower() == b"retry-after"]
+            if len(values) == 1 and values[0].isascii():
+                headers["Retry-After"] = values[0].decode("ascii")
+    return data, headers
+
+
 def _smarty_query_via_curl(params: dict) -> dict:
     """独立子进程 curl 通道：绕开主进程的 CPU/GIL 竞争。"""
     url = f"{_SMARTY_URL}?{urllib.parse.urlencode(params)}"
     # -q 必须是首个选项：禁读 curlrc，显式覆盖系统代理变量及 NO_PROXY 例外。
     cmd = [_CURL, "-q", "-sS", "--max-time", "30", "--proxy", proxy_runtime.url(), "--noproxy", ""]
-    cmd += ["-w", "\n%{http_code}|%{size_request}|%{time_appconnect}", url]
+    cmd += ["--suppress-connect-headers", "--dump-header", "-",
+            "-w", "\n%{http_code}|%{size_request}|%{time_appconnect}", url]
     kw = {}
     if os.name == "nt":
         # CREATE_NO_WINDOW：避免每个请求闪一个控制台窗口
@@ -98,20 +158,21 @@ def _smarty_query_via_curl(params: dict) -> dict:
         raise _CurlConnectError(f"curl {proc.returncode}，连接失败")
     body, sep, metrics = (proc.stdout if isinstance(proc.stdout, bytes) else b"").rpartition(b"\n")
     metrics = metrics.rstrip(b"\r\n")
+    code = metrics.partition(b"|")[0].decode("ascii", "replace")
     if proc.returncode:
         # 只在明确无 HTTP 响应、未发送请求、TLS 未完成时允许恢复一次。
         if (proc.returncode == 35 and sep and body in (b"", b"\r")
                 and re.fullmatch(rb"000\|0\|0(?:\.0+)?", metrics)):
             raise _CurlConnectError("curl 35，TLS 握手失败，请求未发送")
         raise _CurlTransferError(f"curl {proc.returncode}，传输失败，请求发送状态未确认")
-    code = metrics.partition(b"|")[0].decode("ascii", "replace")
     if not sep or not re.fullmatch(r"[1-5][0-9]{2}", code):
         raise _CurlTransferError("curl 未取得有效 HTTP 响应码")
+    body, headers = _curl_response(body, code)
     if code != "200":
         req = httpx.Request("GET", _SMARTY_URL)
-        resp = httpx.Response(int(code), request=req, content=body)
+        resp = httpx.Response(int(code), request=req, headers=headers)
         raise httpx.HTTPStatusError(f"HTTP {code}", request=req, response=resp)
-    return (json.loads(body.decode("utf-8", "replace")) or [{}])[0]
+    return _candidate(json.loads(body.decode("utf-8", "replace")))
 
 
 def _smarty_query_via_httpx(params: dict) -> dict:
@@ -123,7 +184,7 @@ def _smarty_query_via_httpx(params: dict) -> dict:
             _smarty_client_reset()
             raise
     r.raise_for_status()
-    return (r.json() or [{}])[0]
+    return _candidate(r.json())
 
 
 def _smarty_query(address: str) -> dict:
@@ -139,16 +200,19 @@ def _smarty_query(address: str) -> dict:
     }
     # 仅对 429 按 Retry-After 退避。网络恢复只重试未建连请求，避免重复消耗额度。
     query = _smarty_query_via_curl if _CURL else _smarty_query_via_httpx
+    policy = current_policy.get()
+    if policy is not None:
+        # 流水线统一控制计费请求的次数，禁止再叠加底层自动重放。
+        return policy.execute(lambda: query(params))
     for attempt in range(4):
         try:
             return proxy_runtime.run_connected(lambda: query(params))
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 429 and attempt < 3:
-                try:
-                    wait = float(e.response.headers.get("Retry-After") or 0)
-                except Exception:
-                    wait = 0
-                time.sleep(min(max(wait, 2.0 * (attempt + 1)), 15.0))
+                wait = retry_after(e.response)
+                if wait is None or wait > 15:
+                    raise
+                time.sleep(max(wait, 2.0 * (attempt + 1)))
                 continue
             raise
 
@@ -287,12 +351,11 @@ def standardize_address(address: str, tag: str = "smarty") -> dict:
     if not (config.SMARTY_AUTH_ID and config.SMARTY_AUTH_TOKEN):
         return {"status": "suspect", "standard": "", "cached": False,
                 "message": "未配置 Smarty 密钥（SMARTY_AUTH_ID / SMARTY_AUTH_TOKEN）"}
-    if store.quota_today() >= config.SMARTY_DAILY_LIMIT:
+    try:
+        r = _counted_query(address)
+    except _QuotaExhausted:
         return {"status": "quota", "standard": "", "cached": False,
                 "message": _quota_message()}
-
-    try:
-        r = _smarty_query(address)
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 402:
             return {"status": "quota", "standard": "", "cached": False,
@@ -306,7 +369,6 @@ def standardize_address(address: str, tag: str = "smarty") -> dict:
         return {"status": "suspect", "standard": "", "cached": False,
                 "message": _request_error_message(e)}
 
-    store.quota_incr()
     if not r:
         store.smarty_cache_put(norm, "fail")
         return {"status": "fail", "standard": "", "cached": False,
@@ -368,23 +430,21 @@ def verify_address(address: str, tag: str = "smarty") -> dict:
 
     # 2) 密钥未配置：明确提示（不当作淘汰依据太可惜，给 suspect 由上层保守处理）
     if not (config.SMARTY_AUTH_ID and config.SMARTY_AUTH_TOKEN):
-        return {"status": "suspect", "screenshot": "", "standard_address": "",
+        return {"status": "suspect", "screenshot": "", "standard_address": "", "error_kind": "auth",
                 "message": "未配置 Smarty 密钥（SMARTY_AUTH_ID / SMARTY_AUTH_TOKEN），无法验证"}
 
-    # 3) 额度检查：耗尽则整任务停止（pipeline 对 quota 的处理）
-    if store.quota_today() >= config.SMARTY_DAILY_LIMIT:
+    # 3) 预留额度并调用 API，耗尽后整任务停止。
+    try:
+        r = _counted_query(address)
+    except _QuotaExhausted:
         return {"status": "quota", "message": _quota_message(),
                 "screenshot": "", "standard_address": ""}
-
-    # 4) 调用 API
-    try:
-        r = _smarty_query(address)
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 401:
             return {"status": "suspect", "screenshot": "", "standard_address": "",
                     "message": "Smarty 认证失败（401），请检查密钥"}
         if e.response.status_code == 402:
-            return {"status": "quota", "message": _quota_message(),
+            return {"status": "quota", "message": "Smarty 返回 402（账号订阅/额度不可用）",
                     "screenshot": "", "standard_address": ""}
         return {"status": "suspect", "screenshot": "", "standard_address": "",
                 "message": f"Smarty API 请求失败（HTTP {e.response.status_code}）"}
@@ -392,8 +452,11 @@ def verify_address(address: str, tag: str = "smarty") -> dict:
         return {"status": "suspect", "screenshot": "", "standard_address": "",
                 "message": _request_error_message(e)}
 
-    store.quota_incr()
-
+    if r and (not isinstance(r.get("analysis"), dict) or not isinstance(r.get("components") or {}, dict)
+              or not (r["analysis"].get("dpv_match_code") or r["analysis"].get("dpv_match")
+                      or r["analysis"].get("dpv_footnotes"))):
+        return {"status": "suspect", "screenshot": "", "standard_address": "",
+                "message": "Smarty 响应缺少可核实的地址分析，未缓存为无效地址"}
     if not r:
         store.smarty_cache_put(norm, "fail")
         shot = _result_card(tag, address, ok=False,

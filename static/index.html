@@ -367,6 +367,10 @@
             多平台并行采集列表，候选去重后分批派发给工人核查。实际进度取决于页面加载速度和可用房源数量。
           </div></div>
       </div>
+      <div style="margin-top:12px;font-size:13px">
+        <label><input type="checkbox" id="businessSearch"> 用 Serper 复核同址商户（额外消耗额度）</label>
+        <div class="steps">默认核对挂牌照片和街景。勾选后，对视觉判定为纯办公的候选加查一次，同楼有经营线索或检索失败时留待核查。</div>
+      </div>
       <div class="field" style="margin-top:16px">
         <label>手动房源链接（可选，一行一个；LoopNet / Crexi 详情页链接均可，反爬时兜底）</label>
         <textarea id="listingUrls" rows="3" placeholder="https://www.loopnet.com/Listing/... 或 https://www.crexi.com/lease/properties/..."></textarea>
@@ -1248,6 +1252,7 @@ $("#startBtn").onclick = async () => {
     price_min: +$("#priceMin").value || 0, price_max: +$("#priceMax").value || 2000,
     target: +$("#target").value || 3, workers: Math.max(1, Math.min(6, Math.trunc(+$("#workers").value) || 1)),
     listing_urls: $("#listingUrls").value.trim(),
+    business_search: $("#businessSearch").checked,
     source: [...document.querySelectorAll(".srcChk:checked")].map(c => c.value).join(","),
     scope: stateScope ? "state" : "city",
     cities: pickedCities,
@@ -1656,6 +1661,13 @@ function qualityDetails(q) {
     q.missing?.length ? "缺少 " + q.missing.join("、") : "七项均有值，联系方式未验证可达性",
     "地址 " + q.address_status + (q.unit ? " · 挂牌套间 " + q.unit.toUpperCase() : ""),
     usage(q), availability(q),
+    q.business?.reason && "经营核查 · " + q.business.reason,
+    ...(q.smarty_checks || []).map((attempt, i) => {
+      const kind = ({network:"连接未建立", rate_limit:"服务限流", auth:"鉴权失败", quota:"额度不足",
+        uncertain_delivery:"发送状态不明，未重放", service:"服务异常", stopped:"已停止", missing_suite:"缺房号",
+        verified:"验证通过", invalid:"未通过"})[attempt.kind] || "未完成";
+      return "Smarty 核验 " + (i+1) + " · " + kind + " · 重试 " + attempt.retries + " 次";
+    }),
     q.building_sf && "建筑总面积 " + q.building_sf.toLocaleString("en-US") + " SF",
     q.spaces_incomplete && "套间未完整展示" + (q.spaces_total ? "，页面标注共 " + q.spaces_total + " 间" : ""),
     q.contact_channels && ("联系渠道 " + (q.contact_channels.join("、") || "未找到公开渠道")),
@@ -1674,7 +1686,7 @@ function qualityDetails(q) {
     ...(q.comparisons || []).map(p => "同套间对照 " + origin(p) + " · " +
       (p.raw_price || "未披露") + " · 月租 " + money(p.monthly) + (p.area ? " · " + p.area + " SF" : "")),
     ...Object.entries(q.contacts || {}).map(([k,v]) => fields[k] + "来自 " + origin(v)),
-    ...(q.contact_warnings || []), ...(q.attempts || []), "采集核对时间 " + q.checked_at.replace("T"," ")
+    ...(q.contact_warnings || []), ...(q.attempts || []), q.checked_at && "采集核对时间 " + q.checked_at.replace("T"," ")
   ];
   return '<details class="quality"><summary>' + (conflicts.length ? "存在冲突 · " : "") +
     "信息完整度 " + esc(q.filled) + "/" + esc(q.total) +
@@ -1706,7 +1718,7 @@ const mailGuide = [
   ["历史名片", "查找与当前经纪人匹配且有来源证据的联系信息。"],
   ["协会名录 · SIOR / CCIM", "核对会员资料。如果只找到电话，可用于后续身份核对。"],
   ["经纪公司官网", "有可核实域名时，匹配公司官网上的经纪人资料。"],
-  ["Serper · 搜索邮箱", "先用姓名和公司域名等信息搜索。未命中时再补充搜索，并筛查可能的团队介绍页。命中缓存时重新核对身份。"],
+  ["Serper · 搜索邮箱", "先用姓名和公司域名等信息搜索。未命中时结合电话等补充搜索，核对官网人员目录及公开宣传册。命中缓存时重新核对身份。"],
   ["付费来源范围", "本窗口只允许 Serper。自动采集按系统配置执行，可能使用 Apollo 或 Hunter。"],
   ["核实并保存", "候选邮箱通过校验后才会保存。身份冲突或置信度不足时停止。"]
 ];
@@ -1887,7 +1899,7 @@ async function openMailPath(selected) {
 async function runMailLookup(todo, selected) {
   if (mailBusy || !todo.length) return;
   const target = selected ? "所选记录 #" + (selected.seq || selected.id) : "当前筛选中的 " + todo.length + " 条记录（含未展开记录）";
-  if (!confirm("确认在后台补查" + target + "？关闭页面不会停止任务，停止后续需点击停止按钮。补查范围与表格勾选无关。优先查询免费渠道，忽略上次未找到邮箱的缓存，同一经纪人按房源分别查询，与自动采集同时运行可能重复计费。每条最多发起两次 Serper 搜索，可能消耗额度。不会调用 Apollo 或 Hunter。核实后会保存缺失的邮箱或电话。")) return;
+  if (!confirm("确认在后台补查" + target + "？关闭页面不会停止任务，停止后续需点击停止按钮。补查范围与表格勾选无关。优先查询免费渠道，忽略上次未找到邮箱的缓存，同批完全相同的搜索只请求一次，不同查询或与自动采集并行仍可能重复计费。每条最多发起两次 Serper 搜索，可能消耗额度。不会调用 Apollo 或 Hunter。核实后会保存缺失的邮箱或电话。")) return;
   const records = todo.map(({id, created_at, agent, address, phone, listing_url}) => ({
     record_id:id, expected:{created_at, agent, address, phone, listing_url}
   }));

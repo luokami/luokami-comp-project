@@ -83,6 +83,12 @@ def api_records_stats(keyword: str = "", source: str = "", date: str = "", direc
                                date=date.strip(), direct_only=direct_only)
 
 
+def _guard_record_ids():
+    # 删除会重排物理 ID，不能让在途的核查结果落到另一条记录。
+    if task_running() or recheck_status().get("running") or _email_record_lock.locked():
+        raise HTTPException(409, "核查或邮箱补查正在运行，完成后再删除或清空记录")
+
+
 @app.post("/api/records/delete-batch")
 def api_records_delete_batch(body: dict):
     """批量删除勾选的核查记录（{ids:[...]} 或 {id_expr:"1-100", conclusion:"..."}）。
@@ -99,7 +105,9 @@ def api_records_delete_batch(body: dict):
             raise HTTPException(400, str(e))
     else:
         ids = body.get("ids") or []
-    n = store.delete_records(ids)
+    with _task_start_lock:
+        _guard_record_ids()
+        n = store.delete_records(ids)
     if not n:
         raise HTTPException(400, "没有可删除的记录（请先勾选）")
     return {"ok": True, "deleted": n}
@@ -174,23 +182,25 @@ def _run_email_job(targets, refresh):
     job = _email_job
     error = ""
     try:
-        for rid, expected in targets:
-            with _email_job_lock:
-                if job["stopping"]:
+        from server.email_enrich import contact_batch
+        with contact_batch():
+            for rid, expected in targets:
+                with _email_job_lock:
+                    if job["stopping"]:
+                        break
+                    job["current_id"] = rid
+                result = _check_email_record(rid, expected, refresh)
+                if result.get("error"):
+                    error = result["error"]
                     break
-                job["current_id"] = rid
-            result = _check_email_record(rid, expected, refresh)
-            if result.get("error"):
-                error = result["error"]
-                break
-            status = result["status"]
-            with _email_job_lock:
-                job["completed"] += 1
-                job["hits"] += int(status == "hit")
-                job["phones"] += int(status == "phone_only")
-                job["failed"] += int(status in {"changed", "api_error", "page_unavailable",
-                                                "directory_unavailable", "cooldown", "no_key"})
-                job["current_id"] = None
+                status = result["status"]
+                with _email_job_lock:
+                    job["completed"] += 1
+                    job["hits"] += int(status == "hit")
+                    job["phones"] += int(status == "phone_only")
+                    job["failed"] += int(status in {"changed", "api_error", "page_unavailable",
+                                                    "directory_unavailable", "cooldown", "no_key"})
+                    job["current_id"] = None
     except Exception:
         error = "后台补查异常中止，已完成的记录予以保留"
     finally:
@@ -385,8 +395,10 @@ def api_street_views(record_id: int, body: dict):
 
 @app.delete("/api/records/{record_id}")
 def api_record_delete(record_id: int):
-    if not store.delete_record(record_id):
-        raise HTTPException(404, "记录不存在")
+    with _task_start_lock:
+        _guard_record_ids()
+        if not store.delete_record(record_id):
+            raise HTTPException(404, "记录不存在")
     return {"ok": True}
 
 
@@ -506,10 +518,12 @@ def api_history_stats():
 @app.post("/api/history/clear")
 def api_history_clear(body: dict):
     """清空核查记录 + 失败档案；include_known/include_smarty_cache 可选。"""
-    out = store.clear_history(
-        include_known=bool(body.get("include_known")),
-        include_smarty_cache=bool(body.get("include_smarty_cache")),
-    )
+    with _task_start_lock:
+        _guard_record_ids()
+        out = store.clear_history(
+            include_known=bool(body.get("include_known")),
+            include_smarty_cache=bool(body.get("include_smarty_cache")),
+        )
     return {"ok": True, **out}
 
 
@@ -778,7 +792,13 @@ def api_task_start(body: dict):
     if not isinstance(cities_in, list):
         cities_in = [c.strip() for c in str(cities_in).split(",") if c.strip()]
     cities_in = [str(c).strip() for c in cities_in if str(c).strip()][:400]
+    if "business_search" in body:
+        if type(body["business_search"]) is not bool:
+            raise HTTPException(400, "同址商户检索必须为布尔值")
+        if body["business_search"] and store.config.SERPER_API_KEY in ("", None, "test-api-key"):
+            raise HTTPException(400, "未配置 Serper，请取消勾选同址商户检索或先配置密钥")
     params = {
+        "business_search": body.get("business_search"),
         "city": (body.get("city") or "").strip(),
         "state": (body.get("state") or "").strip().upper(),
         "price_min": body.get("price_min") or 0,

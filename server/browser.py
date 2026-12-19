@@ -9,6 +9,7 @@ import re
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 
 from playwright.sync_api import sync_playwright
 
@@ -577,15 +578,111 @@ def _launch_kw(background=False, **extra):
                      "--disable-renderer-backgrounding",
                      "--disable-features=CalculateNativeWinOcclusion"])
     kw = dict(headless=False, viewport=VIEWPORT, locale="en-US", args=args)
+    remaining = _read_remaining()
+    if remaining is not None:
+        kw["timeout"] = max(1, min(20000, int(remaining * 1000)))
     proxy_runtime.configure_browser(kw)
     kw.update(extra)
     return kw
 
 
+MAX_READ_ATTEMPTS = 3
+DETAIL_READ_SECONDS = 90.0
+LOCK_WAIT_SECONDS = 360.0
+
+
+class ReadDeadlineExceeded(RuntimeError):
+    pass
+
+
+def _read_remaining():
+    scope = getattr(_tls, "read_scope", None)
+    if not scope or scope.get("paused"):
+        return None
+    remaining = scope["deadline"] - time.monotonic()
+    if remaining <= 0:
+        raise ReadDeadlineExceeded("详情补抓超过时间预算，保留为待重试")
+    return remaining
+
+
+def report_read_phase(message):
+    scope = getattr(_tls, "read_scope", None)
+    if scope and scope.get("report"):
+        scope["report"](message)
+
+
+@contextmanager
+def read_scope(report, timeout=DETAIL_READ_SECONDS):
+    """同线程读取预算；不重放写库/AI调用。合法站点冷却单独计时。"""
+    previous = getattr(_tls, "read_scope", None)
+    scope = {"deadline": time.monotonic() + timeout, "report": report, "paused": False}
+    _tls.read_scope = scope
+    try:
+        yield
+    finally:
+        _tls.read_scope = previous
+
+
+@contextmanager
+def read_wait(label, seconds, *, announce=True):
+    scope = getattr(_tls, "read_scope", None)
+    if not scope:
+        yield
+        return
+    _read_remaining()
+    start = time.monotonic()
+    paused = scope.get("paused", False)
+    scope.update(paused=True, wait_label=label, wait_until=start + seconds)
+    if announce:
+        report_read_phase(f"{label}，剩余约 {seconds:.0f} 秒（保留站点限速）")
+    try:
+        yield
+    finally:
+        scope["deadline"] += time.monotonic() - start
+        scope["paused"] = paused
+        scope.pop("wait_label", None)
+        scope.pop("wait_until", None)
+
+
+@contextmanager
+def cooperative_lock(lock, label, cancelled=None, *, timeout=None):
+    limit = LOCK_WAIT_SECONDS if timeout is None else timeout
+    end = time.monotonic() + limit
+    acquired = False
+    next_notice = 0.0
+    # 排队与实际读取分开计时；不会因另一工人的合法限流耗掉本工人的读取预算。
+    with read_wait(label, limit, announce=False):
+        while not acquired:
+            if (cancelled and cancelled()) or (not cancelled and stop_requested()):
+                raise RuntimeError("任务已停止，结束等待")
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise ReadDeadlineExceeded("详情请求排队超时，保留为待重试")
+            acquired = lock.acquire(timeout=min(0.2, remaining))
+            if not acquired and time.monotonic() >= next_notice:
+                report_read_phase(f"{label}，已等待 {limit - max(0, end - time.monotonic()):.0f} 秒")
+                next_notice = time.monotonic() + 5
+    try:
+        if (cancelled and cancelled()) or (not cancelled and stop_requested()):
+            raise RuntimeError("任务已停止，结束等待")
+        _read_remaining()
+        yield
+    finally:
+        lock.release()
+
+
+def navigation_timeout(requested=25000):
+    remaining = _read_remaining()
+    return requested if remaining is None else max(1, min(requested, 25000, int(remaining * 1000)))
+
+
 def _sync_route():
     """只由所属线程关闭旧会话，持久化目录和登录态不变。"""
-    if not proxy_runtime.wait_ready():
-        raise RuntimeError("网络未就绪或任务已停止")
+    remaining = _read_remaining()
+    report_read_phase("等待网络就绪（本次最多60秒）")
+    ready = proxy_runtime.wait_ready() if remaining is None else proxy_runtime.wait_ready(timeout=min(remaining, 60))
+    if not ready:
+        raise RuntimeError("网络恢复超时或任务已停止，当前读取未完成")
     st = _state()
     version = proxy_runtime.generation()
     if getattr(st, "route_version", version) != version:
@@ -604,7 +701,11 @@ def note_navigation_error(exc):
 def read_with_recovery(read):
     """只重放当前页面的读取，不重放入库、计费或整条候选处理。"""
     retried_version = None
+    attempts = 0
     while True:
+        _read_remaining()
+        attempts += 1
+        report_read_phase(f"读取详情内容（第 {attempts}/{MAX_READ_ATTEMPTS} 次）")
         version = _sync_route()
         _tls.navigation_error = None
         try:
@@ -615,8 +716,11 @@ def read_with_recovery(read):
             result = None
             _tls.navigation_error = exc
         error = _tls.navigation_error
-        if isinstance(result, dict) and (result.get("blocked") or result.get("status") == "pass"
+        if isinstance(result, dict) and (result.get("blocked")
                                         or re.search(r"\bHTTP\s*(401|403|429)\b", str(result.get("message", "")))):
+            return result
+        _read_remaining()
+        if isinstance(result, dict) and result.get("status") == "pass":
             return result
         if isinstance(result, list) and result:
             return result
@@ -624,19 +728,21 @@ def read_with_recovery(read):
             error = result.get("message")
         if not error or not proxy_runtime.network_error(error):
             return result
-        if not proxy_runtime.recover(error, version):
+        if attempts >= MAX_READ_ATTEMPTS or retried_version == version:
+            if isinstance(result, dict) and result.get("status") == "fail":
+                code = re.search(r"\bnet::ERR_[A-Z_]+\b", str(result.get("message", "")))
+                if code:
+                    return {**result, "retryable": False, "message": f"站点连接失败（{code[0]}）"}
+            raise RuntimeError("读取重试预算已用尽，当前页面待重试")
+        remaining = _read_remaining()
+        recovered = (proxy_runtime.recover(error, version) if remaining is None
+                     else proxy_runtime.recover(error, version, timeout=remaining))
+        if not recovered:
             if result is not None and not _tls.navigation_error:
                 return result
             raise RuntimeError("网络连接失败，未能完成读取") from None
-        # 网络验证仍成功但个别站点持续拒绝连接时，最多额外重读一次。
+        # 同一路由只额外重读一次；路由变化也受总次数约束。
         if proxy_runtime.generation() == version:
-            if retried_version == version:
-                # 站点已返回结构化失败时保留错误码，避免整条候选变成工人异常。
-                if isinstance(result, dict) and result.get("status") == "fail":
-                    code = re.search(r"\bnet::ERR_[A-Z_]+\b", str(result.get("message", "")))
-                    if code and proxy_runtime.network_error(code[0]):
-                        return {**result, "retryable": False, "message": f"站点连接失败（{code[0]}）"}
-                raise RuntimeError("网络已验证，但站点连接仍失败")
             retried_version = version
 
 
@@ -999,7 +1105,18 @@ def stop_requested() -> bool:
 def interruptible_sleep(seconds: float) -> None:
     """可被 request_stop() 立即打断的 sleep，代替 time.sleep 做长冷却。"""
     if seconds and seconds > 0:
-        _stop_event.wait(seconds)
+        if not getattr(_tls, "read_scope", None):
+            _stop_event.wait(seconds)
+            return
+        end, next_notice = time.monotonic() + seconds, 0.0
+        while time.monotonic() < end and not stop_requested():
+            remaining = _read_remaining()
+            scope = getattr(_tls, "read_scope", None) or {}
+            now = time.monotonic()
+            if scope.get("wait_label") and now >= next_notice:
+                report_read_phase(f"{scope['wait_label']}，剩余约 {max(0, end - now):.0f} 秒")
+                next_notice = now + 5
+            _stop_event.wait(min(1, end - now, remaining if remaining is not None else 1))
 
 
 def goto_retry(page, url: str, timeout: int = 45000, wait: int = 4000, retries: int = 2,
@@ -1007,11 +1124,16 @@ def goto_retry(page, url: str, timeout: int = 45000, wait: int = 4000, retries: 
     """带重试的导航：反爬/网络抖动时多试几次，成功后静置 wait 毫秒等渲染。
     任务终止后立即抛异常，不再把时间耗在无意义的重试上。"""
     last_exc = None
+    if getattr(_tls, "read_scope", None):
+        retries = min(retries, 1)
     for attempt in range(retries + 1):
         if stop_requested():
             raise RuntimeError("任务已终止，导航中止")
         try:
-            response = page.goto(url, timeout=timeout, wait_until=wait_until)
+            remaining = _read_remaining()
+            effective = timeout if remaining is None else max(1, min(timeout, 25000, int(remaining * 1000)))
+            report_read_phase(f"正在打开详情页（第 {attempt + 1}/{retries + 1} 次）")
+            response = page.goto(url, timeout=effective, wait_until=wait_until)
             if return_response and stop_requested():
                 raise RuntimeError("任务已终止，导航中止")
             if wait and not (return_response and response and response.status >= 400):

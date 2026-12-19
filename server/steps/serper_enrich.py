@@ -542,8 +542,9 @@ def _read_public_profile(url):
                     continue
                 if response.status_code != 200:
                     raise _PageError(f"HTTP {response.status_code}")
-                if "text/html" not in response.headers.get("content-type", "").lower():
-                    raise _PageError("非 HTML 页面")
+                mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                if mime not in ("text/html", "application/pdf"):
+                    raise _PageError("非 HTML 或 PDF 页面")
                 encoding = response.headers.get("content-encoding", "identity").strip().lower()
                 if encoding not in ("identity", "gzip", "deflate"):
                     raise _PageError("暂不支持该压缩格式")
@@ -563,6 +564,10 @@ def _read_public_profile(url):
                     raise _PageError("压缩内容不完整或有额外数据")
                 if not data.strip():
                     raise _PageError("页面为空")
+                if mime == "application/pdf":
+                    if not data.startswith(b"%PDF-"):
+                        raise _PageError("PDF 内容无效")
+                    return bytes(data), chain
                 return data.decode("utf-8", "replace"), chain
 
     try:
@@ -573,6 +578,39 @@ def _read_public_profile(url):
         raise _PageError("网络连接异常") from None
     except (ValueError, httpx.InvalidURL, zlib.error):
         raise _PageError("地址或压缩内容无效") from None
+
+
+def _parse_brochure(pages, url, who):
+    """仅在同一官网宣传册中存在唯一具名、独立直线与工作邮箱时接受。"""
+    if not _is_candidate_team_url(url, who["name"], who):
+        return {"status": "miss"}
+    lines = [[s.strip() for s in page.splitlines() if s.strip()] for page in pages]
+    starts = [(page, i) for page in lines for i, line in enumerate(page)
+              if _words(line) == _words(who["name"])]
+    if len(starts) != 1:
+        return {"status": "miss"}
+    page, start = starts[0]
+    card = page[start:start + 10]
+    # 只取独立的短名片。无法排除多栏错配、共享电话或多联系人时，不能猜选。
+    emails = {e.lower() for e in _EMAIL_RE.findall("\n".join(pages))}
+    if len(emails) != 1 or not next(iter(emails)).endswith("@" + _known_domain(who)):
+        return _conflict("mixed_identity") if emails else {"status": "miss"}
+    numbers, direct, excluded = _phone_evidence(card)
+    if len(direct) != 1 or set(numbers) != direct or excluded:
+        return {"status": "miss"}
+    if who.get("phone") and who["phone"] not in direct:
+        return _conflict("phone")
+    outside = [s for group in lines for i, s in enumerate(group)
+               if group is not page or not start <= i < start + len(card)]
+    if direct & set(_phone_evidence(outside)[0]):
+        return _conflict("shared_phone")
+    result = _validate_block(card, url, who, official=True,
+                             evidence={"schema": 2, "type": "brochure", "url": url,
+                                       "pages": ["\n".join(card)]})
+    if result["status"] == "hit":
+        result["kind"] = "经纪公司官网宣传 PDF"
+        return result
+    return result if result["status"] == "conflict" else {"status": "miss"}
 
 
 def _fetch_team_page(organic: list, who: dict, stopped, *, uncertain_sources=(), mark=None) -> dict:
@@ -589,7 +627,12 @@ def _fetch_team_page(organic: list, who: dict, stopped, *, uncertain_sources=(),
             continue
         url = str(item.get("link") or "").strip()
         title = str(item.get("title") or "")
-        if not url or not _is_candidate_team_url(url, title, who):
+        if not url or not _is_candidate_team_url(url, who["name"], who):
+            continue
+        path = urlsplit(url).path.lower()
+        directory_result = re.search(r"/(?:team|people|professionals|agents|brokers|directory|staff)/?$", path)
+        if not _has_name(title, who) and not (
+                (directory_result or path.endswith(".pdf")) and _has_name(str(item.get("snippet") or ""), who)):
             continue
         source_key = _source_key(url)
         if source_key in seen_urls:
@@ -608,7 +651,18 @@ def _fetch_team_page(organic: list, who: dict, stopped, *, uncertain_sources=(),
         if keys & disputed:
             disputed.update(keys)
         if html and not duplicate:
-            parsed = _parse_team_html(html, chain[-1], who)
+            if isinstance(html, bytes):
+                from .contact_brochure import extract_pages
+                pages = extract_pages(html)
+                parsed = _parse_brochure(pages, chain[-1], who) if pages else {"status": "page_unavailable"}
+                if not pages:
+                    unavailable = True
+                if mark:
+                    mark("官网宣传 PDF · 具名联系方式核对", parsed["status"])
+            else:
+                parsed = _parse_team_html(html, chain[-1], who)
+                if directory_result and mark:
+                    mark("官网人员目录 · 具名联系方式核对", parsed["status"])
             if parsed.get("reason") == "mixed_identity":
                 uncertain = True
                 disputed.update(keys)
@@ -644,6 +698,8 @@ def _revalidate_cached(data: dict, who: dict) -> dict:
         return {'status': 'stale_miss'}
     if evidence.get('type') == 'snippet':
         result = _extract_from_organic([evidence.get('item', {})], who)
+    elif evidence.get('type') == 'brochure':
+        result = _parse_brochure(evidence.get('pages') or [], evidence.get('url', ''), who)
     elif evidence.get('type') == 'page':
         result = _parse_team_html(evidence.get('html', ''), evidence.get('url', ''), who)
     else:
@@ -662,7 +718,24 @@ def _valid_search(data):
                     for k in ("status", "statusCode", "status_code") if k in data))
 
 
-def _run_queries(who: dict, stopped, mark=None) -> dict:
+def _batch_search(query, cache, mark):
+    if cache is None:
+        return _post_search(query)
+    # 只合并完全相同的搜索，绝不把 A 房源已解析的身份判断套到 B 房源。
+    cached = True
+
+    def send():
+        nonlocal cached
+        cached = False
+        return _post_search(query)
+
+    response = cache.members(("Serper", query), send, paid=True)
+    if cached and mark:
+        mark("Serper · 同批搜索结果复用", "ok", True)
+    return response if isinstance(response, tuple) else (None, None)
+
+
+def _run_queries(who: dict, stopped, mark=None, cache=None) -> dict:
     if stopped():
         return {"status": "stopped"}
     name = who["name"]
@@ -679,7 +752,7 @@ def _run_queries(who: dict, stopped, mark=None) -> dict:
     else:
         q1 = f'"{name}" "{co}" email'
 
-    data1, code1 = _post_search(q1)
+    data1, code1 = _batch_search(q1, cache, mark)
     if code1 in (401, 402, 403, 429):
         return {"status": "cooldown", "code": code1}
     if code1 != 200 or not _valid_search(data1):
@@ -694,7 +767,11 @@ def _run_queries(who: dict, stopped, mark=None) -> dict:
         return {"status": "stopped"}
 
     q2 = f'"{name}" "{co}" email' if dom else f'"{name}" "{co}" "{st}" "@"'
-    data2, code2 = _post_search(q2)
+    if ph:
+        digits = ph.split("x", 1)[0]
+        number = f"{digits[:3]}-{digits[3:6]}-{digits[6:]}"
+        q2 = f'"{name}" "{co}" "{number}" email'
+    data2, code2 = _batch_search(q2, cache, mark)
     if code2 in (401, 402, 403, 429):
         return {"status": "cooldown", "code": code2}
     if code2 != 200 or not _valid_search(data2):
@@ -721,7 +798,7 @@ def _run_queries(who: dict, stopped, mark=None) -> dict:
     return result
 
 
-def lookup(who: dict, stopped=lambda: False, *, mark=None, refresh_miss=False) -> dict:
+def lookup(who: dict, stopped=lambda: False, *, mark=None, refresh_miss=False, cache=None) -> dict:
     """按姓名+公司/域名/州查询 Serper 并严校归属，命中后缓存原始证据并按新请求重新验证。"""
     token = config.SERPER_API_KEY
     if not token or token == "test-api-key":
@@ -757,7 +834,7 @@ def lookup(who: dict, stopped=lambda: False, *, mark=None, refresh_miss=False) -
             if _COOLDOWN.get(scope, 0) > time.monotonic():
                 return {"status": "cooldown"}
 
-        result = _run_queries(who, stopped, mark=mark)
+        result = _run_queries(who, stopped, mark=mark, cache=cache)
         if result.get("status") == "cooldown":
             with _FILE_LOCK:
                 _COOLDOWN[scope] = time.monotonic() + 300

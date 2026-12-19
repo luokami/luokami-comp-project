@@ -3,6 +3,7 @@
 表结构以线上 app.db 为准（勿改动已有列，只做 IF NOT EXISTS 兜底建表）。
 """
 import json
+import time
 import re
 import sqlite3
 import threading
@@ -486,6 +487,13 @@ def _can_retry_price(row, budget) -> bool:
     if check.get("manual"):
         return False
     if row["conclusion"] == "待重试":
+        # 步骤 2 断点在专用队列领取，不能同时被列表卡片从头重跑。
+        if check.get("smarty_hold"):
+            return False
+        resume = check.get("smarty_resume")
+        if resume and (time.time() < resume["after"] or (
+                resume["budget"] == list(budget) and resume["expires"] > time.time())):
+            return False
         return True
     if (row["conclusion"] not in ("不通过", "待核查")
             or any(row[k] for k in ("step2", "step3", "step4"))):
@@ -559,6 +567,49 @@ def _claim_price_retry(con, rid: int, d: dict) -> int:
          json.dumps(history, ensure_ascii=False), _quality_json(d.get("quality")), rid))
     _renumber_list(con, old["conclusion"])
     return rid
+
+
+def recovery_rows(city, sources):
+    """只扫描本系统写入的自动补证和续查标记，历史普通失败不追加请求。"""
+    con = _con()
+    try:
+        rows = con.execute("""SELECT * FROM records WHERE reviewed=0
+            AND conclusion IN ('待重试','待核查') AND instr(lower(address),lower(?))>0
+            AND (instr(price_check,'"smarty_resume"')>0 OR instr(price_check,'"review_after"')>0)
+            ORDER BY id""", (city,))
+        return [_row_to_dict(r) for r in rows if r["source"] in sources]
+    finally:
+        con.close()
+
+
+def claim_recovery(original, attempted_ids, budget):
+    """原记录未发生变化才能领取。复用原 ID 并保留领取前的完整快照。"""
+    rid = original["id"]
+    with _lock:
+        con = _con()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            raw = con.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
+            if (not raw or rid in attempted_ids or raw["reviewed"]
+                    or raw["conclusion"] not in ("待核查", "待重试")
+                    or _row_to_dict(raw) != original):
+                return False
+            check = json.loads(raw["price_check"] or "{}")
+            now = time.time()
+            if raw["conclusion"] == "待重试":
+                resume = check.get("smarty_resume")
+                if not resume or resume["budget"] != list(budget) or not resume["after"] <= now < resume["expires"]:
+                    return False
+            elif check.get("budget") != list(budget) or not 0 < check.get("review_after", 0) <= now:
+                return False
+            if _find_existing_record_id(con, raw["address"], raw["listing_url"], exclude_id=rid):
+                return False
+            _claim_price_retry(con, rid, original)
+            con.commit()
+            attempted_ids.add(rid)
+            return True
+        finally:
+            con.close()
 
 
 def city_listing_addresses(city: str, budget=None) -> list:
@@ -807,7 +858,7 @@ def update_record(record_id: int, *, price_check=None, **fields) -> None:
     if (price_check is None and old_conclusion in ("不通过", "待核查", "待重试")
             and (old.get("price_check") or old["notes"])
             and any(k in fields and fields[k] != old[k] for k in
-                    ("address", "listing_url", "price", "area", "notes", "conclusion", "reviewed",
+                    ("address", "listing_url", "price", "area", "agent", "phone", "email", "source", "notes", "conclusion", "reviewed",
                      "step2", "step3", "step4"))):
         # 人工修改过的淘汰决定优先，不能让旧预算标记再次覆盖。
         price_check = {"manual": True}

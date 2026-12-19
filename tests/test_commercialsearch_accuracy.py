@@ -15,6 +15,19 @@ CARD = {"url": URL, "text": ADDRESS}
 
 
 class CampusAddressTests(unittest.TestCase):
+    def test_suite_suffix_does_not_hide_other_building(self):
+        for suffix in (" #200", ", Suite 200", " Ste. 200", " Unit 200", " #200–202", " NE #200"):
+            road = "West Capitol Drive" + (" NE" if suffix.startswith(" NE") else "")
+            body = (f"19265 {road}, Brookfield, WI 53045\n1 Office Space\n"
+                    f"19275 West Capitol Drive{suffix}\nSpace Type\nGeneral Office\n"
+                    "Lease Rate\n$17.95/SF/YR\nTotal Space\n2,343 SF\nSee Details\nContacts")
+            info = search._detail_fields({"body": body})
+            self.assertTrue(info["shared_gallery"])
+            self.assertTrue(info["spaces"][0]["building_unverified"])
+            self.assertIsNone(info["spaces"][0]["monthly"])
+            same = search._detail_fields({"body": body.replace("19275", "19265")})
+            self.assertEqual(same["spaces"][0]["monthly"], 3504.74)
+
     def test_suite_with_separate_street_number_cannot_price_the_title_building(self):
         body = ("400 Airpark Center Drive, Nashville, TN 37217\n1 Office Space\n"
                 "412 Airpark Center Drive\nSpace Type\nFlex - Office\nLease Rate\n"

@@ -14,6 +14,7 @@ import httpx
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from .. import config, deepseek_client, proxy_runtime
+from . import business_check
 from ..addrutil import same_building
 from ..photo_quality import dedupe_photos
 from ..browser import (goto_retry as _goto_retry, interruptible_sleep, new_page,
@@ -94,8 +95,10 @@ def _is_shared_photo(body: bytes, tag: str) -> bool:
 
 def _strip_unit(address: str) -> str:
     """SOP：街景搜索前去掉房间号 Ste/Suite/Room。"""
-    return re.sub(r"(?:\b(?:suite|ste|room|rm|unit)\b\.?|\s#)\s*[\w-]+", " ",
-                  address, flags=re.I).strip(" ,")
+    street = re.sub(r"(?:\b(?:suite|ste|room|rm|unit)\b\.?\s*#?|\s#)\s*[\w-]+", " ",
+                    address, flags=re.I).strip(" ,")
+    street = re.sub(r"(?:\s*,\s*)+", ", ", street)
+    return re.sub(r"(\b\d{5})-\d{4}$", r"\1", street)
 
 
 def _save_photo(body: bytes, tag: str, idx: int) -> str | None:
@@ -333,7 +336,7 @@ def _view_near(page, point, pano=""):
         return None
     if not _panorama(page.url):
         try:
-            page.wait_for_url(re.compile(r",[\d.]+a,[\d.]+y,"), timeout=6000)
+            page.wait_for_url(re.compile(r",[\d.]+a,[\d.]+y,.*!1s[\w-]+!2e0(?:!|[?#]|$)"), timeout=12000)
         except PlaywrightTimeout:
             # 没有覆盖时 Maps 停留在二维地图。只处理等待全景超时，网络异常仍交给上层。
             return None
@@ -352,7 +355,7 @@ def _open_address_view(page, address):
         return None
     pin = None
     try:
-        page.wait_for_url(re.compile(r"/place/.*!3d-?[\d.]+!4d"), timeout=12000)
+        page.wait_for_url(re.compile(r"/place/.*!3d-?[\d.]+!4d"), timeout=22000)
         point = re.search(r"!3d(-?[\d.]+)!4d(-?[\d.]+)", page.url)
         if point and "/place/" in page.url:
             pin = tuple(map(float, point.groups()))
@@ -452,7 +455,7 @@ def _capture_street_views(page, address, tag):
                     return c.width > 300 && c.height > 200 && r.width > innerWidth * .5
                         && r.height > innerHeight * .5 && getComputedStyle(c).visibility !== "hidden";
                 });
-        }""", timeout=9500)
+        }""", timeout=16000)
         for delay in (2600, 3800):
             page.wait_for_timeout(delay)
             if stop_requested() or _google_blocked(page):
@@ -506,14 +509,31 @@ grab_listing_photos = _grab_listing_photos
 
 
 def _read_maps(address, tag, photos):
-    page = new_page()
-    try:
-        return _capture_street_views(page, _strip_unit(address), tag)
-    except Exception as exc:
-        return {"status": "suspect", "screenshot": "", "extra_shots": [],
-                "message": f"Google Maps 访问失败: {exc}", "detail": {}, "photos": photos}
-    finally:
-        safe_close(page)
+    started = time.monotonic()
+    for attempt in range(2):
+        if stop_requested():
+            return []
+        page = new_page()
+        try:
+            try:
+                shots = _capture_street_views(page, _strip_unit(address), tag)
+            except PlaywrightTimeout:
+                shots = []
+            if shots or stop_requested():
+                return shots
+            if _google_blocked(page):
+                return {"status": "suspect", "screenshot": "", "extra_shots": [],
+                        "message": "Google Maps 访问失败，出现验证页，停止本轮街景重试",
+                        "detail": {}, "photos": photos}
+            # 给后续识图留出时间，慢任务不叠加第二轮拍摄。
+            if attempt or time.monotonic() - started >= 90:
+                return []
+            print(f"[Google Maps] {tag} 首次未取得街景，换新页面重试一次", flush=True)
+        except Exception as exc:
+            return {"status": "suspect", "screenshot": "", "extra_shots": [],
+                    "message": f"Google Maps 访问失败: {exc}", "detail": {}, "photos": photos}
+        finally:
+            safe_close(page)
 
 
 def _select_views(shots, indices):
@@ -548,7 +568,8 @@ def grab_streetview_as_photo(address: str, tag: str) -> list:
 
 def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
                       photos: list = None, *, require_original: bool = False,
-                      shared_gallery: bool = False) -> dict:
+                      shared_gallery: bool = False, check_business: bool = False,
+                      business_search=None) -> dict:
     """网络重读只包裹图片采集，避免重复提交后续 AI 对比。"""
     street_shots = read_with_recovery(lambda: _read_maps(address, tag, photos))
     if isinstance(street_shots, dict):
@@ -568,7 +589,7 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
     result = {}
     picked = []
     try:
-        if not photos and require_original:
+        if not photos and (require_original or check_business):
             status, msg = "suspect", "无可核实的挂牌原图，不能确认同楼，街景仅供人工复核"
         elif not photos:
             picked = deepseek_client.pick_best_streetviews(
@@ -601,8 +622,16 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
         status, msg = "suspect", "没有可保存的有效建筑视角，需人工复核"
         if photos:
             result.update(conclusion="suspect", reason=msg)
+    business = None
+    if check_business and not photos:
+        business = {"status": "suspect", "reason": "缺少挂牌原图，不能确认同楼经营状态"}
+    elif check_business and status == "pass":
+        business = business_check.assess(address, result, search_enabled=business_search)
+    if business:
+        status = business["status"]
+        msg = f"经营核查 {business['reason']} | {msg}"
     ordered = selected + review
     coverage = f"入选 {len(selected)}/{len(street_shots)} 个角度"
     return {"status": status, "screenshot": ordered[0],
             "extra_shots": ordered[1:], "message": f"{msg}（街景{coverage}）",
-            "detail": result, "photos": photos or []}
+            "detail": result, "photos": photos or [], **({"business": business} if business else {})}

@@ -9,11 +9,13 @@ import traceback
 from contextlib import closing, ExitStack
 from datetime import datetime
 
+from . import recovery, smarty_retry
+from .supplement import supplement_terms
 from . import browser, campus, config, deepseek_client, email_enrich, proxy_runtime, state_cities, store, task_evidence
 from .addrutil import CITY_STATE_ZIP, clean_address, listing_parts, matches_location, same_building, unit_key
 from .candidate_dispatch import parallel_batches
 from .source_progress import SourceProgress, detail_issue
-from .browser import read_with_recovery
+from .browser import read_with_recovery, cooperative_lock, ReadDeadlineExceeded
 from .listing_quality import Evidence, Observations, space_unit, standard_matches
 from .lease_policy import office_use
 from .quote_review import quote_review_reason
@@ -429,7 +431,7 @@ class TaskRunner:
 
     def _loopnet_detail(self, url):
         # 多个工人共用一次拒绝信号。排队期间若站点已拒绝本任务，后续不再发详情请求。
-        with self._loopnet_detail_lock:
+        with cooperative_lock(self._loopnet_detail_lock, "等待LoopNet详情请求队列", lambda: self.stopped):
             if self._loopnet_denied or self.stopped:
                 return {"blocked": True}
             result = read_with_recovery(lambda: loopnet.fetch_broker_info(url))
@@ -447,6 +449,8 @@ class TaskRunner:
                 with proxy_runtime.task(lambda: self.stopped or self.approved >= target, self.emit) as ready:
                     if ready and not self.stopped:
                         self._run()
+                    elif not self.stopped:
+                        self.emit("网络恢复超时，本轮未开始采集，保留进度供重试", "warn")
             else:
                 self._run()
         except Exception as e:
@@ -607,8 +611,10 @@ class TaskRunner:
                 else:
                     self._searching.discard(label)
 
+        dispatch_abort = threading.Event()
+
         def _cancelled():
-            return self.stopped or approved >= target
+            return self.stopped or approved >= target or dispatch_abort.is_set()
         incomplete = {}
 
         def _incomplete(key, reason, blocked=False):
@@ -696,11 +702,11 @@ class TaskRunner:
                     return max(int(upper), 1)
                 lo, hi = 1, max(int(upper), 1)
                 while lo < hi:
-                    if self.stopped or approved >= target:
+                    if _cancelled():
                         return 0
                     mid = (lo + hi + 1) // 2
                     r = _read_page(mid)
-                    if self.stopped or approved >= target:
+                    if _cancelled():
                         return 0
                     if r.get("blocked") or r["status"] == "fail":
                         _incomplete(source_key, f"探测第 {mid} 页失败，未更新末页。{r['message']}")
@@ -723,7 +729,7 @@ class TaskRunner:
                     store.page_limit_set(skey, total)
                 return total
 
-            while not self.stopped and approved < target:
+            while not _cancelled():
                 if sequential:
                     # 无可靠页码的站点必须从首页顺序核对，旧的估算页数不能证明某一页存在。
                     if last_page:
@@ -768,7 +774,7 @@ class TaskRunner:
                                   + "、".join(f"第{p}页" for p in plan))
                 produced = 0
                 for page_no in list(plan):
-                    if self.stopped or approved >= target:
+                    if _cancelled():
                         return
                     if total_pages and page_no > total_pages:
                         continue
@@ -785,7 +791,7 @@ class TaskRunner:
                             return
                     else:
                         r1 = _read_page(page_no)
-                    if self.stopped or approved >= target:
+                    if _cancelled():
                         return
                     self.emit(f"步骤1结果（第{page_no}页）：{r1['message']}",
                               "pass" if r1["status"] == "pass" else "warn")
@@ -837,7 +843,7 @@ class TaskRunner:
                     deferred = 0
                     if not sequential and not total_pages and r1.get("total_pages"):
                         est = int(r1["total_pages"])
-                        if (n_workers > 1 and est > 1 and getattr(_feed, "PAGES_ESTIMATE_UNRELIABLE", False)
+                        if (est > 1 and getattr(_feed, "PAGES_ESTIMATE_UNRELIABLE", False)
                                 and getattr(_feed, "PAGE_OK_SIGNAL", False)):
                             deferred = est
                         else:
@@ -866,9 +872,11 @@ class TaskRunner:
                         c["source"] = source_key  # 记录归属哪条线（多源时按候选标记）
                         fresh.append(c)
                     # 解析、去重或末页探测期间取消，不能消耗本页。
-                    if self.stopped or approved >= target:
+                    if _cancelled():
                         return
-                    if fresh and n_workers > 1:
+                    self.emit(f"{_label} 第{page_no}页候选 {len(r1['candidates'])} 条，"
+                              f"去重后可派发 {len(fresh)} 条", "info" if fresh else "warn")
+                    if fresh:
                         # 先派发首页，下一次取批时才探测末页。取消时保留未派完的页供重查。
                         produced += len(fresh)
                         yield fresh
@@ -878,11 +886,8 @@ class TaskRunner:
                         total_pages = _confirm_pages(deferred)
                         if _cancelled():
                             return
-                    if n_workers > 1:
-                        with seen_lock:
-                            pages_to_commit.add((skey, page_no))
-                    else:
-                        store.page_mark(skey, page_no)
+                    with seen_lock:
+                        pages_to_commit.add((skey, page_no))
                     seen_pages.add(page_no)
                     if skip_known or skip_failed:
                         self.emit(f"  第{page_no}页剔除：已收录 {skip_known} 个 / 失败档案 {skip_failed} 个", "warn")
@@ -903,9 +908,6 @@ class TaskRunner:
                     # seen_addrs 的登记已移交给外层轮询生成器（yield 时登记）：
                     # 内层这里如果先登记，外层的跨源去重会把整批误判成"已见过"，
                     # 一条候选都出不去（实测 Tacoma 任务 0 记录的根因）
-                    if n_workers == 1:
-                        produced += len(fresh)
-                        yield fresh
                     if source_key in incomplete:
                         return
                 plan = []
@@ -1006,18 +1008,23 @@ class TaskRunner:
 
         suite_unavailable = object()
 
-        def _verify_suites(addrs, record_id: int, shots: list, expected_unit: str = ""):
+        def _verify_suites(addrs, record_id, shots, evidence, resume, photo_listing):
             """返回已验证地址、无匹配的 None，或通道未完成的独立标志。"""
             for s_addr in addrs or []:
                 if self.stopped:
                     return None
                 self.emit(f"  验证 {s_addr}")
-                r = smarty.verify_address(s_addr, tag=f"r{record_id}")
+                r = smarty_retry.verify_address(s_addr, tag=f"r{record_id}", verify=smarty.verify_address,
+                                                stopped=lambda: self.stopped, emit=self.emit)
+                evidence.smarty_checks.append(r["smarty_retry"])
                 shots.append(r.get("screenshot", ""))
                 if r["status"] not in ("pass", "fail"):
                     note = f"Smarty 套间验证未完成：{r['message'][:120]}"
                     store.update_record(record_id, conclusion="待重试", notes=note,
-                                        step2=f"warn：{note}", screenshots=[s for s in shots if s])
+                                        step2=f"warn：{note}", screenshots=[s for s in shots if s],
+                                        quality=evidence.snapshot(), price_check=recovery.smarty_marker(
+                                            r["smarty_retry"], budget, suite=True, resumed=bool(resume),
+                                            photo_listing=bool(photo_listing)))
                     self.emit(note, "warn")
                     if r["status"] == "quota":
                         self.stopped = True
@@ -1103,7 +1110,10 @@ class TaskRunner:
             cross_lookup.sanitize_contact(cand)
             evidence = Evidence(cand)
             previous = cand.get("_previous_address", "")
-            if store.has_record_for_address(addr, cand.get("listing_url", ""),
+            queued = cand.pop("_queued", None)
+            if queued and not isinstance(queued, recovery.Ticket):
+                return
+            if not queued and store.has_record_for_address(addr, cand.get("listing_url", ""),
                                             budget=budget, previous_address=previous):
                 self.emit(f"库内已有该地址/该链接的核查记录（不重复核查）→ {addr}", "warn")
                 return
@@ -1115,6 +1125,29 @@ class TaskRunner:
             if failed_hit:
                 self.emit(f"命中失败档案（{f_reason[:60]}），快速跳过 → {addr}", "warn")
                 return
+
+            if queued:
+                if round_ready is not None:
+                    while not round_ready.wait(0.2):
+                        if _cancelled():
+                            return
+                if _cancelled():
+                    return
+                old, resume = queued.row, queued.resume
+                if not store.claim_recovery(old, self._attempted_ids, budget):
+                    return
+                record_id = old["id"]
+                self.current_record = inflight[wid] = self._wid_tls.record_id = record_id
+                if resume:
+                    self.emit("从 Smarty 断点续查，复用已核实的报价和房源原图")
+                    card, saved, photos = recovery.restore(old)
+                    store.update_record(record_id, screenshots=photos)
+                    return _verify_remaining(wid, record_id, addr, card, saved, {}, photos,
+                                             card["listing_url"] if resume["photo_listing"] else "",
+                                             card["shared_gallery"], _lap, resume)
+                self.emit("待核查挂牌自动补证，重新读取原挂牌详情")
+                cand["_reviewed_once"] = True
+                store.update_record(record_id, price="", area="", notes="", step1=f"warn：{c_label} 重新补证")
 
             # 价格粗判：卡片上的面积常是「整栋/整层可租面积」，直接按它折算会把
             # 预算内的小套间误杀（实测 1150 N State：整层 1,440 SF × $30 = $3,600，
@@ -1152,7 +1185,7 @@ class TaskRunner:
                                or not cand.get("agent") or not cand.get("phone"))
 
             card_price = "" if c_source in BACKUP_LISTINGS and cand.get("price_uncertain") else cand.get("price", "")
-            record_id = store.insert_record({
+            record_id = queued.row["id"] if queued else store.insert_record({
                 "address": addr, "price": card_price, "quality": evidence.snapshot(),
                 "agent": cand.get("agent", ""), "phone": cand.get("phone", ""),
                 "email": cand.get("email", ""), "area": cand.get("area", ""),
@@ -1185,8 +1218,13 @@ class TaskRunner:
                 self.emit("补抓详情页（价格/经纪人/面积/套间表）...")
                 progress.update(c_source, add={"reading": 1})
                 try:
-                    info = (self._loopnet_detail(cand["listing_url"]) if c_source == "loopnet"
-                            else read_with_recovery(lambda: c_feed.fetch_broker_info(cand["listing_url"])))
+                    with browser.read_scope(lambda phase: self.emit(f"详情补抓：{phase}")):
+                        info = (self._loopnet_detail(cand["listing_url"]) if c_source == "loopnet"
+                                else read_with_recovery(lambda: c_feed.fetch_broker_info(cand["listing_url"])))
+                except ReadDeadlineExceeded as exc:
+                    info = {"status": "fail", "unverified_address": True, "retryable": False,
+                            "message": str(exc)}
+                    self.emit(f"详情补抓未完成：{exc}", "warn")
                 except Exception:
                     progress.update(c_source, detail="读取异常", issue="详情页读取异常", add={"reading": -1})
                     raise
@@ -1213,6 +1251,11 @@ class TaskRunner:
                     info = {}
                 det_addr = (info.get("address") or "").strip()
                 card_unit, det_unit = _suite_no(addr), _suite_no(det_addr)
+                if queued and (not det_addr or not same_building(addr, det_addr)):
+                    note = "自动补证未能确认同楼挂牌，保留待核查"
+                    store.update_record(record_id, conclusion="待核查", notes=note,
+                                        quality=evidence.snapshot(), price_check=recovery.review_marker(budget, attempted=True))
+                    return
                 if (not manual_urls and CITY_STATE_ZIP.search(det_addr) and not matches_location(det_addr, city, state)
                         or _different_building(addr, det_addr) or (
                         card_unit and det_unit and card_unit.casefold() != det_unit.casefold()
@@ -1292,25 +1335,40 @@ class TaskRunner:
                         for s in spaces[:6])
                               + f"（共 {len(spaces)} 个）")
 
-            spaces = campus.resolve_spaces(cand, info, spaces, self._loopnet_detail)
+            with browser.read_scope(lambda phase: self.emit(f"套间详情补抓：{phase}")):
+                spaces = campus.resolve_spaces(cand, info, spaces, self._loopnet_detail)
             evidence.unit = evidence.unit or unit_key(addr)
+            fetch_detail = None
+            if (not (need_detail or rejected_detail or cand.get("detail_loaded"))
+                    and c_source != "loopnet" and cand.get("listing_url")):
+                def fetch_detail():
+                    with browser.read_scope(lambda phase: self.emit(f"原挂牌补证：{phase}")):
+                        return read_with_recovery(lambda: c_feed.fetch_broker_info(cand["listing_url"]))
+            spaces = supplement_terms(cand, spaces, evidence, observations, record_id, detail=info,
+                                      fetch_detail=fetch_detail, stopped=_cancelled, emit=self.emit,
+                                      round_ready=round_ready)
+            if self.stopped:
+                return
             if not spaces:
                 evidence.assess()
 
             def reject_price(note, monthly=(), **fields):
                 # 只有全部相关报价都明确时，才能以预算不符淘汰。
                 status = "不通过" if monthly else "待核查"
+                check = ({"budget": budget, "monthly": list(monthly)} if monthly else
+                         recovery.review_marker(budget, attempted=bool(queued)))
                 if not monthly:
                     fields.setdefault("step1", f"warn：{c_label} {note}")
                 store.update_record(record_id, conclusion=status, notes=note,
-                                    quality=evidence.snapshot(), price_check={"budget": budget, "monthly": list(monthly)}, **fields)
+                                    quality=evidence.snapshot(), price_check=check, **fields)
 
             def review_use(excluded, unavailable=False):
                 note = "办公用途或可租套间范围待核查"
                 if excluded:
                     note = "已租或不再可租，已排除" if unavailable else "明确为非独立办公用途，已排除"
                 store.update_record(record_id, conclusion="不通过" if excluded else "待核查",
-                                    step1=f"warn：{c_label} {note}", notes=note, quality=evidence.snapshot())
+                                    step1=f"warn：{c_label} {note}", notes=note, quality=evidence.snapshot(),
+                                    price_check=None if excluded else recovery.review_marker(budget, attempted=bool(queued)))
                 self.emit(f"  {note}", "warn")
 
             if cand.get("is_campus") and not spaces:
@@ -1545,10 +1603,13 @@ class TaskRunner:
                         if self.stopped:
                             return
                         oc = office.get("conclusion", "uncertain")
+                        if shared_gallery and oc == "not_office":
+                            self.emit("  共用图库无法确认商户所属楼栋，保留候选并用目标门牌街景核实", "warn")
+                            oc = "uncertain"
                         if oc == "not_office":
                             note = f"AI 预筛：非办公房源（{office.get('reason', '')}），直接淘汰"
                             store.update_record(record_id, conclusion="不通过", notes=note)
-                            store.add_failed_address(addr, "预筛", note, building=True)
+                            store.add_failed_address(addr, "预筛", note, building=False)
                             self.emit(f"  {note}", "warn")
                             return
                         self.emit(f"  AI 预筛：{oc}（置信度 {office.get('confidence', '?')}）"
@@ -1560,12 +1621,36 @@ class TaskRunner:
                     self.emit("  未抓到房源照片，跳过预筛（街景步骤将跳过外观比对）", "warn")
             _lap("步骤1 详情页 + 照片下载 + AI 预筛")
 
+            _verify_remaining(wid, record_id, addr, cand, evidence, info, photos,
+                              photo_listing, shared_gallery, _lap)
+
+        def _verify_remaining(wid, record_id, addr, cand, evidence, info, photos,
+                              photo_listing, shared_gallery, _lap, resume=None):
+            nonlocal approved
+            c_source = cand["source"]
+            shots = list(photos[:3])
+            qualified = addr if _suite_no(addr) else _suite_hint_addr(addr, evidence.unit)
+            if resume and evidence.unit:
+                # 重新核对本轮同套间，包括原站点是否已改价。
+                evidence.compare(observations.matches(qualified, ""))
+                evidence.compare(store.matching_listing_records(qualified, c_source, exclude_id=record_id))
+                if evidence.conflicts:
+                    store.update_record(record_id, conclusion="待核查", notes="；".join(evidence.conflicts),
+                                        quality=evidence.snapshot())
+                    return
+
             # 步骤2 Smarty
             if self.stopped:
                 return
             self.current_step = "步骤2 Smarty 验证"
             self.emit("步骤2：Smarty 验证地址有效性...")
-            r2 = smarty.verify_address(addr, tag=f"r{record_id}")
+            if resume and resume["suite"]:
+                # 已核对过楼栋，只需重试原挂牌对应的房号。
+                r2 = dict(status="fail", message="Missing suite", screenshot="")
+            else:
+                r2 = smarty_retry.verify_address(addr, tag=f"r{record_id}", verify=smarty.verify_address,
+                                                 stopped=lambda: self.stopped, emit=self.emit)
+                evidence.smarty_checks.append(r2["smarty_retry"])
             shots.append(r2.get("screenshot", ""))
             self.emit(f"步骤2结果：{r2['message']}",
                       "pass" if r2["status"] == "pass" else ("error" if r2["status"] == "fail" else "warn"))
@@ -1601,7 +1686,8 @@ class TaskRunner:
 
             # 额度耗尽：停止任务而不是逐个淘汰
             if r2["status"] == "quota":
-                store.update_record(record_id, conclusion="待重试", notes="Smarty 额度耗尽，未完成验证")
+                store.update_record(record_id, conclusion="待重试", notes="Smarty 额度耗尽，未完成验证",
+                                    quality=evidence.snapshot(), price_check={})
                 self.emit(r2["message"], "error")
                 self.stopped = True
                 return
@@ -1613,10 +1699,12 @@ class TaskRunner:
                 if not expected_unit:
                     note = "地址缺少房号，挂牌未提供可核对的套间，待核查"
                     evidence.address_status = "缺少挂牌房号"
-                    store.update_record(record_id, conclusion="待核查", notes=note, quality=evidence.snapshot())
+                    store.update_record(record_id, conclusion="待核查", notes=note, quality=evidence.snapshot(),
+                                        price_check=recovery.review_marker(budget, attempted=bool(cand.get("_reviewed_once"))))
                     return
                 hint = _suite_hint_addr(addr, expected_unit) if not _suite_no(addr) else ""
-                suite_pass = _verify_suites([hint] if hint else [], record_id, shots, expected_unit)
+                suite_pass = _verify_suites([hint] if hint else [], record_id, shots,
+                                            evidence, resume, photo_listing)
                 if suite_pass is suite_unavailable or self.stopped:
                     return
                 if not suite_pass:
@@ -1641,7 +1729,9 @@ class TaskRunner:
                 # 不写失败地址档案，后续重跑仍可重新验证，避免人工队列被接口故障灌满。
                 note = f"Smarty 未完成有效验证，本轮跳过：{r2['message'][:100]}"
                 store.update_record(record_id, conclusion="待重试", notes=note,
-                                    screenshots=shots)
+                                    screenshots=shots, quality=evidence.snapshot(),
+                                    price_check=recovery.smarty_marker(r2["smarty_retry"], budget,
+                                        resumed=bool(resume), photo_listing=bool(photo_listing)))
                 self.emit(f"  {note}（不进入人工队列）", "warn")
                 return
 
@@ -1672,7 +1762,8 @@ class TaskRunner:
             job = browser.submit(lambda: streetview.check_street_view(
                 check_addr, "" if c_source == "loopnet" else photo_listing,
                 tag=f"r{record_id}", photos=photos, require_original=c_source != "cbre",
-                shared_gallery=shared_gallery))
+                shared_gallery=shared_gallery, check_business=True,
+                business_search=self.params.get("business_search")))
             try:
                 r4 = opencorporates.check_duplicates(check_addr, tag=f"r{record_id}")
             except Exception as e:
@@ -1708,6 +1799,16 @@ class TaskRunner:
                       "pass" if r4["status"] == "pass" else ("error" if r4["status"] == "fail" else "warn"))
             store.update_record(record_id, step3=f"{r3['status']}：{r3['message']}",
                                 step4=f"{r4['status']}：{r4['message']}", screenshots=[s for s in shots if s])
+            business = r3.get("business")
+            if business:
+                evidence.business = business
+                store.update_record(record_id, quality=evidence.snapshot())
+                if business["status"] != "pass" and r4["status"] != "fail":
+                    conclusion = "不通过" if business["status"] == "fail" else "待核查"
+                    note = "经营核查：" + business["reason"]
+                    store.update_record(record_id, conclusion=conclusion, notes=note)
+                    self.emit(note, "warn")
+                    return
             # 两项并行完成，明确不合格优先于另一项的暂时故障。
             if r4["status"] == "fail" or r3["status"] == "fail":
                 duplicate = r4["status"] == "fail"
@@ -1776,6 +1877,24 @@ class TaskRunner:
         approved_lock = threading.Lock()
         inflight: dict = {}  # wid → 正在核查的 record_id（异常兜底改判用）
 
+        def _with_recovery():
+            if not manual_urls and not _cancelled():
+                domains = {key: feed_of(key)[2] for key in sources}
+                tickets = list(recovery.due(city, state, budget, sources, domains))
+                if tickets:
+                    # 先启动来源读取。即使无新候选，已去重的同套间卡片仍可用于核对断点。
+                    first = next(candidate_stream, None)
+                    ready = first.get("_round_ready") if first else None
+                    for ticket in tickets:
+                        if _cancelled():
+                            return
+                        row = ticket.row
+                        yield dict(address=row["address"], source=row["source"], listing_url=row["listing_url"],
+                                   _queued=ticket, _round_ready=ready)
+                    if first is not None:
+                        yield first
+            yield from candidate_stream
+
         def _produce():
             # 生产者也要独立浏览器命名空间 "_p"：数据源搜索接口的 Chrome 用
             # chrome_profile_p 目录，绝不与工人1的主配置 chrome_profile 撞车
@@ -1784,7 +1903,7 @@ class TaskRunner:
             # 那由工人1的主配置负责）。
             try:
                 browser.set_worker_ns("_p")
-                for cand in candidate_stream:
+                for cand in _with_recovery():
                     if self.stopped:
                         break
                     while not _cancelled():
@@ -1825,7 +1944,7 @@ class TaskRunner:
             # 工人1 沿用主配置（保留 Crexi 登录态）；工人2+ 用独立配置目录 _wN
             browser.set_worker_ns(f"_w{wid}" if wid > 1 else "")
             try:
-                while not self.stopped:
+                while not _cancelled():
                     if approved >= target:
                         return
                     try:
@@ -1836,12 +1955,24 @@ class TaskRunner:
                         continue
                     if cand is None or _cancelled():
                         return
-                    if not proxy_runtime.wait_ready() or _cancelled():
-                        return
+                    worker_source = (cand.get("source") or source).strip().lower()
                     with self._stats_lock:
                         self._busy.add(wid)
-                    worker_source = (cand.get("source") or source).strip().lower()
                     progress.update(worker_source, add={"busy": 1})
+                    self._wstat(wid).update(addr=cand.get("address", ""), ts=time.time(),
+                                            started_at=time.time(), last="已领取候选，等待网络就绪", level="info")
+                    try:
+                        ready = proxy_runtime.wait_ready()
+                    except Exception:
+                        ready = False
+                    if not ready or _cancelled():
+                        if not ready and not self.stopped and approved < target:
+                            _incomplete("候选处理", "网络恢复超时，尚未核查的候选保留待重试")
+                            dispatch_abort.set()
+                        progress.update(worker_source, add={"busy": -1})
+                        with self._stats_lock:
+                            self._busy.discard(wid)
+                        return
                     self._wid_tls.record_id = None
                     self._wstat(wid).update(addr=cand.get("address", ""), ts=time.time(),
                                             started_at=time.time(), last="接收候选", level="info")
@@ -1900,7 +2031,9 @@ class TaskRunner:
         producer.join()
         if (pages_to_commit and not _cancelled() and q.empty()
                 and "候选队列" not in incomplete and "候选处理" not in incomplete):
-            store.mark_completed_pages(pages_to_commit)
+            retry_keys = {store.page_key(city, state, price_min, price_max, source=key)
+                          for key in sources if f"detail:{key}" in incomplete}
+            store.mark_completed_pages({item for item in pages_to_commit if item[0] not in retry_keys})
         with self._stats_lock:
             self._dispatch_queue = None
 
@@ -2023,7 +2156,8 @@ def recheck_steps_34(record_id: int) -> dict:
             quality = rec.get("quality") or {}
             job = browser.submit(lambda: streetview.check_street_view(
                 addr, url, tag=tag, photos=photos, require_original=rec.get("source") != "cbre",
-                shared_gallery=bool(quality.get("shared_gallery") or quality.get("building_source"))))
+                shared_gallery=bool(quality.get("shared_gallery") or quality.get("building_source")),
+                check_business=True))
             try:
                 r4 = opencorporates.check_duplicates(addr, tag=tag)
             except Exception as e:
@@ -2048,7 +2182,13 @@ def recheck_steps_34(record_id: int) -> dict:
             step3 = f"{r3['status']}：{r3['message']}"
             step4 = f"{r4['status']}：{r4['message']}"
             updates: dict = {"step3": step3, "step4": step4, "screenshots": shots}
-            if r3["status"] == "fail" or r4["status"] == "fail":
+            business = r3.get("business")
+            if business:
+                updates["quality"] = dict(quality, business=business)
+            if business and business["status"] != "pass" and r4["status"] != "fail":
+                updates.update(conclusion="不通过" if business["status"] == "fail" else "待核查",
+                               reviewed=0, notes="经营核查：" + business["reason"])
+            elif r3["status"] == "fail" or r4["status"] == "fail":
                 old_note = rec.get("notes") or ""
                 suffix = "人工判定后补充步骤3/4发现明确异常，已退回待人工，请重新复核"
                 updates.update(conclusion="待人工", reviewed=0,
