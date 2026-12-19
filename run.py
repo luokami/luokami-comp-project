@@ -105,40 +105,153 @@ def api_records_delete_batch(body: dict):
     return {"ok": True, "deleted": n}
 
 
-_email_record_lock = threading.Lock()
+_email_record_lock = threading.Lock()  # 三个手动入口共用，整批结束前不重复启动。
+_email_job_lock = threading.Lock()
+_email_expected_fields = ("created_at", "agent", "address", "phone", "listing_url")
+
+
+def _new_email_job(total=0):
+    return dict(ok=True, job_id=uuid.uuid4().hex if total else "", running=bool(total),
+                stopping=False, stopped=False, total=total, completed=0, hits=0,
+                phones=0, failed=0, current_id=None, error="")
+
+
+_email_job = _new_email_job()
+
+
+def _validate_email_options(body):
+    if (body.get("dry_run") is not False or body.get("allow_paid") is not True
+            or body.get("serper_only_paid") is not True or body.get("allow_paid_fallback") is not False
+            or type(body.get("refresh_miss", False)) is not bool):
+        raise HTTPException(400, "请确认仅使用 Serper 付费查询")
+
+
+def _email_target(item):
+    if not isinstance(item, dict):
+        raise HTTPException(400, "请选择有效记录")
+    rid, expected = item.get("record_id"), item.get("expected")
+    if (type(rid) is not int or not 0 < rid < 2**63 or not isinstance(expected, dict)
+            or not all(k in expected and (expected[k] is None or isinstance(expected[k], str))
+                       for k in _email_expected_fields)):
+        raise HTTPException(400, "请提供有效记录及其原始信息")
+    return rid, {k: expected[k] for k in _email_expected_fields}
+
+
+def _check_email_record(rid, expected, refresh):
+    from server.email_enrich import enrich_record, is_missing
+    row = store.get_record(rid)
+    if (not row or row["conclusion"] != "通过" or not is_missing(row["email"])
+            or is_missing(row["agent"]) or any(expected[k] != row[k] for k in _email_expected_fields)):
+        return {"status": "changed"}
+    if not store.config.EMAIL_ENRICH_ENABLED:
+        return {"error": "邮箱补全已关闭"}
+    if not proxy_runtime.check_once():
+        return {"error": "网络尚未就绪，请检查代理状态"}
+    return enrich_record(row, allow_paid=True, allow_paid_fallback=False,
+                         serper_only_paid=True, refresh_miss=refresh)
 
 
 @app.post("/api/email-enrich/record")
 def api_email_record(body: dict):
-    """界面逐条发起，严格限定目标，付费来源只允许 Serper。"""
-    from server.email_enrich import enrich_record, is_missing
-    rid, expected = body.get("record_id"), body.get("expected")
-    if (type(rid) is not int or rid < 1 or not isinstance(expected, dict)
-            or body.get("dry_run") is not False or body.get("allow_paid") is not True
-            or body.get("serper_only_paid") is not True or body.get("allow_paid_fallback") is not False):
-        raise HTTPException(400, "请指定记录并确认仅使用 Serper 付费查询")
+    """保留旧版同步入口，和后台任务使用相同的目标核对和权限。"""
+    _validate_email_options(body)
+    rid, expected = _email_target(body)
     if not _email_record_lock.acquire(blocking=False):
         return {"ok": False, "error": "已有邮箱正在补查，请稍后再试"}
     try:
-        row = store.get_record(rid)
-        if (not row or row["conclusion"] != "通过" or not is_missing(row["email"])
-                or not (row["agent"] or "").strip()
-                or any(k not in expected or expected[k] != row[k]
-                       for k in ("created_at", "agent", "address", "phone", "listing_url"))):
+        result = _check_email_record(rid, expected, body.get("refresh_miss", False))
+        if result.get("error"):
+            return {"ok": False, "error": result["error"]}
+        if result["status"] == "changed":
             return {"ok": False, "error": "记录已变化或不符合补查条件，请刷新"}
-        if not store.config.EMAIL_ENRICH_ENABLED:
-            return {"ok": False, "error": "邮箱补全已关闭"}
-        if not proxy_runtime.check_once():
-            return {"ok": False, "error": proxy_runtime.status()["message"]}
-        result = enrich_record(row, allow_paid=True, allow_paid_fallback=False, serper_only_paid=True,
-                               refresh_miss=body.get("refresh_miss") is True)
         return {"ok": True, "done": [{"id": rid, **result}]}
     finally:
         _email_record_lock.release()
 
 
+def _run_email_job(targets, refresh):
+    """在服务进程内串行执行。停止只阻止下一条发起，不丢弃已计费的结果。"""
+    job = _email_job
+    error = ""
+    try:
+        for rid, expected in targets:
+            with _email_job_lock:
+                if job["stopping"]:
+                    break
+                job["current_id"] = rid
+            result = _check_email_record(rid, expected, refresh)
+            if result.get("error"):
+                error = result["error"]
+                break
+            status = result["status"]
+            with _email_job_lock:
+                job["completed"] += 1
+                job["hits"] += int(status == "hit")
+                job["phones"] += int(status == "phone_only")
+                job["failed"] += int(status in {"changed", "api_error", "page_unavailable",
+                                                "directory_unavailable", "cooldown", "no_key"})
+                job["current_id"] = None
+    except Exception:
+        error = "后台补查异常中止，已完成的记录予以保留"
+    finally:
+        with _email_job_lock:
+            stopped = job["stopping"] and job["completed"] < job["total"] and not error
+            job.update(running=False, stopping=False, stopped=stopped, current_id=None, error=error)
+            _email_record_lock.release()
+
+
+@app.post("/api/email-enrich/start")
+def api_email_start(body: dict):
+    _validate_email_options(body)
+    records = body.get("records")
+    if not isinstance(records, list) or not records:
+        raise HTTPException(400, "请至少选择一条补查记录")
+    targets = [_email_target(item) for item in records]
+    if len({rid for rid, _ in targets}) != len(targets):
+        raise HTTPException(400, "补查记录不能重复")
+    with _email_job_lock:
+        if not store.config.EMAIL_ENRICH_ENABLED:
+            return dict(_email_job, ok=False, error="邮箱补全已关闭")
+        if not _email_record_lock.acquire(blocking=False):
+            return dict(_email_job, ok=False, error="已有邮箱正在补查，请稍后再试")
+        try:
+            _email_job.update(_new_email_job(len(targets)))
+            threading.Thread(target=_run_email_job, args=(targets, body.get("refresh_miss", False)),
+                             name="email-enrich", daemon=True).start()
+        except Exception:
+            _email_record_lock.release()
+            _email_job.update(running=False, error="无法启动后台补查")
+            return dict(_email_job, ok=False)
+        return dict(_email_job)
+
+
+@app.get("/api/email-enrich/status")
+def api_email_status():
+    with _email_job_lock:
+        return dict(_email_job)
+
+
+@app.post("/api/email-enrich/stop")
+def api_email_stop(body: dict):
+    with _email_job_lock:
+        if not _email_job["job_id"] or body.get("job_id") != _email_job["job_id"]:
+            return dict(_email_job, ok=False, error="补查任务已变更，请刷新进度")
+        if _email_job["running"]:
+            _email_job["stopping"] = True
+        return dict(_email_job)
+
+
 @app.post("/api/email-enrich")
 def api_email_enrich(body: dict):
+    if not _email_record_lock.acquire(blocking=False):
+        return {"ok": False, "error": "已有邮箱正在补查，请稍后再试"}
+    try:
+        return _email_enrich_batch(body)
+    finally:
+        _email_record_lock.release()
+
+
+def _email_enrich_batch(body: dict):
     """历史通过记录按免费优先补全。默认演练不调用付费接口，不写库。"""
     from server.email_enrich import enrich_record, is_missing
     from server.steps.broker_directory import BrokerCache

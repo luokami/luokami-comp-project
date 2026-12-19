@@ -93,6 +93,9 @@
   .log .pass { color: #6ee7b7; } .log .warn { color: #fcd34d; } .log .error { color: #fca5a5; }
   .shots { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 10px; }
   .shots img { width: 180px; border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in; }
+  #mailActivity { padding:10px 14px; border-left:3px solid var(--brand); background:var(--brand-soft); color:var(--brand-dark); font-size:13px; margin-bottom:12px; }
+  #mailActivity progress { accent-color:var(--brand); width:100%; height:7px; display:block; margin-top:6px; }
+  #photoToggle[hidden], #photoBody[hidden] { display:none; }
   .evidence-head { display: flex; gap: 8px 18px; align-items: baseline; flex-wrap: wrap; }
   .evidence-head h3 { font-size: 15px; }
   .evidence-head span, .evidence-meta { color: var(--muted); font-size: 12px; }
@@ -436,12 +439,15 @@
         <div class="evidence-head">
           <h3 id="evidenceTitle">本次任务 · 房源原图</h3>
           <span id="evidenceCounts" aria-live="polite"></span>
+          <button type="button" class="btn sm gray" id="photoToggle" hidden aria-expanded="true" aria-controls="photoBody">收起原图</button>
         </div>
-        <div class="evidence-list" id="evidenceRecords"></div>
-        <details id="noPhotoGroup" hidden>
-          <summary>无原图记录（<span id="noPhotoCount">0</span> 条）</summary>
-          <div id="noPhotoRecords"></div>
-        </details>
+        <div id="photoBody">
+          <div class="evidence-list" id="evidenceRecords"></div>
+          <details id="noPhotoGroup" hidden>
+            <summary>无原图记录（<span id="noPhotoCount">0</span> 条）</summary>
+            <div id="noPhotoRecords"></div>
+          </details>
+        </div>
         <details id="platformScreens" hidden>
           <summary>平台列表截图（仅供排查，<span id="platformCount">0</span> 张）</summary>
           <div class="shots" id="shots"></div>
@@ -502,6 +508,10 @@
         <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></svg>
         <b>邮箱获取链路</b><span>联系人 → 免费渠道 → Serper 搜索 → 邮箱核实 → XLSX</span><b>查看与补查 ›</b>
       </button>
+      <div id="mailActivity" hidden role="status">
+        <span id="mailActivityText"></span>
+        <progress id="mailMeter" aria-label="邮箱补查进度"></progress>
+      </div>
       <div class="rec-stats" id="recStats"></div>
       <div style="overflow-x:auto">
         <table>
@@ -856,7 +866,15 @@ document.addEventListener("error", e => {
 
 /* 每条核查记录一个位置。刷新时按任务日志回放，已结束的任务从本地快照恢复。 */
 let gallery = null;
+function setPhotosOpen(open) {
+  $("#photoBody").hidden = !open;
+  $("#photoToggle").setAttribute("aria-expanded", String(open));
+  $("#photoToggle").textContent = open ? "收起原图" : "展开原图";
+}
+$("#photoToggle").onclick = () => setPhotosOpen($("#photoBody").hidden);
 function resetEvidence(taskId, previous = false) {
+  $("#photoToggle").hidden = !previous;
+  setPhotosOpen(!previous);
   gallery = {taskId, records: new Map(), screenshots: new Set(), withPhotos: 0, photos: 0};
   $("#taskEvidence").hidden = false;
   $("#evidenceTitle").textContent = (previous ? "上次任务" : "本次任务") + " · 房源原图";
@@ -1318,7 +1336,12 @@ function listen(taskId) {
       o.state.textContent = disconnected ? "状态未知" : "已停止";
     });
     if (disconnected) appendLog("日志连接中断，任务可能仍在运行。请刷新页面重新连接。", "warn");
-    else appendLog("—— 任务结束 ——", "pass");
+    else {
+      appendLog("—— 任务结束 ——", "pass");
+      $("#photoToggle").hidden = false;
+      setPhotosOpen(false);
+      $("#evidenceTitle").textContent = "上次任务 · 房源原图";
+    }
   }
   es.addEventListener("done", m => finish(false, m));
   es.onerror = () => finish(true);
@@ -1749,14 +1772,86 @@ function renderMailPath(row, count) {
 const mailMissingValues = new Set(["", "请联系该官网工作人员", "请联系官网工作人员", "请联系官网",
   "未知", "contact", "contact the broker", "n/a", "na", "-", "null", "none"]);
 const mailMissing = value => mailMissingValues.has(String(value || "").trim().toLowerCase());
-let mailBusy = false, mailStopRequested = false;
+let mailBusy = false, mailJob = null, mailTimer = null, mailVersion = 0;
+function mailMessage(text) {
+  $("#mailProgress").textContent = text;
+  $("#mailActivityText").textContent = text;
+  $("#mailActivity").hidden = !text;
+  $("#mailMeter").hidden = !mailJob?.running;
+  $("#mailMeter").style.display = mailJob?.running ? "block" : "none";
+  $("#mailMeter").max = mailJob?.total || 1;
+  $("#mailMeter").value = mailJob?.completed || 0;
+}
+function mailControls(busy) {
+  mailBusy = busy;
+  $("#mailRun").disabled = busy || !$("#mailRun").onclick;
+  $("#mailExport").disabled = busy;
+  $("#mailStop").hidden = !mailJob?.running;
+  $("#mailStop").disabled = !!mailJob?.stopping;
+}
+async function syncMail(action = "status", payload) {
+  const version = ++mailVersion;
+  clearTimeout(mailTimer);
+  if (action !== "status") {
+    mailControls(true);
+    $("#mailStop").disabled = true;
+    mailMessage(action === "start" ? "正在提交后台任务…" : "正在请求停止后续补查…");
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  try {
+    const response = await fetch("/api/email-enrich/" + action, payload ?
+      {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload), signal:controller.signal} :
+      {cache:"no-store", signal:controller.signal});
+    const job = await response.json();
+    if (version !== mailVersion) return;
+    if (!response.ok || !job.ok) {
+      if (action === "status") throw new Error();
+      alert(job.error || (typeof job.detail === "string" ? job.detail : "操作失败，请刷新任务状态"));
+      return syncMail();
+    }
+    const previous = mailJob;
+    mailJob = job;
+    const refresh = !job.running && (previous?.running || action === "start" ||
+      (job.job_id && previous?.job_id !== job.job_id && mailAppliedFilters));
+    mailControls(job.running || !!refresh);
+    const state = job.stopping && job.running ? "正在完成当前记录" :
+      job.running ? "后台补查中" : job.error ? "补查中断" : job.stopped ? "已停止" : "补查结束";
+    const progress = job.job_id ? state + " · " + job.completed + "/" + job.total +
+      " · 补齐邮箱 " + job.hits + " · 仅补电话 " + job.phones +
+      (job.failed ? " · 异常或变更 " + job.failed : "") + (job.error ? " · " + job.error : "") : "";
+    mailMessage(progress + (job.running ? " · 可关闭弹窗或刷新页面" : ""));
+    if (refresh) {
+      try { await loadRecords(false, controller.signal); }
+      catch {
+        if (version !== mailVersion) return;
+        mailAppliedFilters = "";
+        mailRows.clear();
+        $("#mailRun").onclick = null;
+        mailMessage(progress + " · 记录刷新失败，请关闭后重新打开补查窗口");
+      }
+      if (version === mailVersion) {
+        mailControls(false);
+        if ($("#mailPath").open) setMailPicker(mailRows.get($("#mailPick").value));
+      }
+    }
+  } catch {
+    if (version !== mailVersion) return;
+    mailControls(true);
+    mailMessage("暂时无法确认后台进度，正在重新连接。请勿重复提交。");
+  } finally {
+    clearTimeout(timeout);
+    if (version === mailVersion) mailTimer = setTimeout(syncMail, mailBusy ? 1800 : 15000);
+  }
+}
 function setMailPicker(selected) {
   const pick = $("#mailPick");
   const rows = new Map([...mailRows].filter(([, r]) => r.conclusion === "通过" || r === selected));
   const passed = [...rows.values()].filter(r => r.conclusion === "通过");
   const full = passed.filter(r => r.direct_links?.phone && r.direct_links?.email).length;
-  const need = passed.filter(r => !mailMissing(r.agent) && !mailMissing(r.phone) && mailMissing(r.email)).length;
-  pick.replaceChildren(new Option("批量补查 · 有电话缺邮箱 " + need + " 条 · 三项齐全 " + full + " 条", ""));
+  const pending = passed.filter(r => !mailMissing(r.agent) && mailMissing(r.email));
+  const withPhone = pending.filter(r => !mailMissing(r.phone)).length;
+  pick.replaceChildren(new Option("待补查 " + pending.length + " 条（有电话 " + withPhone + " 条） · 三项齐全 " + full + " 条", ""));
   for (const [id, r] of rows) {
     const state = r.quality?.email_trace?.status;
     pick.add(new Option("#" + (r.seq || id) + " · " + (state ? mailLabel(state, true) : "暂无轨迹") +
@@ -1765,12 +1860,11 @@ function setMailPicker(selected) {
   pick.value = selected ? String(selected.id) : "";
   pick.onchange = () => {
     const row = rows.get(pick.value);
-    const todo = (row ? [row] : [...rows.values()]).filter(r =>
-      r.conclusion === "通过" && !mailMissing(r.agent) && mailMissing(r.email));
+    const todo = row ? pending.filter(r => r.id === row.id) : pending;
     renderMailPath(row, rows.size);
     $("#mailRun").textContent = row ? "补查此条邮箱" : "补查缺失邮箱（" + todo.length + "）";
     $("#mailRun").disabled = mailBusy || !todo.length;
-    $("#mailRun").onclick = () => runMailLookup(todo, row);
+    $("#mailRun").onclick = todo.length ? () => runMailLookup(todo, row) : null;
     $("#mailScope").textContent = (row ? "仅补查所选记录。" : "批量包含当前筛选中未展开的记录，与表格勾选无关。") +
       "仅限已通过、有联系人且缺邮箱的房源。可能消耗 Serper 额度。";
   };
@@ -1786,64 +1880,24 @@ async function openMailPath(selected) {
       if (!selected) return alert("当前记录已不在筛选结果中，请重新选择。");
     }
   }
-  if (!mailBusy) $("#mailProgress").textContent = "";
+  if (!mailBusy) syncMail();
   setMailPicker(selected);
   $("#mailPath").showModal();
 }
 async function runMailLookup(todo, selected) {
   if (mailBusy || !todo.length) return;
   const target = selected ? "所选记录 #" + (selected.seq || selected.id) : "当前筛选中的 " + todo.length + " 条记录（含未展开记录）";
-  if (!confirm("确认补查" + target + "？补查范围与表格勾选无关。优先查询免费渠道，忽略上次未找到邮箱的缓存，同一经纪人也会按房源分别查询，每条最多发起两次 Serper 搜索，可能消耗额度。不会调用 Apollo 或 Hunter。核实后会保存缺失的邮箱或电话。")) return;
-  mailBusy = true;
-  mailStopRequested = false;
-  const progress = $("#mailProgress");
-  $("#mailPick").disabled = $("#mailRun").disabled = $("#mailExport").disabled = true;
-  $("#mailStop").hidden = todo.length < 2;
-  $("#mailStop").disabled = false;
-  let completed = 0, hits = 0, phones = 0, reason = "";
-  const stats = () => "已处理 " + completed + "/" + todo.length + " · 补齐邮箱 " + hits + " · 仅补电话 " + phones;
-  try {
-    for (const r of todo) {
-      if (mailStopRequested) break;
-      progress.textContent = stats() + " · 正在补查 #" + (r.seq || r.id);
-      const {created_at, agent, address, phone, listing_url} = r;
-      const response = await fetch("/api/email-enrich/record", {
-        method:"POST", headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({record_id:r.id, expected:{created_at, agent, address, phone, listing_url},
-          limit:1, dry_run:false, allow_paid:true, allow_paid_fallback:false, serper_only_paid:true, refresh_miss:true})
-      });
-      const data = await response.json();
-      const result = data.done?.[0];
-      if (!response.ok || !data.ok || !result || String(result.id) !== String(r.id)) {
-        reason = "已中止 · " + (data.error || (typeof data.detail === "string" ? data.detail : "请刷新记录并检查服务版本"));
-        break;
-      }
-      completed++;
-      if (result.status === "hit") hits++;
-      if (result.status === "phone_only") phones++;
-      if (result.email_trace) renderMailPath({...r, phone:result.phone || r.phone, email:result.email || r.email, quality:{...r.quality,
-        email_trace:result.email_trace, contacts:{email:{source:result.source}}}}, todo.length);
-      progress.textContent = stats() + " · " + mailLabel(result.status, true);
-    }
-  } catch {
-    reason = "已中止 · 请求异常，请刷新记录确认保存结果";
-  } finally {
-    if (!reason) reason = completed < todo.length ? "已停止后续补查" : "补查结束";
-    try { await loadRecords(false); }
-    catch { reason += " · 记录刷新失败，请手动刷新"; }
-    mailBusy = false;
-    $("#mailPick").disabled = $("#mailExport").disabled = false;
-    $("#mailStop").hidden = true;
-    setMailPicker(selected && mailRows.get(String(selected.id)));
-    progress.textContent = reason + " · " + stats();
-  }
+  if (!confirm("确认在后台补查" + target + "？关闭页面不会停止任务，停止后续需点击停止按钮。补查范围与表格勾选无关。优先查询免费渠道，忽略上次未找到邮箱的缓存，同一经纪人按房源分别查询，与自动采集同时运行可能重复计费。每条最多发起两次 Serper 搜索，可能消耗额度。不会调用 Apollo 或 Hunter。核实后会保存缺失的邮箱或电话。")) return;
+  const records = todo.map(({id, created_at, agent, address, phone, listing_url}) => ({
+    record_id:id, expected:{created_at, agent, address, phone, listing_url}
+  }));
+  await syncMail("start", {records, dry_run:false, allow_paid:true, allow_paid_fallback:false,
+    serper_only_paid:true, refresh_miss:true});
 }
 $("#mailStop").onclick = () => {
-  mailStopRequested = true;
-  $("#mailStop").disabled = true;
-  $("#mailProgress").textContent = "正在等待当前请求结束，后续记录将不再补查。";
+  if (mailJob?.running && !mailJob.stopping) syncMail("stop", {job_id:mailJob.job_id});
 };
-$("#mailPath").onclose = () => { if (mailBusy) mailStopRequested = true; };
+syncMail();
 $("#mailExport").onclick = () => {
   const complete = $("#mailComplete").checked;
   if (complete && ["", "通过"].includes($("#recFilter").value) &&
@@ -1858,7 +1912,7 @@ $("#recordsBody").addEventListener("click", event => {
   if (button) openMailPath(mailRows.get(button.dataset.mailId));
 });
 
-async function loadRecords(reset = true) {
+async function loadRecords(reset = true, signal = undefined) {
   const request = ++recordsRequest;
   const filters = mailFilterKey();
   if (!reset && !recIdPicked.size) {
@@ -1891,9 +1945,9 @@ async function loadRecords(reset = true) {
   if (src) dqs.set("source", src);
   if ($("#recDirect").checked) [qs, sqs, dqs].forEach(params => params.set("direct_only", "true"));
   const [recs, stats, dates] = await Promise.all([
-    fetch("/api/records?" + qs.toString()).then(r => r.json()),
-    fetch("/api/records/stats?" + sqs.toString()).then(r => r.ok ? r.json() : null).catch(() => null),
-    fetch("/api/records/dates?" + dqs.toString()).then(r => r.ok ? r.json() : []).catch(() => []),
+    fetch("/api/records?" + qs.toString(), {signal}).then(r => r.json()),
+    fetch("/api/records/stats?" + sqs.toString(), {signal}).then(r => r.ok ? r.json() : null).catch(() => null),
+    fetch("/api/records/dates?" + dqs.toString(), {signal}).then(r => r.ok ? r.json() : []).catch(() => []),
   ]);
   if (request !== recordsRequest) return;
   recordIds = new Map(recs.map(r => [r.seq || r.id, r.id]));
