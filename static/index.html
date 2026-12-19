@@ -252,6 +252,43 @@
   .log-head { margin-top: 20px; display: flex; align-items: center; justify-content: space-between;
               gap: 10px; font-size: 13px; color: #4b5563; font-weight: 600; }
   .hint { font-size: 12px; color: var(--muted-2); }
+  .mail-entry, .mail-row { display:flex; align-items:center; gap:10px; background:var(--brand-soft); color:var(--brand-dark); border:1px solid transparent; border-radius:9px; cursor:pointer; font:inherit; }
+  .mail-entry { width:100%; margin:14px 0; padding:12px 15px; font-size:14px; text-align:left; }
+  .mail-entry span { color:var(--ink-2); font-size:13px; }
+  .mail-entry b:last-child { margin-left:auto; font-size:13px; }
+  .mail-row { margin-top:6px; padding:4px 8px; font-size:12px; text-align:left; }
+  .mail-entry:hover, .mail-row:hover { border-color:var(--brand); }
+  #mailPath { width:min(620px,94vw); max-height:90dvh; margin:auto; border:none; border-radius:16px; color:var(--ink); box-shadow:0 18px 60px #0f172a33; font-size:14px; line-height:1.6; }
+  #mailPath[open] { display:flex; flex-direction:column; }
+  #mailPath::backdrop { background:#0f172a70; }
+  #mailPath header { padding:18px 22px 14px; display:flex; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:1px solid var(--border); }
+  #mailPath h2 { font-size:18px; margin-right:auto; }
+  #mailPick { width:100%; min-width:0; padding:8px; color:var(--ink-2); border:1px solid var(--border-strong); border-radius:8px; font:inherit; }
+  #mailDetail { overflow:auto; overscroll-behavior:contain; padding:16px 22px; overflow-wrap:anywhere; }
+  #mailDetail p { margin:6px 0; color:var(--muted); font-size:13px; }
+  #mailDetail ol { list-style:none; margin:14px 0; counter-reset:mail-step; }
+  #mailDetail li { position:relative; padding:0 0 16px 38px; counter-increment:mail-step; }
+  #mailDetail li::before { content:counter(mail-step); position:absolute; top:0; left:0; width:26px; line-height:26px; border-radius:50%; text-align:center; background:var(--brand-soft); color:var(--brand-dark); font-weight:bold; font-size:12px; }
+  #mailDetail li:not(:last-child)::after { content:""; position:absolute; left:12px; top:28px; bottom:2px; width:2px; background:var(--border); }
+  #mailDetail li:last-child { padding-bottom:0; }
+  .mail-stage { display:flex; flex-wrap:wrap; align-items:center; gap:5px 10px; min-height:26px; }
+  .mail-stage strong { margin-right:auto; }
+  .mail-stage small { color:var(--muted); font-variant-numeric:tabular-nums; }
+  .mail-tag { padding:2px 8px; border-radius:6px; color:var(--ink-2); background:var(--bg); font-size:13px; }
+  .mail-tag.good { color:var(--ok); background:var(--ok-soft); }
+  .mail-tag.issue { color:var(--bad); background:var(--bad-soft); }
+  .mail-tag.notice { color:var(--warn); background:var(--warn-soft); }
+  .mail-summary { padding:12px; border-radius:10px; background:var(--bg); margin-bottom:14px; }
+  #mailPath footer { border-top:1px solid var(--border); padding:12px 22px; font-size:12px; color:var(--muted); max-height:40dvh; overflow:auto; }
+  #mailPath footer div { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:4px 0 8px; }
+  #mailPath [hidden] { display:none; }
+  #mailPath button:disabled { opacity:.55; cursor:not-allowed; }
+  #mailProgress { color:var(--brand-dark); font-weight:600; overflow-wrap:anywhere; }
+  @media(max-width:640px) {
+    .mail-entry span { display:none; }
+    #mailPath header, #mailDetail { padding:14px; }
+    .mail-stage strong { flex-basis:100%; }
+  }
 </style>
 </head>
 <body>
@@ -461,6 +498,10 @@
           <button class="btn sm red" id="clearHistoryBtn">清空历史</button>
         </div>
       </div>
+      <button class="mail-entry" id="mailOverview" type="button" aria-haspopup="dialog">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></svg>
+        <b>邮箱获取链路</b><span>联系人 → 免费渠道 → Serper 搜索 → 邮箱核实 → XLSX</span><b>查看与补查 ›</b>
+      </button>
       <div class="rec-stats" id="recStats"></div>
       <div style="overflow-x:auto">
         <table>
@@ -470,6 +511,26 @@
       </div>
     </div>
   </div>
+
+  <dialog id="mailPath" aria-labelledby="mailTitle">
+    <header>
+      <h2 id="mailTitle">邮箱获取链路</h2>
+      <form method="dialog"><button type="submit" class="btn sm gray">关闭</button></form>
+      <select id="mailPick" aria-label="切换流程说明或当前筛选中的通过记录" autofocus></select>
+    </header>
+    <div id="mailDetail" tabindex="0" aria-live="polite"></div>
+    <footer>
+      <p id="mailProgress" role="status"></p>
+      <div>
+        <button type="button" class="btn sm" id="mailRun">补查缺失邮箱</button>
+        <button type="button" class="btn sm red" id="mailStop" hidden>停止后续</button>
+        <button type="button" class="btn sm gray" id="mailExport">导出通过记录 XLSX</button>
+        <label><input type="checkbox" id="mailComplete"> 仅三项齐全</label>
+      </div>
+      <p id="mailScope"></p>
+      <p>导出跟随关键词、数据源、日期和直联筛选，包含所有符合条件的通过记录。勾选后只保留具名联系人、有效格式电话和非公共邮箱齐全的记录，不保证接通或送达。</p>
+    </footer>
+  </dialog>
 
   <!-- 记录新增/编辑弹窗 -->
   <div id="recModal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:98; align-items:center; justify-content:center">
@@ -1316,10 +1377,12 @@ function appendLog(msg, level) {
 }
 
 /* ---------- 核查记录 ---------- */
-$("#exportBtn").onclick = () => {
+$("#exportBtn").onclick = () => exportPassedRecords();
+function exportPassedRecords(completeOnly = false) {
   // 导出跟随当前筛选（数据源 + 日期）：选了哪天就只导那天的通过记录
   const src = $("#recSource").value, date = $("#recDate").value;
   window.open("/api/export?conclusion=" + encodeURIComponent("通过")
+              + (completeOnly ? "&complete_only=true" : "")
               + ($("#recDirect").checked ? "&direct_only=true" : "")
               + "&keyword=" + encodeURIComponent($("#recKeyword").value.trim())
               + (src ? "&source=" + encodeURIComponent(src) : "")
@@ -1339,7 +1402,7 @@ $("#exportBtn").onclick = () => {
       }
     } catch (e) { clearInterval(timer); }
   }, 5000);
-};
+}
 /* 单条导出：只把这一条记录导成 Excel */
 function exportOne(id, conclusion) {
   /* 行内导出传的是物理主键 id，必须标 by=physical，避免被当成显示ID再翻译一次 */
@@ -1605,8 +1668,199 @@ function contactCell(row, field) {
   return link?.startsWith(scheme) ? '<a href="' + esc(link) + '">' + value + '</a>' : value;
 }
 
+const mailStates = new Map(Object.entries({
+  hit:"找到候选邮箱", miss:"未匹配到邮箱", phone_only:"仅找到电话", ok:"已核对",
+  no_identity:"身份信息不足或冲突", conflict:"联系人资料冲突", unverified:"身份或邮箱未核实",
+  low_score:"置信度未达标", no_domain:"无可核实域名", no_key:"未配置密钥",
+  free_miss:"免费渠道未匹配，未启用付费查询", fallback_off:"未开启付费兜底",
+  blocked:"访问受限", unavailable:"服务暂不可用", directory_unavailable:"协会名录暂不可用",
+  page_unavailable:"页面暂不可用", api_error:"请求异常", cooldown:"服务冷却中",
+  disabled:"补全已关闭", existing:"已有邮箱", stopped:"任务已停止", changed:"记录已变更",
+  unsupported:"名录不支持此查询", skip:"已跳过", skipped:"已跳过"
+}));
+const mailGuide = [
+  ["补全条件与身份核对", "核查通过、缺少邮箱且补全已开启时，先核对经纪人身份。"],
+  ["历史名片", "查找与当前经纪人匹配且有来源证据的联系信息。"],
+  ["协会名录 · SIOR / CCIM", "核对会员资料。如果只找到电话，可用于后续身份核对。"],
+  ["经纪公司官网", "有可核实域名时，匹配公司官网上的经纪人资料。"],
+  ["Serper · 搜索邮箱", "先用姓名和公司域名等信息搜索。未命中时再补充搜索，并筛查可能的团队介绍页。命中缓存时重新核对身份。"],
+  ["付费来源范围", "本窗口只允许 Serper。自动采集按系统配置执行，可能使用 Apollo 或 Hunter。"],
+  ["核实并保存", "候选邮箱通过校验后才会保存。身份冲突或置信度不足时停止。"]
+];
+let mailRows = new Map(), mailAppliedFilters = "";
+function mailFilterKey() {
+  return JSON.stringify([$("#recKeyword").value.trim(), $("#recFilter").value,
+    $("#recSource").value, $("#recDate").value, $("#recDirect").checked]);
+}
+function mailDuration(ms) {
+  return Number.isFinite(ms) && ms >= 0 ? (ms < 1000 ? ms + " 毫秒" : (ms / 1000).toFixed(2) + " 秒") : "";
+}
+function mailLabel(status, final) {
+  if (final && status === "hit") return "已保存邮箱";
+  if (final && status === "phone_only") return "仅补全电话";
+  return mailStates.get(status) || "状态未知";
+}
+function mailTag(status, final = false) {
+  const tone = ["hit","ok"].includes(status) ? "good" :
+    ["conflict","api_error","blocked","unavailable","directory_unavailable","page_unavailable"].includes(status) ? "issue" :
+    ["low_score","phone_only","no_identity","unverified","cooldown"].includes(status) ? "notice" : "";
+  return '<span class="mail-tag ' + tone + '">' + mailLabel(status, final) + '</span>';
+}
+function mailButton(r) {
+  const trace = r.quality?.email_trace;
+  const label = trace ? mailLabel(trace.status, true) : "暂无轨迹";
+  return '<button class="mail-row" type="button" aria-haspopup="dialog" data-mail-id="' +
+    esc(r.id) + '">查看链路 · ' + label + ' ›</button>';
+}
+function renderMailPath(row, count) {
+  const detail = $("#mailDetail");
+  if (!row) {
+    detail.innerHTML = '<b>流程说明</b><p>找到可信邮箱或遇到停止条件时，后续步骤会跳过。查看链路不会发起邮箱查询。</p>' +
+      '<ol>' + mailGuide.map(([name, note]) => '<li><b>' + name + '</b><p>' + note + '</p></li>').join("") + '</ol>' +
+      '<p>' + (count ? '从上方选择记录，查看最近一次保存的实际步骤。' : '当前筛选中暂无通过记录。') + '</p>';
+  } else {
+    const trace = row.quality?.email_trace;
+    const steps = Array.isArray(trace?.steps) ? trace.steps.filter(s => s && typeof s === "object") : [];
+    const evidence = row.quality?.contacts?.email || {};
+    const source = evidence.source || (trace?.status === "hit" && trace.steps?.some(s => s.name === "Serper" && s.status === "hit") ? "Serper" : "");
+    const proof = (Number.isFinite(evidence.score) && evidence.score > 0 ? " · 匹配分 " + evidence.score : "") +
+      (/^https?:\/\//i.test(evidence.url || "") ? ' · <a target="_blank" rel="noopener noreferrer" href="' + esc(evidence.url) + '">来源页面</a>' : "");
+    const at = trace?.at ? new Date(trace.at) : null;
+    const meta = [at && Number.isFinite(at.getTime()) ? at.toLocaleString("zh-CN") : "",
+                  mailDuration(trace?.ms) && "总耗时 " + mailDuration(trace.ms)].filter(Boolean).join(" · ");
+    const summary = '<div class="mail-summary"><b>' + esc(row.address || "未记录地址") + '</b><p>' +
+      [row.source, row.agent, row.conclusion].filter(Boolean).map(esc).join(" · ") + '</p>电话　' +
+      (mailMissing(row.phone) ? '—' : esc(row.phone)) + '<br>当前邮箱　' +
+      (mailMissing(row.email) ? '—' : esc(row.email) + '<p>邮箱来源　' + esc(source || "未记录") + proof + '</p>') +
+      (row.conclusion === "通过" && row.direct_links?.email && row.direct_links?.phone ?
+        '<p>三项齐全 · 未验证接通或送达</p>' : '') + '</div>';
+    detail.innerHTML = summary + (trace ?
+      '<div class="mail-stage"><strong>最近一次补全结果</strong>' + mailTag(trace.status, true) + '</div>' +
+      (meta ? '<p>' + esc(meta) + '</p>' : '') +
+      (steps.length ? '<ol>' + steps.filter((s,i) => !(s.name === "Serper" && i && steps[i-1].name?.startsWith("Serper · ") && steps[i-1].status === s.status)).map(s => '<li><div class="mail-stage"><strong>' + esc(s.name || "未知步骤") +
+        '</strong>' + (s.cached ? '<small>来自缓存</small>' : '') + '<small>' + mailDuration(s.ms) +
+        '</small>' + mailTag(s.status) + '</div></li>').join("") + '</ol>' : '<p>没有保存分步明细。</p>') +
+      '<p>仅展示已记录的步骤。候选邮箱需要通过校验后才会保存。</p>' :
+      '<b>暂无补全轨迹</b><p>这条记录没有保存查询过程。历史记录、已有邮箱或未进入补全流程的记录都可能没有轨迹。</p>');
+  }
+  detail.scrollTop = 0;
+}
+// 与 server.steps.contact_quality.is_missing_contact 的占位值保持一致。
+const mailMissingValues = new Set(["", "请联系该官网工作人员", "请联系官网工作人员", "请联系官网",
+  "未知", "contact", "contact the broker", "n/a", "na", "-", "null", "none"]);
+const mailMissing = value => mailMissingValues.has(String(value || "").trim().toLowerCase());
+let mailBusy = false, mailStopRequested = false;
+function setMailPicker(selected) {
+  const pick = $("#mailPick");
+  const rows = new Map([...mailRows].filter(([, r]) => r.conclusion === "通过" || r === selected));
+  const passed = [...rows.values()].filter(r => r.conclusion === "通过");
+  const full = passed.filter(r => r.direct_links?.phone && r.direct_links?.email).length;
+  const need = passed.filter(r => !mailMissing(r.agent) && !mailMissing(r.phone) && mailMissing(r.email)).length;
+  pick.replaceChildren(new Option("批量补查 · 有电话缺邮箱 " + need + " 条 · 三项齐全 " + full + " 条", ""));
+  for (const [id, r] of rows) {
+    const state = r.quality?.email_trace?.status;
+    pick.add(new Option("#" + (r.seq || id) + " · " + (state ? mailLabel(state, true) : "暂无轨迹") +
+      " · " + (r.address || "未记录地址"), id));
+  }
+  pick.value = selected ? String(selected.id) : "";
+  pick.onchange = () => {
+    const row = rows.get(pick.value);
+    const todo = (row ? [row] : [...rows.values()]).filter(r =>
+      r.conclusion === "通过" && !mailMissing(r.agent) && mailMissing(r.email));
+    renderMailPath(row, rows.size);
+    $("#mailRun").textContent = row ? "补查此条邮箱" : "补查缺失邮箱（" + todo.length + "）";
+    $("#mailRun").disabled = mailBusy || !todo.length;
+    $("#mailRun").onclick = () => runMailLookup(todo, row);
+    $("#mailScope").textContent = (row ? "仅补查所选记录。" : "批量包含当前筛选中未展开的记录，与表格勾选无关。") +
+      "仅限已通过、有联系人且缺邮箱的房源。可能消耗 Serper 额度。";
+  };
+  pick.onchange();
+}
+async function openMailPath(selected) {
+  if (mailAppliedFilters !== mailFilterKey()) {
+    try { await loadRecords(); }
+    catch { return alert("筛选结果刷新失败，请重试。"); }
+    if (mailAppliedFilters !== mailFilterKey() || $("#mailPath").open) return;
+    if (selected) {
+      selected = mailRows.get(String(selected.id));
+      if (!selected) return alert("当前记录已不在筛选结果中，请重新选择。");
+    }
+  }
+  if (!mailBusy) $("#mailProgress").textContent = "";
+  setMailPicker(selected);
+  $("#mailPath").showModal();
+}
+async function runMailLookup(todo, selected) {
+  if (mailBusy || !todo.length) return;
+  const target = selected ? "所选记录 #" + (selected.seq || selected.id) : "当前筛选中的 " + todo.length + " 条记录（含未展开记录）";
+  if (!confirm("确认补查" + target + "？补查范围与表格勾选无关。优先查询免费渠道，忽略上次未找到邮箱的缓存，同一经纪人也会按房源分别查询，每条最多发起两次 Serper 搜索，可能消耗额度。不会调用 Apollo 或 Hunter。核实后会保存缺失的邮箱或电话。")) return;
+  mailBusy = true;
+  mailStopRequested = false;
+  const progress = $("#mailProgress");
+  $("#mailPick").disabled = $("#mailRun").disabled = $("#mailExport").disabled = true;
+  $("#mailStop").hidden = todo.length < 2;
+  $("#mailStop").disabled = false;
+  let completed = 0, hits = 0, phones = 0, reason = "";
+  const stats = () => "已处理 " + completed + "/" + todo.length + " · 补齐邮箱 " + hits + " · 仅补电话 " + phones;
+  try {
+    for (const r of todo) {
+      if (mailStopRequested) break;
+      progress.textContent = stats() + " · 正在补查 #" + (r.seq || r.id);
+      const {created_at, agent, address, phone, listing_url} = r;
+      const response = await fetch("/api/email-enrich/record", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({record_id:r.id, expected:{created_at, agent, address, phone, listing_url},
+          limit:1, dry_run:false, allow_paid:true, allow_paid_fallback:false, serper_only_paid:true, refresh_miss:true})
+      });
+      const data = await response.json();
+      const result = data.done?.[0];
+      if (!response.ok || !data.ok || !result || String(result.id) !== String(r.id)) {
+        reason = "已中止 · " + (data.error || (typeof data.detail === "string" ? data.detail : "请刷新记录并检查服务版本"));
+        break;
+      }
+      completed++;
+      if (result.status === "hit") hits++;
+      if (result.status === "phone_only") phones++;
+      if (result.email_trace) renderMailPath({...r, phone:result.phone || r.phone, email:result.email || r.email, quality:{...r.quality,
+        email_trace:result.email_trace, contacts:{email:{source:result.source}}}}, todo.length);
+      progress.textContent = stats() + " · " + mailLabel(result.status, true);
+    }
+  } catch {
+    reason = "已中止 · 请求异常，请刷新记录确认保存结果";
+  } finally {
+    if (!reason) reason = completed < todo.length ? "已停止后续补查" : "补查结束";
+    try { await loadRecords(false); }
+    catch { reason += " · 记录刷新失败，请手动刷新"; }
+    mailBusy = false;
+    $("#mailPick").disabled = $("#mailExport").disabled = false;
+    $("#mailStop").hidden = true;
+    setMailPicker(selected && mailRows.get(String(selected.id)));
+    progress.textContent = reason + " · " + stats();
+  }
+}
+$("#mailStop").onclick = () => {
+  mailStopRequested = true;
+  $("#mailStop").disabled = true;
+  $("#mailProgress").textContent = "正在等待当前请求结束，后续记录将不再补查。";
+};
+$("#mailPath").onclose = () => { if (mailBusy) mailStopRequested = true; };
+$("#mailExport").onclick = () => {
+  const complete = $("#mailComplete").checked;
+  if (complete && ["", "通过"].includes($("#recFilter").value) &&
+      ![...mailRows.values()].some(r => r.conclusion === "通过" && r.direct_links?.phone && r.direct_links?.email)) {
+    return alert("当前筛选中还没有三项齐全的通过记录。可先补查邮箱，或取消勾选导出现有信息。");
+  }
+  exportPassedRecords(complete);
+};
+$("#mailOverview").onclick = () => openMailPath();
+$("#recordsBody").addEventListener("click", event => {
+  const button = event.target.closest("[data-mail-id]");
+  if (button) openMailPath(mailRows.get(button.dataset.mailId));
+});
+
 async function loadRecords(reset = true) {
   const request = ++recordsRequest;
+  const filters = mailFilterKey();
   if (!reset && !recIdPicked.size) {
     recIdPicked = new Set([...document.querySelectorAll(".recPick:checked")].map(c => +c.value));
   }
@@ -1614,6 +1868,8 @@ async function loadRecords(reset = true) {
     recShownLimit = 200;
     clearRecIdPicked();
     recordIds.clear();
+    mailRows.clear();
+    mailAppliedFilters = "";
     $("#recordsBody").replaceChildren();
     syncPickAllState();
   }
@@ -1641,6 +1897,8 @@ async function loadRecords(reset = true) {
   ]);
   if (request !== recordsRequest) return;
   recordIds = new Map(recs.map(r => [r.seq || r.id, r.id]));
+  mailRows = new Map(recs.map(r => [String(r.id), r]));
+  mailAppliedFilters = filters;
   const current = new Set(recordIds.values());
   recIdPicked = new Set([...recIdPicked].filter(id => current.has(id)));
   // 重建日期下拉（保留当前选择）
@@ -1686,7 +1944,7 @@ async function loadRecords(reset = true) {
       <td class="addr"><a href="${esc(r.listing_url)}" target="_blank" rel="noopener">${esc(r.address)}</a>
         ${r.agent ? `<div class="steps">${esc(r.agent)}</div>` : ""}</td>
       <td class="wrap w-phone">${contactCell(r, "phone")}</td>
-      <td class="wrap w-mail">${contactCell(r, "email")}</td>
+      <td class="wrap w-mail">${contactCell(r, "email")}${mailButton(r)}</td>
       <td class="wrap w-price">${esc(r.price || "—")}</td>
       <td style="white-space:nowrap">${esc(r.area || "—")}</td>
       <td class="steps record-details">

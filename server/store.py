@@ -306,9 +306,16 @@ def _migrate(con: sqlite3.Connection) -> None:
     cols = {r["name"] for r in con.execute("PRAGMA table_info(records)")}
     if "source" not in cols:
         con.execute("ALTER TABLE records ADD COLUMN source TEXT DEFAULT ''")
-    for col, default in (("price_check", ""), ("price_history", "[]"), ("quality", "{}")):
+    for col, default in (("price_check", ""), ("price_history", "[]"), ("quality", "{}"), ("email_trace", "{}")):
         if col not in cols:
             con.execute(f"ALTER TABLE records ADD COLUMN {col} TEXT NOT NULL DEFAULT '{default}'")
+    con.execute("""CREATE TRIGGER IF NOT EXISTS clear_changed_email_trace
+        AFTER UPDATE OF agent, phone, email, address, source, listing_url, conclusion ON records
+        WHEN NEW.email_trace = OLD.email_trace AND OLD.email_trace <> '{}'
+          AND (NEW.agent IS NOT OLD.agent OR NEW.phone IS NOT OLD.phone OR NEW.email IS NOT OLD.email
+            OR NEW.address IS NOT OLD.address OR NEW.source IS NOT OLD.source
+            OR NEW.listing_url IS NOT OLD.listing_url OR NEW.conclusion IS NOT OLD.conclusion)
+        BEGIN UPDATE records SET email_trace='{}' WHERE id=NEW.id; END""")
     # 三套独立显示 ID（通过/不通过/待人工各自从1编号、删除递补、平时固定不漂移）
     for col in _SEQ_COL.values():
         if col not in cols:
@@ -676,7 +683,7 @@ def shared_broker_phone(agent, phone):
             con.close()
 
 
-def save_verified_email(original, result):
+def save_verified_email(original, result, *, trace_only=False):
     """只写入原来那条已通过的记录，并在同一事务保留核价、选图等证据。"""
     from .steps.contact_quality import _phone_key, is_missing_contact
     with _lock:
@@ -692,6 +699,13 @@ def save_verified_email(original, result):
             if quality.get("broker_context") != (original.get("quality") or {}).get("broker_context"):
                 return False
 
+            trace_json = _quality_json(result.get("email_trace") or {})
+            if trace_only:
+                if not result.get("email_trace"):
+                    return False
+                con.execute("UPDATE records SET email_trace=? WHERE id=?", (trace_json, row["id"]))
+                con.commit()
+                return True
             new_email = str(result.get("email") or "").strip().lower()
             new_phone = str(result.get("phone") or "").strip()
             channels = quality.setdefault("contact_channels", [])
@@ -726,8 +740,8 @@ def save_verified_email(original, result):
             if not updated:
                 return False
 
-            con.execute("UPDATE records SET email=?, phone=?, quality=? WHERE id=?",
-                        (email_val, phone_val, _quality_json(quality), row["id"]))
+            con.execute("UPDATE records SET email=?, phone=?, quality=?, email_trace=? WHERE id=?",
+                        (email_val, phone_val, _quality_json(quality), trace_json, row["id"]))
             con.commit()
             return True
         finally:
@@ -853,9 +867,12 @@ def set_record_display_address(record_id: int, address: str) -> None:
             con.close()
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict:
+def _row_to_dict(row: sqlite3.Row, *, include_trace=False) -> dict:
     d = dict(row)
+    raw_trace = d.pop("email_trace", None)
     d["quality"] = _quality_dict(d.get("quality"))
+    if include_trace and raw_trace and raw_trace != "{}":
+        d["quality"]["email_trace"] = _quality_dict(raw_trace)
     d["price_history"] = json.loads(d.get("price_history") or "[]")
     d["retry34"] = bool(d.get("conclusion") == "待重试" and d.get("reviewed")
                         and json.loads(d.get("price_check") or "{}").get("retry34"))
@@ -905,7 +922,7 @@ def records_stats(keyword: str = "", source: str = "", date: str = "", direct_on
 
 
 def list_records(conclusion: str = "", keyword: str = "",
-                 source: str = "", date: str = "", direct_only: bool = False) -> list[dict]:
+                 source: str = "", date: str = "", direct_only: bool = False, *, include_trace=False) -> list[dict]:
     """核查记录列表（倒序）。conclusion 精确过滤；keyword 模糊匹配地址/中介/电话/邮箱/网址；
     source 按步骤1 数据源过滤（loopnet / crexi，两条线分开查看）；
     date 为 YYYY-MM-DD，只返回当天创建的记录（按日期导出用）。
@@ -937,7 +954,7 @@ def list_records(conclusion: str = "", keyword: str = "",
     con = _con()
     try:
         rows = con.execute(sql + " ORDER BY id DESC", args).fetchall()
-        out = [_row_to_dict(r) for r in rows]
+        out = [_row_to_dict(r, include_trace=include_trace) for r in rows]
         if conclusion:
             # 有明确结论范围：直接用存库的固定显示 ID
             for d in out:

@@ -1,4 +1,5 @@
 """先核对公开具名名片，再按需调用已配置的付费接口。只处理缺失的个人工作邮箱。"""
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -285,7 +286,50 @@ def _member_match(who, row, provider, response):
                 listing_url=c["url"], url=c["url"], kind=provider + " 会员名录", score=100)
 
 
-def association_contact(row, cache, stopped, *, context=None):
+class _EmailTrace:
+    """每次补全独立记录。只保存固定步骤名、状态、耗时和缓存标志。"""
+    def __init__(self, emit=None):
+        self.emit = emit
+        self.started = self.last = time.monotonic()
+        self.at = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.steps = []
+
+    def mark(self, name, status, cached=False):
+        now = time.monotonic()
+        self.steps.append(dict(name=name, status=status, ms=round((now-self.last)*1000),
+                               cached=bool(cached)))
+        self.last = now
+        if self.emit:
+            label = {"hit": "找到候选邮箱", "phone_only": "仅找到电话", "miss": "未匹配",
+                     "ok": "已核对", "no_identity": "身份信息不足或冲突", "conflict": "资料冲突",
+                     "no_key": "未配置", "disabled": "已关闭", "no_domain": "无可核实域名",
+                     "fallback_off": "未开启付费兜底", "unverified": "未核实",
+                     "unavailable": "暂不可用", "cooldown": "冷却中", "blocked": "访问受限",
+                     "stopped": "已停止", "api_error": "请求异常", "existing": "已有邮箱",
+                     "unsupported": "不在名录支持范围", "skip": "已跳过", "page_unavailable": "页面不可用"}.get(status, "未完成")
+            try:
+                self.emit(f"邮箱补全 · {name} · {label}" + ("（缓存）" if cached else ""))
+            except Exception:
+                pass
+
+    def call(self, name, fn):
+        try:
+            result = fn()
+        except Exception:
+            self.mark(name, "api_error")
+            raise
+        status = (result or {}).get("status", "miss")
+        if status == "hit" and not result.get("email") and result.get("phone"):
+            status = "phone_only"
+        self.mark(name, status, (result or {}).get("cached"))
+        return result
+
+    def snapshot(self, status):
+        return dict(at=self.at, status=status, steps=self.steps,
+                    ms=round((time.monotonic()-self.started)*1000))
+
+
+def association_contact(row, cache, stopped, *, context=None, trace=None):
     from .steps import ccim_chapters
     context = context or _context(row)
     if not context or not config.EMAIL_ENRICH_ENABLED:
@@ -304,7 +348,15 @@ def association_contact(row, cache, stopped, *, context=None):
     ):
         if stopped():
             return {"status": "stopped"}
-        result = _member_match(who, row, provider, cache.members(key, read))
+        def lookup_member():
+            reused = True
+            def fetch():
+                nonlocal reused
+                reused = False
+                return read()
+            matched = _member_match(who, row, provider, cache.members(key, fetch))
+            return dict(matched, cached=True) if reused else matched
+        result = trace.call(provider, lookup_member) if trace else lookup_member()
         if result["status"] in ("conflict", "stopped"):
             return result
         if result["status"] == "hit":
@@ -394,19 +446,28 @@ def _paid(provider, who, stopped):
         return _validate(provider, who, result)
 
 
-def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allow_paid_fallback=False, stopped=lambda: False):
+def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allow_paid_fallback=False, stopped=lambda: False, trace=None, serper_only_paid=False, refresh_miss=False):
+    trace = trace or _EmailTrace()
     if not config.EMAIL_ENRICH_ENABLED or not is_missing(row.get("email")):
+        trace.mark("补全条件", "existing" if not is_missing(row.get("email")) else "disabled")
         return {"status": "skip"}
     context = _context(row, extra)
+    trace.mark("经纪人身份", "ok" if context else "no_identity")
     if not context:
         return {"status": "no_identity"}
     who, query = context
     if stopped():
         return {"status": "stopped"}
-    known = _known_contact(row, who, query)
+    if row.get("id") and who["phone"]:
+        known = trace.call("历史名片", lambda: _known_contact(row, who, query))
+    else:
+        trace.mark("历史名片（缺少电话或记录）", "skip")
+        known = None
     if known:
         return known
-    member = association_contact(row, cache, stopped, context=context)
+    member = association_contact(row, cache, stopped, context=context, trace=trace)
+    if member["status"] == "no_identity":
+        trace.mark("协会名录", "no_identity")
     if stopped() or member["status"] == "stopped":
         return {"status": "stopped"}
     if member["status"] == "conflict" or member.get("email"):
@@ -415,12 +476,21 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
         query["phone"] = member["phone"]
         who["phone"] = _phone_key(member["phone"])
     if who["domain"]:
-        found = directory.lookup_broker(query, cache=cache)
+        try:
+            found = directory.lookup_broker(query, cache=cache)
+        except Exception:
+            trace.mark("经纪公司官网", "api_error")
+            raise
         if directory.phone_conflict(query, found):
+            trace.mark("经纪公司官网", "conflict")
             return {"status": "conflict"}
         if found and same_agent(row["agent"], found.get("agent")) and _matches(found.get("email"), who):
+            trace.mark("经纪公司官网", "hit")
             return dict(status="hit", email=found["email"], source=found["source"],
                         url=found["listing_url"], score=100, kind="经纪公司官网")
+        trace.mark("经纪公司官网", "unverified" if found else "miss")
+    else:
+        trace.mark("经纪公司官网", "no_domain")
     if member["status"] == "unavailable" or member.get("directory_unavailable"):
         return {"status": "directory_unavailable"}
     if not who["phone"] and not (who["city"] and who["state"] in _REGIONS.values()):
@@ -431,7 +501,8 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
     threshold = config.EMAIL_ENRICH_MIN_CONF if min_conf is None else min_conf
     phone_hit = None
     if config.SERPER_API_KEY and config.SERPER_API_KEY != "test-api-key":
-        result = serper_enrich.lookup(who, stopped=stopped)
+        result = trace.call("Serper", lambda: serper_enrich.lookup(
+            who, stopped=stopped, mark=trace.mark, refresh_miss=refresh_miss))
         if result["status"] not in ("hit", "phone_only", "miss"):
             return result
         if result["status"] == "hit":
@@ -442,15 +513,21 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
             if result.get("score", 0) < threshold:
                 return {"status": "low_score"}
             phone_hit = result
-        if not allow_paid_fallback:
+        if serper_only_paid or not allow_paid_fallback:
+            trace.mark("Apollo / Hunter", "fallback_off")
             return result
         if phone_hit:
             # 先把已经验证的电话交给下一家做身份校验，再合并字段。
             who = dict(who, phone=_phone_key(phone_hit["phone"]))
+    else:
+        trace.mark("Serper", "no_key")
+        if serper_only_paid:
+            return result
     for provider, key in (("Apollo", config.APOLLO_API_KEY), ("Hunter", config.HUNTER_API_KEY)):
         if not key or key == "test-api-key":
+            trace.mark(provider, "no_key")
             continue
-        paid_res = _paid(provider, who, stopped)
+        paid_res = trace.call(provider, lambda: _paid(provider, who, stopped))
         if paid_res["status"] == "hit" and paid_res["score"] < threshold:
             return {"status": "low_score"}
         if paid_res["status"] == "hit":
@@ -467,32 +544,44 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
     return phone_hit or result
 
 
-def enrich_record(row, *, dry_run=False, **kwargs):
-    """核查通过后执行。反查失败不影响房源结论。"""
+def enrich_record(row, *, dry_run=False, emit=None, **kwargs):
+    """仅写回最近一次实际补全的轨迹，演练和已变更记录不落库。"""
     if not row or row.get("conclusion") != "通过":
         return {"status": "skip"}
+    trace = _EmailTrace(emit)
+    if dry_run:
+        kwargs["allow_paid"] = False
     try:
-        if dry_run:
-            kwargs["allow_paid"] = False
-        result = resolve(row, **kwargs)
-        if result["status"] in ("hit", "phone_only") and not dry_run:
-            from . import store
-            result = dict(result)
-            # 只报告 CAS 事务实际允许写入的字段，不能把候选电话当作已补齐。
-            for field in ("email", "phone"):
-                if not is_missing_contact(row.get(field)):
-                    result.pop(field, None)
-            if result.get("phone") and not _phone_key(str(result["phone"])):
-                result.pop("phone", None)
-            fields = [key for key in ("email", "phone") if result.get(key)]
-            if not fields:
-                return {"status": "skip", "saved_fields": []}
-            if kwargs.get("stopped", lambda: False)() or not store.save_verified_email(row, result):
-                return {"status": "changed"}
-            result.update(status="hit" if "email" in fields else "phone_only", saved_fields=fields)
+        result = dict(resolve(row, trace=trace, **kwargs))
+    except Exception:
+        result = {"status": "api_error"}
+    fields = []
+    if not dry_run and result["status"] in ("hit", "phone_only"):
+        for field in ("email", "phone"):
+            if not is_missing_contact(row.get(field)):
+                result.pop(field, None)
+        if result.get("phone") and not _phone_key(str(result["phone"])):
+            result.pop("phone", None)
+        fields = [key for key in ("email", "phone") if result.get(key)]
+        result.update(status=("hit" if "email" in fields else "phone_only" if fields else "skip"),
+                      saved_fields=fields)
+    final = result["status"]
+    if final == "skip" and "saved_fields" in result:
+        final = "miss"
+    result["email_trace"] = trace.snapshot(final)
+    if not dry_run and not row.get("id"):
+        return {"status": "skip"}
+    if dry_run or result["status"] == "stopped" or (result["status"] == "skip" and "saved_fields" not in result):
         return result
+    if kwargs.get("stopped", lambda: False)():
+        return {"status": "changed"}
+    try:
+        from . import store
+        if not store.save_verified_email(row, result, trace_only=not fields):
+            return {"status": "changed"}
     except Exception:
         return {"status": "api_error"}
+    return result
 
 
 def after_pass(record_id, cache=None, emit=None, stopped=lambda: False):
@@ -503,7 +592,7 @@ def after_pass(record_id, cache=None, emit=None, stopped=lambda: False):
         if not row or not row.get("agent") or not is_missing(row.get("email")):
             return
         had_phone = bool(_phone_key(str(row.get("phone") or "")))
-        result = enrich_record(row, cache=cache, stopped=stopped)
+        result = enrich_record(row, cache=cache, stopped=stopped, emit=emit)
         status = result["status"]
         if emit and status == "hit":
             if not had_phone and result.get("phone"):

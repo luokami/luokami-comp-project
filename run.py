@@ -61,7 +61,7 @@ _CONCLUSIONS = ("通过", "不通过", "待人工", "待核查", "待重试", "�
 def api_records(conclusion: str = "", keyword: str = "", source: str = "",
                 date: str = "", direct_only: bool = False):
     rows = store.list_records(conclusion=conclusion.strip(), keyword=keyword.strip(),
-                              source=source.strip().lower(), date=date.strip(), direct_only=direct_only)
+                              source=source.strip().lower(), date=date.strip(), direct_only=direct_only, include_trace=True)
     for row in rows:
         row["direct_links"] = direct_links(row.get("agent"), row.get("phone"), row.get("email"))
         saved = (row.get("quality") or {}).get("street_export") or {}
@@ -103,6 +103,38 @@ def api_records_delete_batch(body: dict):
     if not n:
         raise HTTPException(400, "没有可删除的记录（请先勾选）")
     return {"ok": True, "deleted": n}
+
+
+_email_record_lock = threading.Lock()
+
+
+@app.post("/api/email-enrich/record")
+def api_email_record(body: dict):
+    """界面逐条发起，严格限定目标，付费来源只允许 Serper。"""
+    from server.email_enrich import enrich_record, is_missing
+    rid, expected = body.get("record_id"), body.get("expected")
+    if (type(rid) is not int or rid < 1 or not isinstance(expected, dict)
+            or body.get("dry_run") is not False or body.get("allow_paid") is not True
+            or body.get("serper_only_paid") is not True or body.get("allow_paid_fallback") is not False):
+        raise HTTPException(400, "请指定记录并确认仅使用 Serper 付费查询")
+    if not _email_record_lock.acquire(blocking=False):
+        return {"ok": False, "error": "已有邮箱正在补查，请稍后再试"}
+    try:
+        row = store.get_record(rid)
+        if (not row or row["conclusion"] != "通过" or not is_missing(row["email"])
+                or not (row["agent"] or "").strip()
+                or any(k not in expected or expected[k] != row[k]
+                       for k in ("created_at", "agent", "address", "phone", "listing_url"))):
+            return {"ok": False, "error": "记录已变化或不符合补查条件，请刷新"}
+        if not store.config.EMAIL_ENRICH_ENABLED:
+            return {"ok": False, "error": "邮箱补全已关闭"}
+        if not proxy_runtime.check_once():
+            return {"ok": False, "error": proxy_runtime.status()["message"]}
+        result = enrich_record(row, allow_paid=True, allow_paid_fallback=False, serper_only_paid=True,
+                               refresh_miss=body.get("refresh_miss") is True)
+        return {"ok": True, "done": [{"id": rid, **result}]}
+    finally:
+        _email_record_lock.release()
 
 
 @app.post("/api/email-enrich")
@@ -729,7 +761,7 @@ def api_screenshot(path: str):
 @app.get("/api/export")
 def api_export(conclusion: str = "通过", sheet: str = "", source: str = "",
                ids: str = "", date: str = "", id_scope: str = "", by: str = "",
-               keyword: str = "", direct_only: bool = False):
+               keyword: str = "", direct_only: bool = False, complete_only: bool = False):
     """导出核查结果 Excel（12 列 + 数据源列 + 内嵌 smarty/街景/查重截图）。
 
     by="display"（默认）：ids 是「显示 ID」（"1-100"），按 id_scope 指定的结论列表
@@ -769,6 +801,11 @@ def api_export(conclusion: str = "通过", sheet: str = "", source: str = "",
                                      f"没有结论为「{conclusion}」的核查记录{who}")
         recs.reverse()  # list_records 为倒序，导出按时间正序
         default_sheet = f"核查{conclusion}记录" + (f" {d}" if d else "")
+    if complete_only:
+        recs = [r for r in recs if r["conclusion"] == "通过"
+                and {"phone", "email"} <= direct_links(r["agent"], r["phone"], r["email"]).keys()]
+        if not recs:
+            raise HTTPException(404, "没有联系人、有效电话和邮箱齐全的通过记录")
     path = excel_export.export_records(recs, sheet_name=sheet or default_sheet)
     return FileResponse(path, filename=Path(path).name,
                         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

@@ -12,13 +12,14 @@ import re
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
+import zlib
 
 import httpx
 
 from .. import config, proxy_runtime
 from . import broker_directory as directory
-from .contact_quality import (_email_ok, _phone_key, _read_public_profile,
+from .contact_quality import (_email_ok, _phone_key,
                               has_direct_contact)
 
 ENDPOINT = "https://google.serper.dev/search"
@@ -510,7 +511,71 @@ def _parse_team_html(html: str, url: str, who: dict) -> dict:
     return _validate_block(lines, url, who, official=True, evidence=evidence)
 
 
-def _fetch_team_page(organic: list, who: dict, stopped, *, uncertain_sources=()) -> dict:
+class _PageError(Exception):
+    """仅传递固定的诊断文本，避免在轨迹中保存原始 URL 或异常。"""
+
+
+def _read_public_profile(url):
+    """入口已由 _is_candidate_team_url 校验。只允许同一官网与 www 别名。"""
+    origin = urlsplit(url).hostname.lower().removeprefix("www.")
+    limit = 2_000_000
+
+    def read():
+        target = url
+        chain = [url]
+        deadline = time.monotonic() + 15
+        for hop in range(4):
+            with httpx.stream("GET", target, follow_redirects=False, timeout=5,
+                              headers={"Accept-Encoding": "gzip, deflate"},
+                              proxy=proxy_runtime.url() or None, trust_env=False) as response:
+                if response.is_redirect:
+                    if hop == 3:
+                        raise _PageError("跳转次数过多")
+                    location = response.headers.get("location")
+                    if not location:
+                        raise _PageError("跳转缺少地址")
+                    target = urljoin(target, location)
+                    dest = urlsplit(target)
+                    chain.append(target)
+                    if dest.scheme != "https" or dest.netloc.lower() not in (origin, "www." + origin):
+                        raise _PageError("跳转超出已核实官网范围")
+                    continue
+                if response.status_code != 200:
+                    raise _PageError(f"HTTP {response.status_code}")
+                if "text/html" not in response.headers.get("content-type", "").lower():
+                    raise _PageError("非 HTML 页面")
+                encoding = response.headers.get("content-encoding", "identity").strip().lower()
+                if encoding not in ("identity", "gzip", "deflate"):
+                    raise _PageError("暂不支持该压缩格式")
+                decoder = None if encoding == "identity" else zlib.decompressobj(31 if encoding == "gzip" else 15)
+                data = bytearray()
+                received = 0
+                for chunk in response.iter_raw():
+                    received += len(chunk)
+                    if time.monotonic() > deadline:
+                        raise _PageError("读取超时")
+                    if received > limit:
+                        raise _PageError("页面超过 2 MB")
+                    data.extend(decoder.decompress(chunk, limit + 1 - len(data)) if decoder else chunk)
+                    if len(data) > limit:
+                        raise _PageError("页面超过 2 MB")
+                if decoder and (not decoder.eof or decoder.unused_data):
+                    raise _PageError("压缩内容不完整或有额外数据")
+                if not data.strip():
+                    raise _PageError("页面为空")
+                return data.decode("utf-8", "replace"), chain
+
+    try:
+        return proxy_runtime.run_connected(read)
+    except httpx.TimeoutException:
+        raise _PageError("读取超时") from None
+    except (httpx.HTTPError, OSError):
+        raise _PageError("网络连接异常") from None
+    except (ValueError, httpx.InvalidURL, zlib.error):
+        raise _PageError("地址或压缩内容无效") from None
+
+
+def _fetch_team_page(organic: list, who: dict, stopped, *, uncertain_sources=(), mark=None) -> dict:
     checked = 0
     unavailable = False
     disputed = set(uncertain_sources)
@@ -529,23 +594,33 @@ def _fetch_team_page(organic: list, who: dict, stopped, *, uncertain_sources=())
         source_key = _source_key(url)
         if source_key in seen_urls:
             continue
-        seen_urls.add(source_key)
         checked += 1
-        html = _read_public_profile(url)
-        if html:
-            parsed = _parse_team_html(html, url, who)
+        try:
+            page = _read_public_profile(url)
+            html, chain = page if isinstance(page, tuple) else (page, [url])
+        except _PageError as exc:
+            if mark:
+                mark(f"官网候选页 {checked} · {exc}", "page_unavailable")
+            html, chain = "", [url]
+        keys = {_source_key(link) for link in chain}
+        duplicate = bool(keys & seen_urls)
+        seen_urls.update(keys)
+        if keys & disputed:
+            disputed.update(keys)
+        if html and not duplicate:
+            parsed = _parse_team_html(html, chain[-1], who)
             if parsed.get("reason") == "mixed_identity":
                 uncertain = True
-                disputed.add(source_key)
+                disputed.update(keys)
             elif parsed["status"] == "conflict":
                 return parsed
             elif parsed["status"] in {"hit", "phone_only"}:
-                if source_key not in disputed:
-                    accepted.append(parsed)
-        else:
+                accepted.append((parsed, keys))
+        elif not html:
             unavailable = True
         if checked >= 2:
             break
+    accepted = [row for row, keys in accepted if not keys & disputed]
     # 两页都核对后再选取同一张名片，避免按搜索顺序写入相互冲突的号码或邮箱。
     phones = {_phone_key(row["phone"]) for row in accepted if row.get("phone")}
     emails = {row["email"] for row in accepted if row.get("email")}
@@ -587,7 +662,7 @@ def _valid_search(data):
                     for k in ("status", "statusCode", "status_code") if k in data))
 
 
-def _run_queries(who: dict, stopped) -> dict:
+def _run_queries(who: dict, stopped, mark=None) -> dict:
     if stopped():
         return {"status": "stopped"}
     name = who["name"]
@@ -611,6 +686,8 @@ def _run_queries(who: dict, stopped) -> dict:
         return {"status": "api_error", "code": code1}
     org1 = data1.get("organic") or []
     res1 = _extract_from_organic(org1, who)
+    if mark:
+        mark("Serper · 姓名与" + ("域名" if dom else "公司或电话" if ph else "公司"), res1["status"])
     if res1["status"] != "miss":
         return res1
     if stopped():
@@ -623,8 +700,12 @@ def _run_queries(who: dict, stopped) -> dict:
     if code2 != 200 or not _valid_search(data2):
         return {"status": "api_error", "code": code2}
     org2 = data2.get("organic") or []
+    if mark and not org2:
+        mark("Serper · 补充搜索", "miss")
     if org2:
         res2 = _extract_from_organic(org2, who, uncertain_sources=res1.get("uncertain_sources", ()))
+        if mark:
+            mark("Serper · 补充搜索", res2["status"])
         if res2["status"] != "miss":
             return res2
     if stopped():
@@ -634,10 +715,13 @@ def _run_queries(who: dict, stopped) -> dict:
     uncertain_sources = set(res1.get("uncertain_sources", ()))
     if org2:
         uncertain_sources.update(res2.get("uncertain_sources", ()))
-    return _fetch_team_page(merged, who, stopped, uncertain_sources=uncertain_sources)
+    result = _fetch_team_page(merged, who, stopped, uncertain_sources=uncertain_sources, mark=mark)
+    if mark:
+        mark("Serper · 团队页筛查", result["status"])
+    return result
 
 
-def lookup(who: dict, stopped=lambda: False) -> dict:
+def lookup(who: dict, stopped=lambda: False, *, mark=None, refresh_miss=False) -> dict:
     """按姓名+公司/域名/州查询 Serper 并严校归属，命中后缓存原始证据并按新请求重新验证。"""
     token = config.SERPER_API_KEY
     if not token or token == "test-api-key":
@@ -658,7 +742,7 @@ def lookup(who: dict, stopped=lambda: False) -> dict:
             cached = json.loads(path.read_text(encoding="utf-8"))
             age = time.time() - cached["ts"]
             ttl = 86400 if cached.get("status") == "miss" else 7 * 86400
-            if 0 <= age < ttl:
+            if 0 <= age < ttl and not (refresh_miss and cached.get("status") in ("miss", "phone_only")):
                 reval = _revalidate_cached(cached, who)
                 if reval["status"] != "stale_miss" and (reval["status"] != "miss" or cached.get("status") == "miss"):
                     return {k: v for k, v in reval.items() if k != "evidence"}
@@ -673,7 +757,7 @@ def lookup(who: dict, stopped=lambda: False) -> dict:
             if _COOLDOWN.get(scope, 0) > time.monotonic():
                 return {"status": "cooldown"}
 
-        result = _run_queries(who, stopped)
+        result = _run_queries(who, stopped, mark=mark)
         if result.get("status") == "cooldown":
             with _FILE_LOCK:
                 _COOLDOWN[scope] = time.monotonic() + 300
