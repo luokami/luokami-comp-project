@@ -146,7 +146,9 @@ def _proc_create_time(pid: int) -> float:
 
 def _profile_pattern(profile_dir):
     """完整参数边界，避免主目录匹配 _w2 或 _p_cbre 等并行配置。"""
-    return r'(?:^|\s)"?--user-data-dir="?' + re.escape(str(profile_dir)) + r'"?(?=\s|$)'
+    path = re.escape(str(profile_dir))
+    return (r'(?:^|\s)(?:"--user-data-dir=' + path + r'"|--user-data-dir="'
+            + path + r'"|--user-data-dir=' + path + r')(?=\s|$)')
 
 
 def _kill_stale_profile_chrome(profile_dir: str) -> None:
@@ -184,7 +186,7 @@ def _profile_pids(profile_dir: str) -> set:
     每个 context 只查一次（结果缓存在 context._our_pids 上）。
     """
     d = _profile_pattern(profile_dir).replace("'", "''")
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | "
           f"Where-Object {{ $_.CommandLine -match '{d}' }} | "
           "Select-Object -ExpandProperty ProcessId")
     try:
@@ -209,7 +211,7 @@ def _all_profile_pids() -> dict:
         return {}
     # Windows PowerShell 默认输出编码随系统语言变化。两端约定 UTF-8，保留中文路径。
     ps = ("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-          "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+          "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | "
           "ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }")
     out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                          capture_output=True, encoding="utf-8", errors="replace", timeout=30,
@@ -757,6 +759,23 @@ def new_listing_page():
         return new_page_in("chrome_profile_feeds")
 
 
+def _hide_edge_context(context, profile_dir):
+    """按项目完整配置路径定位 Edge，不按窗口标题或启动时间隐藏个人浏览器。"""
+    if not profile_dir:
+        return
+    if getattr(context, "_hidden_profile", None) == str(profile_dir):
+        _minimize_chrome_window(getattr(context, "_hidden_pids", set()))
+        return
+    context._hidden_profile = str(profile_dir)
+    _note_profile(profile_dir)
+    pids = _profile_pids(profile_dir)
+    context._hidden_pids = pids
+    with _watchdog_lock:
+        _pid_cache[str(profile_dir)] = pids
+    _minimize_chrome_window(pids)
+    context.on("page", lambda page: _minimize_chrome_window(context._hidden_pids))
+
+
 def new_page_in(profile_name: str, *, standard_edge: bool = False):
     """在**指定配置目录**里开一个标签页（同线程可并存多个 Chrome 进程）。
 
@@ -777,6 +796,8 @@ def new_page_in(profile_name: str, *, standard_edge: bool = False):
             page = ctx.new_page()      # 驱动被 stop 会抛 Event loop is closed
             if not standard_edge:
                 block_translate(page)
+            else:
+                _hide_edge_context(ctx, getattr(ctx, "_hidden_profile", None))
             extra[profile_name] = ctx
             return page
         except Exception:
@@ -790,14 +811,21 @@ def new_page_in(profile_name: str, *, standard_edge: bool = False):
     if standard_edge:
         # 使用浏览器默认页面行为。只设置语言、后台窗口位置和项目显式配置的代理。
         kw = dict(channel="msedge", headless=False, viewport=VIEWPORT, locale="en-US", timeout=20000,
-                  args=["--window-position=-32000,-32000", "--start-minimized"])
+                  args=["--window-position=-32000,-32000",
+                        "--disable-background-timer-throttling",
+                        "--disable-backgrounding-occluded-windows",
+                        "--disable-renderer-backgrounding",
+                        "--disable-features=CalculateNativeWinOcclusion"])
         proxy_runtime.configure_browser(kw)
         ctx = st.pw.chromium.launch_persistent_context(str(d), **kw)
         with _watchdog_lock:
             _active_edge.add(str(d))
         st.edge_dirs = getattr(st, "edge_dirs", set()) | {str(d)}
+        _hide_edge_context(ctx, d)
         extra[profile_name] = ctx
-        return ctx.new_page()
+        page = ctx.new_page()
+        _minimize_chrome_window(getattr(ctx, "_hidden_pids", set()))
+        return page
     last = None
     for attempt in range(2):
         if st.pw is None:
