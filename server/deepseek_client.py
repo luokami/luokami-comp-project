@@ -79,6 +79,8 @@ blocked 指树木、车辆等遮挡主体；other 指错楼或不确定。仅 fa
 3. 街景与照片取景角度不同很正常，重点看建筑本体特征而非构图。
 
 独立填写 business。不要为避免报告商户而更改外观匹配结果。只对已确认同楼的 valid_views 判断用途。
+listing_use 依据挂牌照片中的实际出租空间判断是否为独立办公室，室内隔间、办公布置等可以佐证；
+用途标签为Commercial、Flex、Office/Retail时不得仅凭标签否决，证据不足填unknown。
 只排查目标楼底层是否有明显营业铺面。楼上或其他办公套间的诊所、心理咨询、律所等不作为排除理由。
 ground_storefront 为 present|absent|unknown。present 必须有目标楼底层实际店面及经营证据，
 storefront_evidence 写出目标底层铺面、营业招牌和顾客入口等直接可见依据，没有则留空。
@@ -102,6 +104,7 @@ entry 和 ground 分别如实描述可见入口与首层布局及遮挡，不得
  "view_checks": [{"view":1,"scene":"facade","source":[1],"feature":"具体结构","number":""},
                  {"view":2,"scene":"wall","source":[],"feature":"仅见墙面","number":""}],
  "conclusion": "pass|reject|suspect",
+ "listing_use": "office|non_office|unknown",
  "best_view": 1,
  "valid_views": [1, 3],
  "source_exteriors": [1],

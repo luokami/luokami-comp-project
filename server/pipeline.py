@@ -1420,14 +1420,14 @@ class TaskRunner:
                         continue
                     if terms["office_status"] == "review":
                         pending_use += 1
-                        continue
                     contradictions.extend(terms["conflicts"])
                     if _valid_monthly(space.get("monthly")) and terms["base_monthly"]:
                         payable = max(terms.get("known_monthly") or 0,
                                       terms.get("quoted_total_monthly") or 0, terms["base_monthly"])
-                        priced.append(dict(space, monthly=terms["base_monthly"], payable_monthly=payable))
-                if excluded + pending_use == len(spaces):
-                    review_use(not pending_use and not cand.get("spaces_incomplete"), bool(unavailable_count))
+                        priced.append(dict(space, monthly=terms["base_monthly"], payable_monthly=payable,
+                                           _office_label_clear=terms["office_status"] == "office"))
+                if excluded == len(spaces):
+                    review_use(not cand.get("spaces_incomplete"), bool(unavailable_count))
                     return
                 in_budget = [s for s in priced if price_min <= s["payable_monthly"] <= price_max]
                 fitted = []
@@ -1487,7 +1487,8 @@ class TaskRunner:
                     self.emit(f"  {note}", "warn")
                     return
                 # 预算内取「面积最大」的那间（同样合规，空间更实用）
-                monthly, sp = max(fitted, key=lambda x: int(x[1]["size"]))
+                monthly, sp = max(fitted, key=lambda x: (x[1].get("_office_label_clear", False),
+                                                       int(x[1]["size"])))
                 from .listing_quality import selected_range_building
                 selected_street = selected_range_building(addr, sp)
                 if selected_street:
@@ -1534,8 +1535,8 @@ class TaskRunner:
                     review_use(True, unavailable=True)
                     return
                 use = evidence.terms["office_status"]
-                if use in ("exclude", "review"):
-                    review_use(use == "exclude")
+                if use == "exclude":
+                    review_use(True)
                     return
                 if evidence.terms["conflicts"]:
                     evidence.conflicts.extend(evidence.terms["conflicts"])
@@ -1625,6 +1626,8 @@ class TaskRunner:
                         if self.stopped:
                             return
                         oc = office.get("conclusion", "uncertain")
+                        if oc == "office" and not shared_gallery:
+                            evidence.terms["office_visual_verified"] = True
                         if shared_gallery and oc == "not_office":
                             self.emit("  共用图库无法确认商户所属楼栋，保留候选并用目标门牌街景核实", "warn")
                             oc = "uncertain"
@@ -1855,6 +1858,14 @@ class TaskRunner:
                 self.emit("步骤3 AI 证据不足，转待人工", "warn")
                 return
 
+            if ((r3.get("detail") or {}).get("listing_use") == "non_office"
+                    or (evidence.terms.get("office_status") in ("review", "unknown")
+                    and not evidence.terms.get("office_visual_verified")
+                    and (r3.get("detail") or {}).get("listing_use") != "office")):
+                note = "已完成照片和街景核查，仍缺独立办公室用途证据，待补证"
+                store.update_record(record_id, conclusion="待核查", notes=note,
+                                    quality=evidence.snapshot())
+                return
             if evidence.unit:
                 evidence.compare(observations.matches(qualified, c_source))
                 store.update_record(record_id, quality=evidence.snapshot(), agent=cand.get("agent", ""),

@@ -44,17 +44,17 @@ class OfficeVisibilityPipelineTests(unittest.TestCase):
         self.assertEqual(row["conclusion"], "通过", row["notes"])
         self.assertIn("未完全核实", row["quality"]["business"]["reason"])
         self.assertIn("未完全核实", row["step3"])
-        self.assertIn("未查询", row["step4"])
-        self.companies.assert_not_called()
+        self.assertIn("Found 5", row["step4"])
+        self.companies.assert_called_once()
         self.assertEqual(store.count_known(), 1)
 
-    def test_no_company_count_gate_after_matched_view(self):
+    def test_six_companies_still_rejected_after_matched_view(self):
         self.companies.return_value = (6, "", "")
         row = self.listing()
         self.assertEqual(row["quality"]["business"]["status"], "pass")
-        self.assertEqual(row["conclusion"], "通过")
-        self.companies.assert_not_called()
-        self.assertEqual(store.count_known(), 1)
+        self.assertEqual(row["conclusion"], "不通过")
+        self.companies.assert_called_once()
+        self.assertEqual(store.count_known(), 0)
 
     def test_partial_view_with_unknown_label_is_not_a_storefront(self):
         row = self.listing("")
