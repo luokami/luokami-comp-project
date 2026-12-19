@@ -8,5 +8,6 @@
   "proxy_mode": "auto",
   "proxy_url": "",
   "hunter_api_key": "",
-  "apollo_api_key": ""
+  "apollo_api_key": "",
+  "serper_api_key": ""
 }

@@ -17,11 +17,19 @@ _PROFILE = re.compile(r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:people|professionals?|pr
                       r"(?:/[a-z0-9_-]+)*/?", re.I)
 
 
+def is_missing_contact(value):
+    """只替换空值和明确占位值，保留用户输入的无法解析内容。"""
+    return str(value or "").strip().casefold() in {
+        "", "请联系该官网工作人员", "请联系官网工作人员", "请联系官网", "未知",
+        "contact", "contact the broker", "n/a", "na", "-", "null", "none",
+    }
+
+
 def _phone_key(value):
     """只收北美完整号码。分机保留，不用未打码的局部数字推测号码。"""
     match = re.fullmatch(
         r"(?:\+?1[ .-]?)?(?:\(([2-9]\d{2})\)|([2-9]\d{2}))[ .-]?"
-        r"([2-9]\d{2})[ .-]?(\d{4})(?:\s*(?:x|ext\.?|extension|;ext=)\s*(\d{1,8}))?",
+        r"([2-9]\d{2})[ .-]?(\d{4})(?:\s*(?:x|ext\.?|extension|;ext=)\s*#?\s*(\d{1,8}))?",
         value, re.I | re.ASCII)
     if not match:
         return ""

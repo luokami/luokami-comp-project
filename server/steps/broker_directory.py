@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..addrutil import CITY_STATE_ZIP
-from .contact_quality import (_People, _phone_key, _read_public_profile, _site,
+from .contact_quality import (_People, _email_ok, _phone_key, _read_public_profile, _site,
                               has_direct_contact, identity, personal_name, sanitize_contact)
 
 
@@ -39,11 +39,32 @@ _ALIASES = {
     "srs real estate partners newport beach": "SRS",
     "levrose real estate": "LevRose", "levrose commercial real estate": "LevRose", "levrose": "LevRose",
 }
+# 已核对的分支标签；不能把任意 "公司 - 后缀" 都当成同一家公司。
+_BRANCHES = {
+    ("Colliers", "birmingham alabama"): "AL",
+    ("Colliers", "boise idaho"): "ID",
+    ("Colliers", "nampa idaho"): "ID",
+    ("Colliers", "los angeles downtown california"): "CA",
+    ("Colliers", "los angels glendale california"): "CA",
+    ("Colliers", "los angeles glendale california"): "CA",
+    ("Newmark", "los angeles downtown"): "CA",
+    ("Cushman & Wakefield", "west los angeles california"): "CA",
+}
+# EGS 是独立运营的联盟成员，不继承总部邮箱域名。
+# https://www.egsinc.com/our-firm/
+_AFFILIATES = {
+    "cushman wakefield egs commercial real estate": "EGS Commercial Real Estate",
+    "cushman wakefield egs commercial": "EGS Commercial Real Estate",
+    "egs commercial real estate": "EGS Commercial Real Estate",
+    "egs commercial": "EGS Commercial Real Estate",
+}
 _CREDENTIALS = re.compile(r"(?i)(?:[, ]+\s*(?:SIOR|CCIM|CPM|MBA|MAI|LEED AP))+$")
 _CA_TEAMS = {
     "hl commercial real estate": "https://hlcre.com/our-team/",
     "anderson senn commercial real estate": "https://anderson-senn.com/team/",
 }
+_STATE_CODES = set("AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT "
+                   "NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC".split())
 
 
 def _name(value):
@@ -54,8 +75,28 @@ def _key(value):
     return identity(_name(value))[0]
 
 
-def _company(value, city=""):
+def _company_words(value):
+    return " ".join(re.findall(r"[^\W_]+", str(value or "").casefold()))
+
+
+def company_branch_state(value):
+    branch = re.split(r"\s+[-–—|]\s+", str(value or "").strip(), maxsplit=1)
+    if len(branch) == 2:
+        return _BRANCHES.get((_ALIASES.get(_company_words(branch[0])), _company_words(branch[1])), "")
+    return ""
+
+
+def _company(value, city="", state=""):
     value = str(value or "").strip()
+    key = _company_words(value)
+    if key in _AFFILIATES:
+        return _AFFILIATES[key]
+    branch = re.split(r"\s+[-–—|]\s+", value, maxsplit=1)
+    if len(branch) == 2:
+        firm = _ALIASES.get(_company_words(branch[0]))
+        region = _BRANCHES.get((firm, _company_words(branch[1])))
+        if region:
+            return firm if not state or state.upper() == region else ""
     if city.casefold() == "irvine":
         value = re.sub(r"(?i)\s+-\s+(?:Irvine\s+)?\(?Orange County\)?(?:, California)?$", "", value)
     if re.search("[（(]", value):
@@ -65,11 +106,18 @@ def _company(value, city=""):
     # Crexi 有时同时列出办公室和总部，例如 "Newmark - Phoenix, Newmark"。
     if city:
         value = re.sub(rf"(?i)\s+(?:-\s*)?{re.escape(city)}(?=,|$)", "", value)
-    key = identity(value)[0]
+    key = _company_words(value)
     if key in _ALIASES:
         return _ALIASES[key]
-    parts = [_ALIASES.get(identity(s)[0]) for s in value.split(",")]
+    parts = [_ALIASES.get(_company_words(s)) for s in value.split(",")]
     return parts[0] if parts and len(set(parts)) == 1 else ""
+
+
+def same_company(first, second, city="", state=""):
+    if state and any(company_branch_state(value) not in ("", state.upper()) for value in (first, second)):
+        return False
+    return (_company(first, city, state) or _company_words(first)).casefold() == (
+        _company(second, city, state) or _company_words(second)).casefold()
 
 
 def extract_brokerage(text, agent, source):
@@ -192,9 +240,12 @@ class _PublicPage(HTMLParser):
         super().__init__()
         self.rows, self.hidden = [], []
         self.heading = ""
+        self.nonpersonal = []
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
+        if tag == "a" and any(t in ("footer", "nav") for t in self.hidden):
+            self.nonpersonal.append(a.get("href") or "")
         if (self.hidden or tag in ("script", "style", "template", "footer", "nav", "noscript", "form")
                 or "hidden" in a or a.get("aria-hidden") == "true"
                 or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", a.get("style") or "", re.I)):
@@ -218,6 +269,8 @@ class _PublicPage(HTMLParser):
 
     def handle_data(self, data):
         value = " ".join(data.split())
+        if self.hidden and any(t in ("footer", "nav") for t in self.hidden):
+            self.nonpersonal.append(value)
         if self.hidden or not value:
             return
         if self.heading and self.rows and self.rows[-1][0] == self.heading:
@@ -244,6 +297,21 @@ def _region(lines, city, state, *, require_state=False):
             if not require_state:
                 return True
     return False
+
+
+def _explicit_state_at(lines, i):
+    value = lines[i]
+    match = re.fullmatch(r"[a-z][a-z .’'-]+,?\s+([A-Z]{2})(?:\s+\d{5}(?:-\d{4})?)?"
+                         r"(?:\s+United States)?", value, re.I)
+    if not match and i + 1 < len(lines) and re.fullmatch(r"[a-z][a-z .’'-]+", value, re.I):
+        match = re.fullmatch(r"([A-Z]{2})(?:\s+\d{5}(?:-\d{4})?)?(?:\s+United States)?",
+                             lines[i + 1], re.I)
+    return match[1].upper() if match and match[1].upper() in _STATE_CODES else ""
+
+
+def _explicit_states(lines):
+    """只聚合每行开始的地址，不能将后一张名片的地址归给前一人。"""
+    return {state for i in range(len(lines)) if (state := _explicit_state_at(lines, i))}
 
 
 def _email_matches_person(email, name):
@@ -280,6 +348,72 @@ def _channels(lines, domain, name):
         return {}
     phone = next(iter(phones.values())) if len(phones) == 1 else ""
     return {"phone": phone, "email": next(iter(emails), "")} if phone or emails else {}
+
+
+def _personal_numbers(lines):
+    """跨城市时只用明确标记的直线或手机，不能把 Office 电话作为个人锚点。"""
+    numbers = set()
+    for i, value in enumerate(lines):
+        match = re.fullmatch(r"(?:Direct|Mobile|Cell|Personal)(?: phone)?\s*:?\s*(.*)", value, re.I)
+        if match:
+            values = [match[1]] if match[1] else lines[i + 1:i + 3]
+            for candidate in values:
+                key = _phone_key(candidate.removeprefix("tel:"))
+                if key:
+                    numbers.add(key)
+                elif candidate:
+                    break
+    return numbers
+
+
+def _text_phone(value):
+    value = re.sub(r"^(?:Phone|Direct|Mobile|Cell|Personal|Office|Switchboard|Main(?: line| number| phone)?|Fax)"
+                   r"(?: phone)?[:\s]+", "", value, flags=re.I)
+    return _phone_key(re.sub(r"(?i)^tel:", "", value))
+
+
+def _shared_or_office_phone(page, name, city, number):
+    if any(_text_phone(value) == number for value in page.nonpersonal):
+        return True
+    other_person = False
+    for i, (_, value) in enumerate(page.rows):
+        if (re.fullmatch(r"[^\W\d_]+(?:[ .’'-]+[^\W\d_]+)+", value)
+                and _key(value) not in (_key(name), _key(city)) and personal_name(value)
+                and not _explicit_state_at([v for _, v in page.rows[i:i + 2]], 0)):
+            other_person = True
+        if other_person and _text_phone(value) == number:
+            return True
+        if re.match(r"^(?:Office|Switchboard|Main(?: line| number| phone)?|Fax)\b", value, re.I):
+            values = [value] if _text_phone(value) else [v for _, v in page.rows[i + 1:i + 3]]
+            if any(_text_phone(v) == number for v in values):
+                return True
+    return False
+
+
+def _visible_person_conflict(page, name, city, state, number, email):
+    """结构化名片不能覆盖同一人的可见电话、州或邮箱冲突。"""
+    heads = [i for i, (tag, value) in enumerate(page.rows) if tag == "h1" and _key(value) == _key(name)]
+    if not heads:
+        return False
+    block = []
+    rows = page.rows[heads[0] + 1:heads[0] + 38]
+    for i, (tag, value) in enumerate(rows):
+        if (tag == "h1" or re.match(r"(?i)^(?:about|bio(?:graphy)?|related|other (?:people|contacts)|"
+                                   r"(?:executive )?assistant|(?:our |my )?team|colleagues)\b", value)
+                or re.fullmatch(r"[^\W\d_]+(?:[ .’'-]+[^\W\d_]+)+", value)
+                and _key(value) not in (_key(name), _key(city)) and personal_name(value)
+                and not _explicit_state_at([v for _, v in rows[i:i + 2]], 0)):
+            break
+        block.append(value)
+    if _personal_numbers(block) - {number}:
+        return True
+    if _explicit_states(block) - {state}:
+        return True
+    for value in block:
+        address = re.sub(r"(?i)^(?:mailto:|email[:\s]+)", "", value).strip()
+        if _email_ok(address) and address.casefold() != email.casefold():
+            return True
+    return False
 
 
 def _cushman_mobile(rows, heads, person, city, state):
@@ -356,7 +490,8 @@ def _profile_parts(name):
         "ascii", "ignore").decode().lower().replace("'", ""))
 
 
-def _parse_page(html, firm, name, city, state, profile_url="", *, require_region=False):
+def _parse_page(html, firm, name, city, state, profile_url="", *, require_region=False, phone=""):
+    anchor = _phone_key(phone)
     domain = _SITES[firm][0]
     page = _PublicPage()
     page.feed(html)
@@ -412,7 +547,7 @@ def _parse_page(html, firm, name, city, state, profile_url="", *, require_region
             if employer_url and urlsplit(employer_url).netloc.lower() not in (domain, "www." + domain):
                 return {}
             employer = employer.get("name")
-        if employer and _company(employer, city) != firm:
+        if employer and _company(employer, city, state) != firm:
             return {}
         location = person.get("address") or person.get("workLocation") or {}
         if isinstance(location, dict):
@@ -420,10 +555,26 @@ def _parse_page(html, firm, name, city, state, profile_url="", *, require_region
         if require_region and (not isinstance(location, dict) or not location.get("addressLocality")
                                or not location.get("addressRegion")):
             return {}
+        office_city = city
+        different_city = False
         if isinstance(location, dict):
-            if (str(location.get("addressLocality") or city).strip().casefold() != city.casefold()
-                    or str(location.get("addressRegion") or state).upper() != state):
+            office_city = str(location.get("addressLocality") or city).strip()
+            different_city = office_city.casefold() != city.casefold()
+            if (str(location.get("addressRegion") or state).upper() != state
+                    or different_city and (state not in _STATE_CODES or not location.get("addressRegion") or not anchor)):
                 return {}
+        def verified(channels):
+            if different_city:
+                expected = anchor
+                organization = person.get("worksFor") or {}
+                main = organization.get("telephone") if isinstance(organization, dict) else ""
+                if (not channels or expected != _phone_key(channels.get("phone") or "")
+                        or expected == _phone_key(str(main or ""))
+                        or _shared_or_office_phone(page, name, office_city, expected)
+                        or _visible_person_conflict(page, name, office_city, state, expected,
+                                                    str(person.get("email") or ""))):
+                    return {}
+            return channels
         if firm == "Kidder Mathews":
             company, canonical = _official_url(person.get("url"))
             parts = _profile_parts(name)
@@ -432,22 +583,22 @@ def _parse_page(html, firm, name, city, state, profile_url="", *, require_region
             expected = f"https://kidder.com/professionals/{parts[-1]}-{parts[0]}"
             if canonical.rstrip("/") != expected or (profile_url and profile_url.rstrip("/") != expected):
                 return {}
-            return _kidder_card(rows, heads[0], person, name, city, state)
+            return verified(_kidder_card(rows, heads[0], person, name, office_city, state))
         if isinstance(location, dict) and location.get("addressLocality"):
             phone = str(person.get("telephone") or "")
             if firm == "Cushman & Wakefield" and heads:
-                mobile = _cushman_mobile(rows, heads, person, city, state)
+                mobile = _cushman_mobile(rows, heads, person, office_city, state)
                 if len(heads) == 2 and not mobile:
                     return {}
                 phone = mobile or phone
-            return _channels([phone, str(person.get("email") or "")], domain, name)
+            return verified(_channels([phone, str(person.get("email") or "")], domain, name))
 
     if len(heads) != 1:
         return {}
     block = rows[heads[0] + 1:heads[0] + 37]
     local, channels = [], []
     contact_end = False
-    for tag, value in block:
+    for offset, (tag, value) in enumerate(block):
         if re.match(r"(?i)^(?:related|other (?:people|contacts)|meet (?:the|our) team|"
                     r"(?:executive )?assistant|(?:our |my )?team\b|our people|colleagues|similar|"
                     r"about(?: me)?$|bio(?:graphy)?$)", value):
@@ -462,6 +613,7 @@ def _parse_page(html, firm, name, city, state, profile_url="", *, require_region
             break
         # 普通 div/span 也可能开启另一位经纪人的名片，不能依赖标题标签分隔。
         if (not contact_end and _key(value) != _key(city)
+                and not _explicit_state_at([v for _, v in block[offset:offset + 2]], 0)
                 and re.fullmatch(r"[^\W\d_][^\W\d_.'’-]*(?:[. '’-]+[^\W\d_]+){1,5}\.?", value)
                 and not re.search(r"(?i)\b(?:president|director|partner|chairman|advisor|broker|contact|"
                                   r"manager|associate|leasing|representation|logistics|license|"
@@ -470,9 +622,18 @@ def _parse_page(html, firm, name, city, state, profile_url="", *, require_region
         local.append(value)
         if not contact_end:
             channels.append(value)
+    found = _channels(channels, domain, name)
     if not _region(local, city, state, require_state=require_region):
-        return {}
-    return _channels(channels, domain, name)
+        expected = anchor
+        regions = _explicit_states(local)
+        outside = [v for _, v in rows[:heads[0] + 1] + rows[heads[0] + 1 + len(local):]]
+        if (not expected or not found or expected != _phone_key(found.get("phone") or "")
+                or expected not in _personal_numbers(channels)
+                or not regions or set(regions) != {state}
+                or any(_text_phone(v) == expected for v in outside)
+                or _shared_or_office_phone(page, name, city, expected)):
+            return {}
+    return found
 
 
 def phone_conflict(cand, found):
@@ -566,12 +727,12 @@ def lookup_broker(cand, *, cache=None, require_region=False):
                 if found:
                     return dict(found, agent=agent, source=urlsplit(url).hostname, listing_url=url)
                 return {}
-        firms = {_company(value, city) for value in companies}
+        firms = {_company(value, city, state) for value in companies}
         if linked:
             firms.add(linked)
         if cand.get("source") == "cbre" and _site(cand.get("listing_url", "")) == "cbre":
             firms.add("CBRE")
-        if len(firms) != 1 or not (firm := firms.pop()):
+        if len(firms) != 1 or (firm := firms.pop()) not in _SITES:
             return {}
         domain, prefix = _SITES[firm]
         if not url:
@@ -587,7 +748,8 @@ def lookup_broker(cand, *, cache=None, require_region=False):
         html = (cache or BrokerCache()).read(url)
         if not html:
             return {}
-        found = _parse_page(html, firm, name, city, state, profile_url=url, require_region=require_region)
+        found = _parse_page(html, firm, name, city, state, profile_url=url,
+                            require_region=require_region, phone=str(cand.get("phone") or ""))
         if not found or (cand.get("email") and found["email"] and
                          cand["email"].casefold() != found["email"].casefold()):
             return {}

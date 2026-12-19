@@ -115,8 +115,10 @@ def api_email_enrich(body: dict):
     min_conf = body.get("min_conf", store.config.EMAIL_ENRICH_MIN_CONF)
     dry_run = body.get("dry_run", True)
     allow_paid = body.get("allow_paid", not dry_run)
+    allow_paid_fallback = body.get("allow_paid_fallback", False)
     if (type(limit) is not int or limit < 1 or type(min_conf) is not int or not 0 <= min_conf <= 100
-            or type(dry_run) is not bool or type(allow_paid) is not bool):
+            or type(dry_run) is not bool or type(allow_paid) is not bool
+            or type(allow_paid_fallback) is not bool):
         raise HTTPException(400, "请检查处理条数、分数和付费选项")
     if not store.config.EMAIL_ENRICH_ENABLED:
         return {"ok": False, "error": "邮箱补全已关闭"}
@@ -126,18 +128,22 @@ def api_email_enrich(body: dict):
     if todo and not proxy_runtime.check_once():
         return {"ok": False, "error": proxy_runtime.status()["message"]}
 
-    hit = miss = skip = 0
+    hit = miss = skip = phone_only = 0
     done, cache = [], BrokerCache(limit=max(64, min(limit, len(todo))))
     for r in todo[:limit]:
-        result = enrich_record(r, dry_run=dry_run, cache=cache, min_conf=min_conf, allow_paid=allow_paid)
+        result = enrich_record(r, dry_run=dry_run, cache=cache, min_conf=min_conf, allow_paid=allow_paid,
+                               allow_paid_fallback=allow_paid_fallback)
         if result["status"] == "hit":
             hit += 1
+        elif result["status"] == "phone_only":
+            phone_only += 1
         elif result["status"] in ("miss", "free_miss"):
             miss += 1
         else:
             skip += 1
-        done.append({"id": r["id"], "agent": r["agent"], "email": None, "score": 0, **result})
-    return {"ok": True, "pending": len(todo), "hit": hit, "miss": miss,
+        done.append({"id": r["id"], "agent": r["agent"], "email": None, "phone": result.get("phone") or "",
+                     "score": 0, **result})
+    return {"ok": True, "pending": len(todo), "hit": hit, "phone_only": phone_only, "miss": miss,
             "skip": skip, "dry_run": dry_run, "done": done}
 
 

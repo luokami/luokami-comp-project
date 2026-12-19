@@ -11,17 +11,13 @@ import httpx
 from . import config, proxy_runtime
 from .addrutil import CITY_STATE_ZIP
 from .steps import broker_directory as directory
-from .steps import sior_directory
+from .steps import serper_enrich, sior_directory
 from .steps.contact_quality import (_email_ok, _phone_key, _site, has_direct_contact, identity,
-                                    personal_name, same_agent)
+                                    personal_name, same_agent, is_missing_contact)
 
 
 def is_missing(email):
-    # 不覆盖用户手工输入的非空内容（包括暂时无法解析的多个地址）。
-    return (email or "").strip().casefold() in {
-        "", "请联系该官网工作人员", "请联系官网工作人员", "请联系官网", "未知",
-        "contact", "contact the broker", "n/a", "na", "-", "null", "none",
-    }
+    return is_missing_contact(email)
 
 
 def _request(method, url, **kwargs):
@@ -55,8 +51,11 @@ def parse_agent(agent):
     return dict(first=parts[0], last=parts[-1], name=name, company=m[1].strip() if m else "")
 
 
-def _company_key(value, city=""):
-    firm = directory._company(value, city)
+def _company_key(value, city="", state=""):
+    branch_state = directory.company_branch_state(value)
+    if state and branch_state and state.upper() != branch_state:
+        return ""
+    firm = directory._company(value, city, state)
     if firm:
         return firm
     if not value or len(value) > 140 or re.search(r"[\r\n<>@/\\;]|://", value):
@@ -69,34 +68,47 @@ def _company_key(value, city=""):
     return value if re.search(r"[a-z]{2}", value, re.I) else ""
 
 
+def _license_key(value):
+    return re.sub(r"^(?:CA )?(?:DRE )?", "", str(value or "").strip().upper())
+
+
 def _context(row, extra=None):
     agent = row.get("agent") or ""
     who = parse_agent(agent)
     if not who:
         return None
     q = dict(row)
-    for source in ((row.get("quality") or {}).get("broker_context") or {}, extra or {}):
-        if source and same_agent(agent, source.get("agent")):
-            if source.get("identity_conflict"):
-                return None
-            for field in ("brokerage", "company", "broker_url", "profile_url", "broker_license"):
-                if source.get(field):
-                    if field in ("brokerage", "company") and q.get(field) and q[field] != source[field]:
-                        return None
-                    q[field] = source[field]
     address = CITY_STATE_ZIP.search(q.get("address") or "")
     city = (address[1] if address else q.get("city") or "").strip()
     state = (address[2] if address else q.get("state") or "").strip().upper()
+    context_companies = []
+    for source in ((row.get("quality") or {}).get("broker_context") or {}, extra or {}):
+        if source and directory._key(agent) == directory._key(source.get("agent")):
+            if source.get("identity_conflict"):
+                return None
+            source_person = parse_agent(source.get("agent"))
+            if source_person and source_person.get("company"):
+                context_companies.append(source_person["company"])
+            for field in ("brokerage", "company", "broker_url", "profile_url", "broker_license"):
+                if source.get(field):
+                    if q.get(field) and q[field] != source[field]:
+                        matches = (directory.same_company(q[field], source[field], city, state)
+                                   if field in ("brokerage", "company") else
+                                   _license_key(q[field]) == _license_key(source[field])
+                                   if field == "broker_license" else False)
+                        if not matches:
+                            return None
+                    q[field] = source[field]
     if (address and ((q.get("city") and identity(q["city"])[0] != identity(city)[0])
                     or (q.get("state") and q["state"].strip().upper() != state))):
         return None
-    companies = [x for x in (who["company"], q.get("company"), q.get("brokerage")) if x]
+    companies = [x for x in (who["company"], q.get("company"), q.get("brokerage"), *context_companies) if x]
     official, _ = directory._official_url(q.get("broker_url") or q.get("profile_url"))
     if q.get("broker_url") and not official:
         return None
     if q.get("source") == "cbre" and _site(q.get("listing_url") or "") == "cbre":
         companies.append("CBRE")
-    keys = [_company_key(x, city) for x in companies]
+    keys = [_company_key(x, city, state) for x in companies]
     if official:
         keys.append(official)
     if not keys or not all(keys) or len({s.casefold() for s in keys}) != 1:
@@ -117,7 +129,7 @@ def _matches(email, who):
                 and directory._email_matches_person(email, who["name"]))
 
 
-def _known_contact(row, who):
+def _known_contact(row, who, query=None):
     """免费按姓名、公司域名生成常见组合，只能用同电话的既有公开名片确认。"""
     if not row.get("id") or not who["phone"]:
         return {}
@@ -128,17 +140,25 @@ def _known_contact(row, who):
     locals_ = {a + sep + b for a, b in ((first, last), (first[0], last), (first, last[0]), (last, first))
                for sep in ("", ".", "_", "-")}
     matches = {}
+    current_license = _license_key((query or {}).get("broker_license"))
     for peer in store.recent_broker_contacts(row["agent"]):
         context = _context(peer)
         if (not context or context[0]["company"].casefold() != who["company"].casefold()
                 or identity(context[0]["name"])[0] != identity(who["name"])[0]
-                or context[0]["state"] != who["state"] or identity(context[0]["city"])[0] != identity(who["city"])[0]):
+                or context[0]["state"] != who["state"]):
             continue
         if context[0]["phone"] != who["phone"]:
             continue
+        other_license = _license_key(context[1].get("broker_license"))
+        if current_license and other_license and current_license != other_license:
+            return {"status": "conflict"}
         proof = (peer["quality"].get("contacts") or {}).get("email") or {}
         if proof.get("kind") not in ("挂牌", "挂牌详情", "经纪公司官网", "SIOR 会员名录", "CCIM 会员名录"):
             continue
+        if identity(context[0]["city"])[0] != identity(who["city"])[0]:
+            # 历史名片中的公用号码不能充当跨城市的个人身份锚点。
+            if who["state"] not in _REGIONS.values() or store.shared_broker_phone(row["agent"], who["phone"]):
+                return {"status": "conflict"}
         address = peer["email"].strip().lower()
         if _matches(address, who) and address.split("@")[0] in locals_:
             matches[address] = proof
@@ -231,9 +251,8 @@ def _member_match(who, row, provider, response):
         return {"status": "conflict"}
     c = cards[0]
     region = c.get("state", "").strip().casefold()
-    company = _company_key(c.get("company"), who["city"])
+    company = _company_key(c.get("company"), who["city"], who["state"])
     if (c.get("ambiguous") or not company or company.casefold() != who["company"].casefold()
-            or identity(c.get("city"))[0] != identity(who["city"])[0]
             or _REGIONS.get(region, region.upper()) != who["state"]):
         return {"status": "conflict"}
     numbers = {_phone_key(n) for n in [*(c.get("phones") or []), c.get("phone") or ""]} - {""}
@@ -243,6 +262,14 @@ def _member_match(who, row, provider, response):
     if (who["phone"] and who["phone"] not in numbers or current and current != email
             or row.get("phone") and not who["phone"]):
         return {"status": "conflict"}
+    if identity(c.get("city"))[0] != identity(who["city"])[0]:
+        if (not who["phone"] or who["phone"] != _phone_key(phone)
+                or provider == "CCIM" and not c.get("personal_phone")
+                or any(identity(directory._name(other.get("name")))[0] != identity(who["name"])[0]
+                       and who["phone"] in {_phone_key(n) for n in [
+                           *(other.get("phones") or []), other.get("phone") or ""]}
+                       for other in response.get("cards", []))):
+            return {"status": "conflict"}
     if email and not _matches(email, who):
         return {"status": "conflict"}
     # 未知机构只采用同一张名片上的个人工作邮箱。公共邮箱域名不足以证明任职关系。
@@ -300,7 +327,7 @@ def _validate(provider, who, result):
     company, score = item["company"], item["score"]
     email = str(item["email"]).strip().lower()
     name_ok = all(identity(item.get(k + "_name"))[0] == identity(who[k])[0] for k in ("first", "last"))
-    company_ok = (isinstance(company, str) and _company_key(company, who["city"]).casefold()
+    company_ok = (isinstance(company, str) and _company_key(company, who["city"], who["state"]).casefold()
                   == who["company"].casefold()) if company else bool(who["domain"])
     names = [item[k] for k in ("name", "full_name") if item.get(k)]
     if item.get("middle_name") or not names:
@@ -367,7 +394,7 @@ def _paid(provider, who, stopped):
         return _validate(provider, who, result)
 
 
-def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, stopped=lambda: False):
+def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allow_paid_fallback=False, stopped=lambda: False):
     if not config.EMAIL_ENRICH_ENABLED or not is_missing(row.get("email")):
         return {"status": "skip"}
     context = _context(row, extra)
@@ -376,7 +403,7 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, stop
     who, query = context
     if stopped():
         return {"status": "stopped"}
-    known = _known_contact(row, who)
+    known = _known_contact(row, who, query)
     if known:
         return known
     member = association_contact(row, cache, stopped, context=context)
@@ -402,15 +429,42 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, stop
         return {"status": "free_miss"}
     result = {"status": "no_key"}
     threshold = config.EMAIL_ENRICH_MIN_CONF if min_conf is None else min_conf
+    phone_hit = None
+    if config.SERPER_API_KEY and config.SERPER_API_KEY != "test-api-key":
+        result = serper_enrich.lookup(who, stopped=stopped)
+        if result["status"] not in ("hit", "phone_only", "miss"):
+            return result
+        if result["status"] == "hit":
+            if result.get("score", 0) < threshold:
+                return {"status": "low_score"}
+            return result
+        if result["status"] == "phone_only":
+            if result.get("score", 0) < threshold:
+                return {"status": "low_score"}
+            phone_hit = result
+        if not allow_paid_fallback:
+            return result
+        if phone_hit:
+            # 先把已经验证的电话交给下一家做身份校验，再合并字段。
+            who = dict(who, phone=_phone_key(phone_hit["phone"]))
     for provider, key in (("Apollo", config.APOLLO_API_KEY), ("Hunter", config.HUNTER_API_KEY)):
         if not key or key == "test-api-key":
             continue
-        result = _paid(provider, who, stopped)
-        if result["status"] == "hit" and result["score"] < threshold:
+        paid_res = _paid(provider, who, stopped)
+        if paid_res["status"] == "hit" and paid_res["score"] < threshold:
             return {"status": "low_score"}
-        if result["status"] != "miss":
-            break
-    return result
+        if paid_res["status"] == "hit":
+            if phone_hit:
+                if paid_res.get("phone") and _phone_key(paid_res["phone"]) != who["phone"]:
+                    return {"status": "conflict"}
+                fields = {"email": {k: paid_res.get(k, "") for k in ("source", "url", "kind", "score")},
+                          "phone": {k: phone_hit.get(k, "") for k in ("source", "url", "kind", "score")}}
+                paid_res = {**paid_res, "phone": phone_hit["phone"], "field_sources": fields}
+            return paid_res
+        if paid_res["status"] != "miss":
+            return paid_res
+        result = paid_res
+    return phone_hit or result
 
 
 def enrich_record(row, *, dry_run=False, **kwargs):
@@ -421,10 +475,21 @@ def enrich_record(row, *, dry_run=False, **kwargs):
         if dry_run:
             kwargs["allow_paid"] = False
         result = resolve(row, **kwargs)
-        if result["status"] == "hit" and not dry_run:
+        if result["status"] in ("hit", "phone_only") and not dry_run:
             from . import store
+            result = dict(result)
+            # 只报告 CAS 事务实际允许写入的字段，不能把候选电话当作已补齐。
+            for field in ("email", "phone"):
+                if not is_missing_contact(row.get(field)):
+                    result.pop(field, None)
+            if result.get("phone") and not _phone_key(str(result["phone"])):
+                result.pop("phone", None)
+            fields = [key for key in ("email", "phone") if result.get(key)]
+            if not fields:
+                return {"status": "skip", "saved_fields": []}
             if kwargs.get("stopped", lambda: False)() or not store.save_verified_email(row, result):
                 return {"status": "changed"}
+            result.update(status="hit" if "email" in fields else "phone_only", saved_fields=fields)
         return result
     except Exception:
         return {"status": "api_error"}
@@ -437,15 +502,22 @@ def after_pass(record_id, cache=None, emit=None, stopped=lambda: False):
         row = store.get_record(record_id)
         if not row or not row.get("agent") or not is_missing(row.get("email")):
             return
+        had_phone = bool(_phone_key(str(row.get("phone") or "")))
         result = enrich_record(row, cache=cache, stopped=stopped)
         status = result["status"]
         if emit and status == "hit":
-            emit(f"邮箱已补全（{result['source']}）", "pass")
-        elif emit and status in ("no_key", "unverified", "low_score", "api_error", "cooldown", "conflict", "directory_unavailable"):
+            if not had_phone and result.get("phone"):
+                emit(f"邮箱和电话已补全（{result['source']}）", "pass")
+            else:
+                emit(f"邮箱已补全（{result['source']}）", "pass")
+        elif emit and status == "phone_only":
+            emit(f"未补到邮箱，已补全电话（{result['source']}）", "pass")
+        elif emit and status in ("no_key", "unverified", "low_score", "api_error", "cooldown", "conflict", "directory_unavailable", "page_unavailable"):
             reason = {"no_key": "未配置付费接口", "unverified": "未核实归属或有效性",
                       "low_score": "低于置信度要求", "api_error": "接口暂不可用",
                       "cooldown": "接口冷却中", "conflict": "联系人资料冲突",
-                      "directory_unavailable": "免费名录暂不可用，未调用付费接口"}[status]
+                      "directory_unavailable": "免费名录暂不可用，未调用付费接口",
+                      "page_unavailable": "官网暂不可读，未调用其他付费接口"}[status]
             emit(f"未补到邮箱（{reason}），保留通过结论", "warn")
     except Exception:
         return

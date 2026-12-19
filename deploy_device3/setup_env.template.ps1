@@ -24,6 +24,7 @@ $vals = @{
 
     HUNTER_API_KEY         = ''
     APOLLO_API_KEY         = ''
+    SERPER_API_KEY         = ''
     EMAIL_ENRICH_ENABLED   = '1'
     EMAIL_ENRICH_MIN_CONF  = '50'
 }
@@ -32,7 +33,7 @@ if ($vals.Values -match 'REPLACE_WITH_') {
     throw 'Fill in the local setup_env.ps1 placeholders before running.'
 }
 foreach ($k in $vals.Keys) {
-    if ($k -eq 'SMARTY_DEMO_KEY' -and -not $vals[$k]) { continue }
+    if ($k -in @('SMARTY_DEMO_KEY','HUNTER_API_KEY','APOLLO_API_KEY','SERPER_API_KEY') -and -not $vals[$k]) { continue }
     [Environment]::SetEnvironmentVariable($k, [string]$vals[$k], 'User')
     Set-Item -Path "Env:$k" -Value ([string]$vals[$k]) -ErrorAction SilentlyContinue
     Write-Output ("set " + $k)

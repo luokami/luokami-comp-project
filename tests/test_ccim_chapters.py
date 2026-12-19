@@ -33,7 +33,7 @@ class ChapterLookup(unittest.TestCase):
         actual = self.lookup()
         self.assertEqual(actual, {"status": "ok", "cards": [dict(name="Taylor Reed",
                          company="Example Realty", city="Knoxville", state="TN",
-                         phone="(865) 555-0146", email="taylor.reed@example.org", url=URL)]})
+                     phone="(865) 555-0146", email="taylor.reed@example.org", url=URL, personal_phone=False)]})
         self.assertEqual(self.pg.goto.call_args.args[0], URL)
         self.form.locator.return_value.fill.assert_called_once_with("Taylor Reed", timeout=2000)
         self.pg.evaluate.assert_called_once_with(ccim._RESULT, "Taylor Reed")

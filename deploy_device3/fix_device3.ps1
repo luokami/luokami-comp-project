@@ -52,11 +52,12 @@ $envMap = @{
     OC_BREAKER_COOLDOWN   = '900'
     HUNTER_API_KEY        = [string]$cfg.hunter_api_key
     APOLLO_API_KEY        = [string]$cfg.apollo_api_key
+    SERPER_API_KEY        = [string]$cfg.serper_api_key
     EMAIL_ENRICH_ENABLED  = '1'
     EMAIL_ENRICH_MIN_CONF = '50'
 }
 foreach ($k in $envMap.Keys) {
-    if ($k -eq 'SMARTY_DEMO_KEY' -and -not $envMap[$k]) { continue }
+    if ($k -in @('SMARTY_DEMO_KEY','HUNTER_API_KEY','APOLLO_API_KEY','SERPER_API_KEY') -and -not $envMap[$k]) { continue }
     [Environment]::SetEnvironmentVariable($k, $envMap[$k], 'User')
     Set-Item -Path "Env:$k" -Value $envMap[$k] -ErrorAction SilentlyContinue
 }

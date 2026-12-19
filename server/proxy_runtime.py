@@ -1,4 +1,5 @@
 """一个服务进程共用一条已验证的网络路径。检测线程不接触 Playwright 对象。"""
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -9,6 +10,11 @@ import httpx
 from . import config, proxy_discovery
 
 RETRY_SECONDS = 30
+PROBE_TARGETS = ("https://www.google.com/generate_204", "https://www.microsoft.com/robots.txt")
+PROBE_TIMEOUTS = (5.0, 8.0)
+PROBE_RETRY_DELAY = 0.5
+# CONNECT 403 可能只拒绝当前目标，需继续验证下一个 HTTPS 站点。
+_PERMANENT_PROXY_STATUS_RE = re.compile(r"\b(?:400|404|405|407|501)\b")
 _NETWORK_ERRORS = (
     "ERR_PROXY_CONNECTION_FAILED", "ERR_TUNNEL_CONNECTION_FAILED",
     "ERR_NO_SUPPORTED_PROXIES", "ERR_PROXY_AUTH", "ERR_SOCKS_CONNECTION_FAILED",
@@ -36,22 +42,44 @@ def _parse(raw):
     return options
 
 
+def _permanent_probe_error(exc: Exception) -> bool:
+    """连接被拒或非 HTTP 代理控制端口直接失败，其余网络抖动留给下一目标/轮次重试。"""
+    msg = str(exc).lower()
+    if isinstance(exc, httpx.ConnectError):
+        return any(token in msg for token in ("refused", "10061", "积极拒绝"))
+    if isinstance(exc, httpx.ProxyError):
+        if re.match(r"^403\b", msg):
+            return False
+        return bool(_PERMANENT_PROXY_STATUS_RE.search(msg)) or any(
+            token in msg for token in (
+                "method not allowed", "bad request", "not implemented",
+                "proxy authentication", "unsupported",
+            )
+        )
+    return False
+
+
 def _probe(raw):
     # 只访问固定的公开 HTTPS 资源，校验证书。不可用 TCP 通断代替代理协议验证。
-    try:
-        with httpx.Client(proxy=raw or None, trust_env=False, timeout=3.0) as client:
-            for target in ("https://www.google.com/generate_204", "https://www.microsoft.com/robots.txt"):
-                try:
-                    with client.stream("GET", target) as response:
-                        if response.status_code in (200, 204):
-                            return True
-                except (httpx.ConnectError, httpx.ProxyError) as exc:
-                    if "refused" in str(exc).lower() or "10061" in str(exc):
-                        break
-                except httpx.HTTPError:
-                    continue
-    except (httpx.HTTPError, ValueError, OSError):
-        pass
+    for attempt, timeout in enumerate(PROBE_TIMEOUTS):
+        if attempt and PROBE_RETRY_DELAY > 0:
+            time.sleep(PROBE_RETRY_DELAY)
+        try:
+            with httpx.Client(proxy=raw or None, trust_env=False, timeout=timeout) as client:
+                for target in PROBE_TARGETS:
+                    try:
+                        with client.stream("GET", target) as response:
+                            if response.status_code in (200, 204):
+                                return True
+                    except (httpx.ConnectError, httpx.ProxyError) as exc:
+                        if _permanent_probe_error(exc):
+                            return False
+                    except httpx.HTTPError:
+                        continue
+        except ValueError:
+            return False
+        except (httpx.HTTPError, OSError):
+            continue
     return False
 
 

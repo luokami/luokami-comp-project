@@ -647,21 +647,38 @@ def insert_record(d: dict, *, budget=None, previous_address="", attempted_ids=No
 
 def recent_broker_contacts(agent):
     """只读取同一具名经纪人近期已通过的名片，调用方还需核对公司、电话和证据。"""
+    from .steps.broker_directory import _key
+
     with _lock:
         con = _con()
         try:
             rows = con.execute("""SELECT agent,phone,email,quality,listing_url,source,address
-                                  FROM records WHERE agent=? COLLATE NOCASE AND conclusion='通过'
+                                  FROM records WHERE conclusion='通过'
                                   AND phone<>'' AND email<>'' AND
-                                  datetime(created_at)>=datetime('now','localtime','-30 days')""",
-                               (agent,)).fetchall()
-            return [dict(dict(r), quality=_quality_dict(r["quality"])) for r in rows]
+                                  datetime(created_at)>=datetime('now','localtime','-30 days')""").fetchall()
+            return [dict(dict(r), quality=_quality_dict(r["quality"])) for r in rows
+                    if _key(r["agent"]) == _key(agent)]
+        finally:
+            con.close()
+
+
+def shared_broker_phone(agent, phone):
+    """只读姓名和号码，检查跨城查询的电话是否已知由其他人共用。"""
+    from .steps.broker_directory import _key
+    from .steps.contact_quality import _phone_key
+
+    with _lock:
+        con = _con()
+        try:
+            return any(_phone_key(row["phone"]) == phone and _key(row["agent"]) != _key(agent)
+                       for row in con.execute("SELECT agent,phone FROM records WHERE phone<>''"))
         finally:
             con.close()
 
 
 def save_verified_email(original, result):
     """只写入原来那条已通过的记录，并在同一事务保留核价、选图等证据。"""
+    from .steps.contact_quality import _phone_key, is_missing_contact
     with _lock:
         con = _con()
         try:
@@ -674,16 +691,43 @@ def save_verified_email(original, result):
             quality = row["quality"]
             if quality.get("broker_context") != (original.get("quality") or {}).get("broker_context"):
                 return False
-            quality.setdefault("contacts", {})["email"] = {
-                k: result[k] for k in ("kind", "source", "url", "score")}
+
+            new_email = str(result.get("email") or "").strip().lower()
+            new_phone = str(result.get("phone") or "").strip()
             channels = quality.setdefault("contact_channels", [])
-            if "邮箱" not in channels:
-                channels.append("邮箱")
-            if "邮箱" in (quality.get("missing") or []):
-                quality["missing"].remove("邮箱")
-                quality["filled"] = quality.get("filled", 0) + 1
-            con.execute("UPDATE records SET email=?, quality=? WHERE id=?",
-                        (result["email"], _quality_json(quality), row["id"]))
+            missing = quality.get("missing") if isinstance(quality.get("missing"), list) else []
+            meta = {k: result.get(k, "") for k in ("kind", "source", "url")}
+            meta["score"] = result.get("score", 0)
+
+            updated = False
+            email_val = row["email"]
+            phone_val = row["phone"]
+
+            if new_email and is_missing_contact(row.get("email")):
+                email_val = new_email
+                quality.setdefault("contacts", {})["email"] = dict((result.get("field_sources") or {}).get("email", meta))
+                if "邮箱" not in channels:
+                    channels.append("邮箱")
+                if "邮箱" in missing:
+                    missing.remove("邮箱")
+                    quality["filled"] = quality.get("filled", 0) + 1
+                updated = True
+
+            if new_phone and _phone_key(new_phone) and is_missing_contact(row.get("phone")):
+                phone_val = new_phone
+                quality.setdefault("contacts", {})["phone"] = dict((result.get("field_sources") or {}).get("phone", meta))
+                if "电话" not in channels:
+                    channels.append("电话")
+                if "电话" in missing:
+                    missing.remove("电话")
+                    quality["filled"] = quality.get("filled", 0) + 1
+                updated = True
+
+            if not updated:
+                return False
+
+            con.execute("UPDATE records SET email=?, phone=?, quality=? WHERE id=?",
+                        (email_val, phone_val, _quality_json(quality), row["id"]))
             con.commit()
             return True
         finally:

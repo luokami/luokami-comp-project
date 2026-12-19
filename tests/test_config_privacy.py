@@ -25,13 +25,19 @@ class ConfigPrivacyTests(unittest.TestCase):
 
     def test_demo_key_is_optional_and_environment_takes_precedence(self):
         self.assertEqual(self.load_config({})["SMARTY_DEMO_KEY"], "")
-        local = {"smarty_demo_key": "from-file", "deepseek_base_url": "https://local.invalid/v1"}
+        self.assertEqual(self.load_config({})["SERPER_API_KEY"], "")
+        local = {"smarty_demo_key": "from-file", "deepseek_base_url": "https://local.invalid/v1",
+                 "serper_api_key": "serper-from-file"}
         loaded = self.load_config(local)
         self.assertEqual(loaded["SMARTY_DEMO_KEY"], "from-file")
         self.assertEqual(loaded["DEEPSEEK_BASE_URL"], local["deepseek_base_url"])
-        override = self.load_config(local, SMARTY_DEMO_KEY="from-env", DEEPSEEK_BASE_URL="https://env.invalid/v1")
+        self.assertEqual(loaded["SERPER_API_KEY"], "serper-from-file")
+        override = self.load_config(local, SMARTY_DEMO_KEY="from-env",
+                                    DEEPSEEK_BASE_URL="https://env.invalid/v1",
+                                    SERPER_API_KEY="serper-from-env")
         self.assertEqual(override["SMARTY_DEMO_KEY"], "from-env")
         self.assertEqual(override["DEEPSEEK_BASE_URL"], "https://env.invalid/v1")
+        self.assertEqual(override["SERPER_API_KEY"], "serper-from-env")
 
     def test_verifier_does_not_print_request_or_credentials(self):
         out = io.StringIO()

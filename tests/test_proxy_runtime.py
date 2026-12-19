@@ -4,7 +4,9 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
+
+import httpx
 
 import tests
 from tests import test_listing_pipeline as fixtures
@@ -233,3 +235,112 @@ class ProxyQueueTests(unittest.TestCase):
             self.assertEqual(self.run_source("commercialsearch"), {1, 2})
             self.assertEqual(reader.call_count, 2)
         self.assertEqual(len(store.list_records()), 2)
+
+
+class ProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(p, "PROBE_RETRY_DELAY", 0))
+
+    @staticmethod
+    def _client_factory(side_effects):
+        events = iter(side_effects)
+        clients = []
+
+        def make_client(**kwargs):
+            client = MagicMock()
+            client.__enter__.return_value = client
+            client.__exit__.return_value = False
+
+            def stream(method, target):
+                event = next(events)
+                if isinstance(event, BaseException):
+                    raise event
+                resp = MagicMock()
+                resp.__enter__.return_value = SimpleNamespace(status_code=event)
+                resp.__exit__.return_value = False
+                return resp
+
+            client.stream.side_effect = stream
+            clients.append((kwargs, client))
+            return client
+
+        return make_client, clients
+
+    def test_transient_timeout_recovers_on_second_round(self):
+        make_client, clients = self._client_factory([
+            httpx.ConnectTimeout("t1"),
+            httpx.ConnectTimeout("t2"),
+            204,
+        ])
+        with patch.object(p.httpx, "Client", side_effect=make_client) as factory:
+            self.assertTrue(p._probe(NEW))
+        self.assertEqual(factory.call_count, 2)
+        self.assertEqual(clients[0][0], {"proxy": NEW, "trust_env": False, "timeout": p.PROBE_TIMEOUTS[0]})
+        self.assertEqual(clients[1][0], {"proxy": NEW, "trust_env": False, "timeout": p.PROBE_TIMEOUTS[1]})
+
+    def test_connection_refused_fails_fast_without_retry(self):
+        make_client, clients = self._client_factory([
+            httpx.ConnectError("[WinError 10061] connection refused"),
+        ])
+        with patch.object(p.httpx, "Client", side_effect=make_client):
+            self.assertFalse(p._probe(OLD))
+        self.assertEqual(len(clients), 1)
+        self.assertEqual(clients[0][1].stream.call_count, 1)
+
+    def test_non_proxy_control_port_405_fails_fast(self):
+        make_client, clients = self._client_factory([
+            httpx.ProxyError("405 Method Not Allowed"),
+        ])
+        with patch.object(p.httpx, "Client", side_effect=make_client):
+            self.assertFalse(p._probe(OLD))
+        self.assertEqual(len(clients), 1)
+        self.assertEqual(clients[0][1].stream.call_count, 1)
+
+    def test_proxy_403_tries_next_target(self):
+        for message in ("403 Forbidden", "403 Unsupported target", "403 Proxy authentication required"):
+            for status in (200, 204):
+                with self.subTest(message=message, status=status):
+                    make_client, clients = self._client_factory([
+                        httpx.ProxyError(message), status,
+                    ])
+                    with patch.object(p.httpx, "Client", side_effect=make_client):
+                        self.assertTrue(p._probe(OLD))
+                    self.assertEqual(len(clients), 1)
+                    self.assertEqual(clients[0][1].stream.call_args_list, [
+                        call("GET", target) for target in p.PROBE_TARGETS
+                    ])
+
+    def test_all_targets_proxy_403_fail_after_bounded_retries(self):
+        make_client, clients = self._client_factory([
+            httpx.ProxyError("403 Forbidden") for _ in range(4)
+        ])
+        with patch.object(p.httpx, "Client", side_effect=make_client):
+            self.assertFalse(p._probe(OLD))
+        self.assertEqual(len(clients), 2)
+        self.assertEqual([client.stream.call_count for _, client in clients], [2, 2])
+
+    def test_proxy_authentication_407_still_fails_fast(self):
+        make_client, clients = self._client_factory([
+            httpx.ProxyError("407 Proxy Authentication Required"),
+        ])
+        with patch.object(p.httpx, "Client", side_effect=make_client):
+            self.assertFalse(p._probe(OLD))
+        self.assertEqual(len(clients), 1)
+        self.assertEqual(clients[0][1].stream.call_count, 1)
+
+    def test_transient_proxy_502_retries_and_succeeds(self):
+        make_client, clients = self._client_factory([
+            httpx.ProxyError("502 Bad Gateway"),
+            httpx.ConnectError("WinError 10054"),
+            200,
+        ])
+        with patch.object(p.httpx, "Client", side_effect=make_client) as factory:
+            self.assertTrue(p._probe(OLD))
+        self.assertEqual(factory.call_count, 2)
+        self.assertEqual(clients[0][1].stream.call_count, 2)
+        self.assertEqual(clients[1][1].stream.call_count, 1)
+
+    def test_invalid_proxy_value_error_fails_fast(self):
+        with patch.object(p.httpx, "Client", side_effect=ValueError("invalid proxy")) as factory:
+            self.assertFalse(p._probe("bad"))
+        factory.assert_called_once()

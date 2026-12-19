@@ -28,6 +28,7 @@ class EmailTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.multiple(config, DATA_DIR=root, DB_PATH=root/"isolated.db",
+                                        SERPER_API_KEY="",
                                         APOLLO_API_KEY="mock-apollo", HUNTER_API_KEY="mock-hunter",
                                         EMAIL_ENRICH_ENABLED=True, EMAIL_ENRICH_MIN_CONF=50))
         self.enterContext(patch.object(mail, "_COOLDOWN", {}))
@@ -115,7 +116,7 @@ class EmailTests(unittest.TestCase):
         other = dict(CARD, id=previous["id"]+1, phone="949.555.0123")
         self.assertEqual(mail.resolve(other)["email"], PERSON["email"])
         self.assertEqual(mail.resolve(dict(other, address="1 Main St, Tustin, CA 92780"),
-                                      allow_paid=False)["status"], "free_miss")
+                                      allow_paid=False)["email"], PERSON["email"])
         self.post.assert_not_called()
         self.assertEqual(mail.resolve(dict(other, phone="9495550124"), allow_paid=False)["status"], "free_miss")
 

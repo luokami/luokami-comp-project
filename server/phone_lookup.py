@@ -51,7 +51,7 @@ def _same_person(person, who, email):
             and identity(person.get("name"))[0] == identity(who["name"])[0]
             and all(not person.get(k + "_name") or identity(person[k + "_name"])[0] == identity(who[k])[0]
                     for k in ("first", "last"))
-            and mail._company_key(org.get("name"), who["city"]).casefold() == who["company"].casefold()
+            and mail._company_key(org.get("name"), who["city"], who["state"]).casefold() == who["company"].casefold()
             and (not who["domain"] or not org.get("primary_domain")
                  or str(org["primary_domain"]).casefold() == who["domain"])
             and identity(person.get("city"))[0] == identity(who["city"])[0]

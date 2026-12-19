@@ -2,7 +2,7 @@
 import re
 
 from . import association_access
-from .broker_directory import _name
+from .broker_directory import _name, _personal_numbers
 from .contact_quality import _email_ok, _phone_key, identity, personal_name
 
 
@@ -89,7 +89,8 @@ def _parse(data, name, domain):
     loc = locations[0]
     return {"status": "ok", "cards": [dict(name=person, company=company,
             city=loc[1].strip(), state=loc[2].upper(), phone=next(iter(phones.values()), ""),
-            email=next(iter(emails), ""), url=_URL.format(domain))]}
+            email=next(iter(emails), ""), url=_URL.format(domain),
+            personal_phone=bool(phones and next(iter(phones)) in _personal_numbers(contacts)))]}
 
 
 def lookup(name, city, state):

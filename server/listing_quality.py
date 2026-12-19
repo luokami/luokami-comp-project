@@ -67,11 +67,17 @@ def positive(value):
 def _identity_conflict(current, incoming):
     """检查名片明确给出的公司与执照，不能仅凭同名写入另一人的电话。"""
     companies, licenses = set(), set()
+    place = addrutil.CITY_STATE_ZIP.search(current.get("address") or incoming.get("address") or "")
+    city = place[1] if place else current.get("city") or incoming.get("city") or ""
+    state = place[2].upper() if place else (current.get("state") or incoming.get("state") or "").upper()
     for row in (current, incoming):
         suffix = re.search(r"[（(](.*)[）)]\s*$", row.get("agent") or "")
         for firm in (row.get("company"), row.get("brokerage"), suffix[1] if suffix else ""):
             if firm:
-                companies.add(identity(broker_directory._company(firm) or firm)[0])
+                branch_state = broker_directory.company_branch_state(firm)
+                if state and branch_state and state != branch_state:
+                    return True
+                companies.add(broker_directory._company(firm, city, state) or broker_directory._company_words(firm))
         if row.get("broker_license"):
             licenses.add(re.sub(r"^(?:CA )?(?:DRE )?", "", str(row["broker_license"]).upper().strip()))
     return len(companies) > 1 or len(licenses) > 1
@@ -108,6 +114,11 @@ class Evidence:
             self.broker_context = {"agent": c.get("agent", ""), "identity_conflict": True}
             self.contact_warnings.append("挂牌联系人身份或号码冲突，停止自动补采")
             return
+        if (broker_directory._key(c.get("agent")) == broker_directory._key(info.get("agent"))
+                and c.get("agent") and _identity_conflict(c, info)):
+            self.broker_context = {"agent": c["agent"], "identity_conflict": True}
+            self.contact_warnings.append("挂牌联系人公司或执照冲突，停止自动补采")
+            return
         if (c.get("source") == "cbre" and info.get("contact_verified_card")
                 and c.get("agent") and not same_agent(c["agent"], info.get("agent"))
                 and not c.get("phone") and not c.get("email")
@@ -120,6 +131,14 @@ class Evidence:
             for key in ("profile_url", "broker_url", "brokerage", "company"):
                 c.pop(key, None)
             return
+        if (c.get("agent") and broker_directory._key(c["agent"]) == broker_directory._key(info.get("agent"))
+                and not _identity_conflict(c, info)):
+            if (not same_agent(c["agent"], info.get("agent")) and c.get("phone") and info.get("phone")
+                    and not cross_lookup.matching_channel({"phone": c["phone"]}, {"phone": str(info["phone"])})):
+                self.broker_context = {"agent": c["agent"], "identity_conflict": True}
+                self.contact_warnings.append("挂牌联系人电话或分机冲突，停止自动补采")
+                return
+            info = dict(info, agent=c["agent"])
         self.merge(info, "挂牌详情", external=False)
 
     def supplement_public(self, detail, cache, stopped):
@@ -129,10 +148,19 @@ class Evidence:
                 or (c.get("phone") and c.get("email"))):
             return
         query = dict(c)
-        if same_agent(c["agent"], detail.get("agent")):
+        place = addrutil.CITY_STATE_ZIP.search(c.get("address") or "")
+        city = place[1] if place else c.get("city") or ""
+        state = place[2].upper() if place else (c.get("state") or "").upper()
+        if broker_directory._key(c["agent"]) == broker_directory._key(detail.get("agent")):
+            if _identity_conflict(c, detail):
+                self.contact_warnings.append("经纪人名片公司或执照冲突，未自动补全")
+                self.broker_context = {"agent": c["agent"], "identity_conflict": True}
+                return
             for k in ("brokerage", "broker_url", "profile_url", "company", "broker_license"):
                 if detail.get(k):
-                    if query.get(k) and query[k] != detail[k]:
+                    if (query.get(k) and query[k] != detail[k]
+                            and (k not in ("brokerage", "company")
+                                 or not broker_directory.same_company(query[k], detail[k], city, state))):
                         self.contact_warnings.append("经纪人名片归属冲突，未自动补全")
                         self.broker_context = {"agent": c["agent"], "identity_conflict": True}
                         return

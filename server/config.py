@@ -56,6 +56,7 @@ OC_BREAKER_COOLDOWN = float(os.environ.get("OC_BREAKER_COOLDOWN", "900"))
 # 密钥留空只用免费来源。分数阈值仅对已验证的第三方结果生效。
 HUNTER_API_KEY = os.environ.get("HUNTER_API_KEY", "")
 APOLLO_API_KEY = os.environ.get("APOLLO_API_KEY", "")
+SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "")
 # 仅在通过前按需查询付费电话，默认关闭。
 PHONE_ENRICH_PAID = os.environ.get("PHONE_ENRICH_PAID", "").lower() in ("1", "true", "yes")
 EMAIL_ENRICH_ENABLED = os.environ.get("EMAIL_ENRICH_ENABLED", "1") not in ("0", "false", "False")
@@ -76,7 +77,7 @@ def _load_config_json() -> None:
         cfg = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return
-    global SMARTY_AUTH_ID, SMARTY_AUTH_TOKEN, DEEPSEEK_API_KEY, PROXY_URL, HUNTER_API_KEY, APOLLO_API_KEY
+    global SMARTY_AUTH_ID, SMARTY_AUTH_TOKEN, DEEPSEEK_API_KEY, PROXY_URL, HUNTER_API_KEY, APOLLO_API_KEY, SERPER_API_KEY
     global PROXY_MODE, FILE_PROXY_URL, EMAIL_ENRICH_ENABLED, PHONE_ENRICH_PAID
     global DEEPSEEK_BASE_URL, DEEPSEEK_VISION_MODEL, SMARTY_DEMO_KEY
     SMARTY_AUTH_ID = SMARTY_AUTH_ID or str(cfg.get("smarty_auth_id") or "")
@@ -93,6 +94,7 @@ def _load_config_json() -> None:
     PROXY_MODE = PROXY_MODE or str(cfg.get("proxy_mode") or "")
     HUNTER_API_KEY = HUNTER_API_KEY or str(cfg.get("hunter_api_key") or "")
     APOLLO_API_KEY = APOLLO_API_KEY or str(cfg.get("apollo_api_key") or "")
+    SERPER_API_KEY = SERPER_API_KEY or str(cfg.get("serper_api_key") or "")
     if "PHONE_ENRICH_PAID" not in os.environ:
         PHONE_ENRICH_PAID = str(cfg.get("phone_enrich_paid", "")).lower() in ("1", "true", "yes")
     if "EMAIL_ENRICH_ENABLED" not in os.environ and "email_enrich_enabled" in cfg:

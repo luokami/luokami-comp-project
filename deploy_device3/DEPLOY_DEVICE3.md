@@ -34,18 +34,21 @@ python -m venv --system-site-packages .venv
 
 ## 2. 外部 API 配置（两个文件，二选一或都配）
 
-程序读取优先级：**环境变量 > data/config.json > 内置默认值**。建议两个都配，保证一致。
+程序读取优先级：**环境变量 > data/config.json > 内置默认值**。通常只配置其中一种，避免旧环境变量覆盖新文件配置。
 
 ### 2.1 `data\config.json`
 
-把本包 `config.json` 复制到项目 `data` 目录：
+首次部署时，从占位模板创建本地配置。已有 `data/config.json` 时保留原文件，只补充缺少的字段。
 
 ```powershell
-copy deploy_device3\config.json data\config.json
+New-Item -ItemType Directory -Force data | Out-Null
+if (-not (Test-Path -LiteralPath data\config.json)) {
+    Copy-Item -LiteralPath deploy_device3\config.template.json -Destination data\config.json
+}
 ```
 
 仓库里只保留 `config.template.json` 占位模板；**真实 `config.json` 已从 GitHub 排除**，
-需要从本机 `deploy_device3\config.json`（已填好 Smarty / DeepSeek 密钥）通过安全渠道复制到设备三。
+在新电脑的 `data/config.json` 中填写自己的密钥，或通过安全渠道迁移本机配置。
 只在本地副本中填写密钥和服务地址。中转地址应与密钥匹配。
 
 ```json
@@ -59,7 +62,8 @@ copy deploy_device3\config.json data\config.json
   "proxy_mode": "auto",
   "proxy_url": "",
   "hunter_api_key": "",
-  "apollo_api_key": ""
+  "apollo_api_key": "",
+  "serper_api_key": ""
 }
 ```
 
@@ -86,7 +90,8 @@ powershell -ExecutionPolicy Bypass -File .\deploy_device3\setup_env.ps1
 | `OPENCORPORATES_LIMIT` | `5` | 同址公司数 ≤5 通过 |
 | `OC_MIN_GAP` / `OC_READ_TIMEOUT` | `3` / `60` | 全局串行节流 |
 | `OC_BREAKER_FAILS` / `OC_BREAKER_COOLDOWN` | `8` / `900` | 连续失败熔断 |
-| `HUNTER_API_KEY` / `APOLLO_API_KEY` | 空 | 邮箱反查未启用 |
+| `HUNTER_API_KEY` / `APOLLO_API_KEY` | 选填 | 配置后可用于联系人补全，调用可能计费 |
+| `SERPER_API_KEY` | 选填 | Google 搜索补全经纪人公开邮箱与电话，调用可能计费 |
 | `EMAIL_ENRICH_ENABLED` / `EMAIL_ENRICH_MIN_CONF` | `1` / `50` | |
 
 ### 2.3 一键修复（推荐，替代 2.1/2.2 手工操作）
@@ -186,3 +191,19 @@ GET / -> 200
 - **OpenCorporates 一直验证页**：确认代理可用；连续失败 8 次会熔断 900 秒，到期自动恢复。
 - **Crexi 404 / Access Denied**：登录态失效，重跑 `_crexi_login.py`。
 - **PowerShell 启动报 `Item has already been added: http_proxy`**：`_restart_server.ps1` 已处理大小写重复代理变量，使用仓库最新版。
+
+### 更新后的联系人补全验收
+
+Serper 使用环境变量 `SERPER_API_KEY` 或本地 `serper_api_key`。未配置时继续使用原有查询流程。配置 Serper 后，只有显式传入 `allow_paid_fallback=true` 或命令行 `--allow-paid-fallback` 才会继续尝试 Apollo/Hunter。身份冲突和接口异常不会触发该付费兜底。
+
+更新代码后，在项目虚拟环境执行以下检查。自检使用临时数据，不调用付费接口。
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip check
+.venv\Scripts\python.exe -m unittest discover -s tests -t . -q
+.venv\Scripts\python.exe check_device.py
+.venv\Scripts\python.exe check_device.py --online
+```
+
+最后一项检查本机代理及浏览器联网。离线检查通过后，仍需在新电脑完成此项检查，并配置密钥，再启动采集任务。
