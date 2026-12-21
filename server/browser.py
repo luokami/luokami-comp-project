@@ -432,16 +432,15 @@ def _launch(profile_dir, **extra):
         raise
 
 
-def _launch_hidden(profile_dir, **extra):
-    """launch + 全程实时压制：Chrome 窗口在 launch 阻塞期间一出现即被压。
+def _launch_watching_new_windows(launch):
+    """执行浏览器 launch，期间实时压制新出现的 Chromium 窗口（Chrome / Edge）。
 
-    launch_persistent_context 阻塞约 1.4s，Chrome 主窗口在 launch 内部就已
-    显示——等 launch 返回再压（旧路径），窗口已在任务栏裸奔约 1s，8 个工人
-    同时启动时图标成堆（用户截图实证）。这里在 launch 前启动预压制线程：
-    50ms 轮询，把「launch 前不存在、且进程创建时间晚于 launch 开始」的可见
-    Chrome 窗口立即压下去（毫秒级，绝不误伤用户自己的浏览器——那些进程是
-    几小时/天前启动的）。launch 返回后停掉预线程，由 _minimize_context 的
-    15s burst 接力处理 Chrome 后续重新拉起的窗口。
+    launch_persistent_context 阻塞约 1~2s，主窗口在 launch 内部就已显示——
+    等 launch 返回再压（旧路径），窗口已在任务栏裸奔约 1s，8 个工人同时启动
+    时图标成堆（用户截图实证）。这里在 launch 前启动预压制线程：50ms 轮询，
+    把「launch 前不存在、且进程创建时间晚于 launch 开始」的可见窗口立即压下
+    （毫秒级，绝不误伤用户自己的浏览器——那些进程是几小时/天前启动的）。
+    launch 返回后停掉预线程，由后续看护接力处理后续重新拉起的窗口。
     """
     born = time.time()
     before = set(_chrome_windows())
@@ -470,9 +469,14 @@ def _launch_hidden(profile_dir, **extra):
 
     threading.Thread(target=pre, daemon=True).start()
     try:
-        return _launch(profile_dir, **extra)
+        return launch()
     finally:
         stop.set()
+
+
+def _launch_hidden(profile_dir, **extra):
+    """launch + 全程实时压制：Chrome 窗口在 launch 阻塞期间一出现即被压。"""
+    return _launch_watching_new_windows(lambda: _launch(profile_dir, **extra))
 
 
 def _harden_context(ctx):
@@ -793,11 +797,14 @@ def new_page_in(profile_name: str, *, standard_edge: bool = False):
     if ctx is not None:
         try:
             ctx.pages                  # 连接已断会抛
+            if standard_edge:
+                # 开新标签前先压住 Edge 窗口，避免切页时任务栏闪出浏览器。
+                _hide_edge_context(ctx, getattr(ctx, "_hidden_profile", None))
             page = ctx.new_page()      # 驱动被 stop 会抛 Event loop is closed
             if not standard_edge:
                 block_translate(page)
             else:
-                _hide_edge_context(ctx, getattr(ctx, "_hidden_profile", None))
+                _minimize_chrome_window(getattr(ctx, "_hidden_pids", set()))
             extra[profile_name] = ctx
             return page
         except Exception:
@@ -817,7 +824,8 @@ def new_page_in(profile_name: str, *, standard_edge: bool = False):
                         "--disable-renderer-backgrounding",
                         "--disable-features=CalculateNativeWinOcclusion"])
         proxy_runtime.configure_browser(kw)
-        ctx = st.pw.chromium.launch_persistent_context(str(d), **kw)
+        ctx = _launch_watching_new_windows(
+            lambda: st.pw.chromium.launch_persistent_context(str(d), **kw))
         with _watchdog_lock:
             _active_edge.add(str(d))
         st.edge_dirs = getattr(st, "edge_dirs", set()) | {str(d)}

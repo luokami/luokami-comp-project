@@ -760,6 +760,11 @@ def api_known():
     return store.list_known()
 
 
+@app.get("/api/known/excluded")
+def api_known_excluded():
+    return store.list_known_excluded()
+
+
 @app.post("/api/known")
 def api_known_import(body: dict):
     items = list(body.get("addresses") or [])

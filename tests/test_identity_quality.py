@@ -107,6 +107,26 @@ class StorageTests(unittest.TestCase):
         self.assertTrue(store.has_record_for_address(BASE + ", Suite A"))
         self.assertFalse(store.has_record_for_address(BASE + ", Suite B"))
 
+    def test_direction_word_and_abbreviation_share_one_record(self):
+        first = self.add("250 North Temple St, Salt Lake City, UT 84101",
+                         listing_url="https://www.cbre.com/a")
+        self.assertTrue(first)
+        self.assertTrue(store.has_record_for_address("250 N Temple Street, Salt Lake City, UT 84101"))
+        self.assertFalse(store.insert_record(dict(
+            address="250 N Temple Street, Salt Lake City, UT 84101", source="crexi",
+            listing_url="https://www.crexi.com/b")))
+        second = self.add("800 N King St, Wilmington, DE 19801",
+                          listing_url="https://www.crexi.com/c")
+        self.assertTrue(second)
+        self.assertFalse(store.insert_record(dict(
+            address="800 North King Street, Wilmington, DE 19801", source="cbre",
+            listing_url="https://www.cbre.com/d")))
+        self.assertTrue(self.add("250 North Temple St Suite 5, Salt Lake City, UT 84101",
+                                 listing_url="https://www.crexi.com/e"))
+        store.import_known_addresses(["1551 North Tustin Avenue, Santa Ana, CA 92705"])
+        self.assertTrue(store.is_known_address("1551 N Tustin Ave, Santa Ana, CA 92705"))
+        self.assertFalse(store.is_known_address("1553 N Tustin Ave, Santa Ana, CA 92705"))
+
     def test_retry_claim_never_transfers_a_different_suite(self):
         rid = self.add(A, conclusion="待重试", quality={"unit": "102a"})
         self.assertFalse(store.insert_record(dict(address=B, listing_url=URL), budget=(0, 5000),
@@ -151,6 +171,26 @@ class StorageTests(unittest.TestCase):
             con.execute("UPDATE records SET quality='broken'")
         con.close()
         self.assertEqual({}, store.get_record(rid)["quality"])
+
+    def test_failed_known_addresses_leave_pass_table(self):
+        tech = "456 Main St, Birmingham, AL 35203"
+        business = "789 Main St, Birmingham, AL 35203"
+        tech_id = store.insert_record(dict(address=tech, source="crexi", conclusion="不通过",
+                                           listing_url=""))
+        store.update_record(tech_id, notes="步骤3技术问题：DeepSeek 对比调用失败: 504 Gateway Time-out")
+        business_id = store.insert_record(dict(address=business, source="crexi", conclusion="不通过",
+                                               listing_url=""))
+        store.update_record(business_id, notes="所有套间均超预算")
+        store.import_known_addresses([tech, business, BASE])
+        self.assertTrue(store.is_known_address(tech))
+        store.init_db()
+        self.assertFalse(store.is_known_address(tech))
+        self.assertFalse(store.is_known_address(business))
+        self.assertTrue(store.is_known_address(BASE))
+        excluded = {row["raw"]: row for row in store.list_known_excluded()}
+        self.assertEqual(excluded[tech]["kind"], "error")
+        self.assertEqual(excluded[business]["kind"], "failed")
+        self.assertIn("504", excluded[tech]["reason"])
 
     def test_standard_addresses_do_not_leak_across_suites(self):
         rid = self.add(A, conclusion="通过")

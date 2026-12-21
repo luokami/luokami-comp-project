@@ -193,6 +193,10 @@
   .known-list { margin-top: 14px; max-height: 380px; overflow-y: auto; }
   .known-item { padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; display: flex; justify-content: space-between; gap: 8px; }
   .known-item span.muted { color: var(--muted-2); }
+  .known-tabs { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+  .known-tab.active { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+  .known-kind { font-size: 11px; padding: 1px 6px; border-radius: 4px; margin-right: 6px; background: var(--bad-soft); color: var(--bad); }
+  .known-reason { color: var(--muted-2); font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
   .kedit, .kdel { margin-left: 4px; padding: 1px 7px; font-size: 12px; border: 1px solid var(--border-strong);
                   border-radius: 4px; background: #fff; cursor: pointer; color: var(--ink-2); }
   .kedit:hover { background: #eff6ff; border-color: #93c5fd; }
@@ -658,6 +662,11 @@
   <div class="page" id="page-known">
     <div class="card">
       <h3 class="sec">收录地址表（已核查通过，用于后续查重）</h3>
+      <div class="known-tabs" id="knownTabs">
+        <button class="btn sm known-tab active" data-ktab="pass">通过收录 <b id="kPassCount">0</b></button>
+        <button class="btn sm gray known-tab" data-ktab="error">异常误入（403/超时/API失败） <b id="kErrCount">0</b></button>
+        <button class="btn sm gray known-tab" data-ktab="failed">未通过/待核查 <b id="kFailCount">0</b></button>
+      </div>
       <div style="display:flex; gap:8px; margin-bottom:12px; align-items:center;">
         <input id="knownSearch" placeholder="搜索地址..." style="flex:1; padding:7px 10px; border:1px solid var(--border-strong); border-radius:6px; font-size:13px;">
         <button class="btn sm" id="exportKnownBtn">导出 Excel</button>
@@ -2416,16 +2425,33 @@ window.deleteRecord = async (id, addr) => {
 
 /* ---------- 收录地址表 ---------- */
 let KNOWN = [];
+let KNOWN_EXCLUDED = [];
 let knownEdit = false;
+let knownTab = "pass";
 async function loadKnown() {
-  KNOWN = await (await fetch("/api/known")).json();
+  const [passed, excluded] = await Promise.all([
+    fetch("/api/known").then(r => r.json()),
+    fetch("/api/known/excluded").then(r => r.json()),
+  ]);
+  KNOWN = passed;
+  KNOWN_EXCLUDED = excluded;
   renderKnown();
 }
 function renderKnown() {
   const kw = $("#knownSearch").value.trim().toLowerCase();
-  const items = KNOWN.filter(k => !kw || String(k.raw).toLowerCase().includes(kw));
+  const editing = knownTab === "pass";
+  const source = editing ? KNOWN : KNOWN_EXCLUDED.filter(k => k.kind === knownTab);
+  const items = source.filter(k => !kw || String(k.raw).toLowerCase().includes(kw));
+  $("#kPassCount").textContent = KNOWN.length;
+  $("#kErrCount").textContent = KNOWN_EXCLUDED.filter(k => k.kind === "error").length;
+  $("#kFailCount").textContent = KNOWN_EXCLUDED.filter(k => k.kind === "failed").length;
+  document.querySelectorAll(".known-tab").forEach(btn => {
+    const active = btn.dataset.ktab === knownTab;
+    btn.classList.toggle("active", active);
+    btn.classList.toggle("gray", !active);
+  });
   $("#knownList").innerHTML = items.length
-    ? items.map(k => `
+    ? items.map(k => editing ? `
       <div class="known-item">
         <label style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">
           <input type="checkbox" class="ksel" data-id="${k.id}">
@@ -2439,12 +2465,25 @@ function renderKnown() {
           <button class="kedit" data-act="edit" data-id="${k.id}">改</button>
           <button class="kdel" data-act="del" data-id="${k.id}">删</button>`}
         </span>
+      </div>` : `
+      <div class="known-item">
+        <div style="flex:1; min-width:0;">
+          <div><span class="known-kind">${k.kind === "error" ? "异常误入" : "未通过/待核查"}</span><span>${esc(k.raw)}</span></div>
+          <div class="known-reason">#${k.record_id} ${esc(k.reason || "")}</div>
+        </div>
+        <span class="muted" style="white-space:nowrap">#${k.id}</span>
       </div>`).join("")
-    : `<div class="empty">${KNOWN.length ? "无匹配地址" : "收录表为空"}</div>`;
+    : `<div class="empty">${source.length ? "无匹配地址" : (editing ? "收录表为空" : "暂无该类地址")}</div>`;
+  $("#kEditToggle").style.display = editing ? "" : "none";
+  $("#kDelSel").style.display = editing ? "" : "none";
   $("#kEditToggle").textContent = knownEdit ? "退出编辑" : "批量编辑";
-  $("#kSaveEdit").style.display = knownEdit ? "" : "none";
-  $("#kCancelEdit").style.display = knownEdit ? "" : "none";
+  $("#kSaveEdit").style.display = editing && knownEdit ? "" : "none";
+  $("#kCancelEdit").style.display = editing && knownEdit ? "" : "none";
 }
+document.querySelectorAll(".known-tab").forEach(btn => btn.onclick = () => {
+  knownTab = btn.dataset.ktab;
+  renderKnown();
+});
 const selIds = () => [...document.querySelectorAll(".ksel:checked")].map(x => x.dataset.id);
 $("#kSelectAll").onchange = e => {
   document.querySelectorAll(".known-item").forEach(row => {

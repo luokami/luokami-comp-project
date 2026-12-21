@@ -126,6 +126,15 @@ CREATE TABLE IF NOT EXISTS known_addresses (
     address_norm TEXT NOT NULL UNIQUE,
     raw TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS known_excluded (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    address_norm TEXT NOT NULL UNIQUE,
+    raw TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'failed',   -- error=403/超时/API失败等技术异常, failed=未通过/待核查
+    reason TEXT NOT NULL DEFAULT '',
+    record_id INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS smarty_cache (
     address_norm TEXT PRIMARY KEY,
     status TEXT NOT NULL,
@@ -178,6 +187,16 @@ _UPDATABLE = {
 _SUFFIX_MAP = addrutil.STREET_SUFFIXES
 # 判定“街道后缀后紧跟的是裸房号”用：缩写和全称都在里面。
 _STREET_SUFFIX_WORDS = set(_SUFFIX_MAP) | set(_SUFFIX_MAP.values()) | {"broadway"}
+# 方向词缩写/全称（North/N、South/S…）。不同来源写法不一致时仍须归到同一楼栋。
+_DIRECTION_SHORT = {
+    "north": "n", "south": "s", "east": "e", "west": "w",
+    "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
+}
+_DIRECTION_FULL = {v: k for k, v in _DIRECTION_SHORT.items()}
+
+
+def _direction_alt(token: str) -> str:
+    return _DIRECTION_SHORT.get(token) or _DIRECTION_FULL.get(token) or ""
 
 
 def normalize(address: str) -> str:
@@ -208,6 +227,36 @@ def normalize(address: str) -> str:
         if i < len(tokens) and re.fullmatch(r"\d{1,5}(?:st|nd|rd|th)?[a-z]?", tokens[i]):
             tokens.pop(i)
     return " ".join(tokens)
+
+
+def _norm_variants(address: str) -> tuple[str, ...]:
+    """与历史 address_norm 兼容的查找键：方向词缩写/全称两种写法都覆盖。
+
+    历史记录的 address_norm 保留了原始挂牌的方向写法（如 North / N），
+    normalize 只归一街道后缀，因此新候选写法不同时必须同时比对两种键。
+    """
+    norm = normalize(address)
+    if not norm:
+        return (norm,)
+    tokens = norm.split()
+    positions = set()
+    if len(tokens) > 1 and _direction_alt(tokens[1]):
+        positions.add(1)
+    suffix_pos = [i for i, t in enumerate(tokens) if t in _STREET_SUFFIX_WORDS]
+    if suffix_pos:
+        j = suffix_pos[-1] + 1
+        if j < len(tokens) and _direction_alt(tokens[j]):
+            positions.add(j)
+    variants = {norm}
+    for i in sorted(positions):
+        alt = _direction_alt(tokens[i])
+        additions = set()
+        for value in variants:
+            parts = value.split()
+            parts[i] = alt
+            additions.add(" ".join(parts))
+        variants |= additions
+    return tuple(sorted(variants))
 
 
 def listing_key(address: str) -> str:
@@ -290,11 +339,13 @@ def is_failed_address(address: str):
         if row and not _obsolete_rejection(row["step"], row["reason"]):
             return True, row["reason"] or row["step"] or "此前验证失败"
         if not addrutil.unit_key(address):
-            row = con.execute("SELECT reason, step FROM failed_addresses"
-                              " WHERE address_norm=? AND level='building'",
-                              (normalize(address),)).fetchone()
-            if row and not _obsolete_rejection(row["step"], row["reason"]):
-                return True, row["reason"] or row["step"] or "此前验证失败"
+            norms = [n for n in _norm_variants(address) if n]
+            if norms:
+                row = con.execute(
+                    "SELECT reason, step FROM failed_addresses WHERE address_norm IN (%s)"
+                    " AND level='building'" % ",".join("?" * len(norms)), norms).fetchone()
+                if row and not _obsolete_rejection(row["step"], row["reason"]):
+                    return True, row["reason"] or row["step"] or "此前验证失败"
         return False, ""
     finally:
         con.close()
@@ -377,6 +428,7 @@ def init_db() -> None:
         try:
             con.executescript(_SCHEMA)
             _migrate(con)
+            _separate_known_failures(con)
             con.commit()
         finally:
             con.close()
@@ -457,10 +509,13 @@ def _find_existing_record_id(con: sqlite3.Connection, address: str,
     """同一链接可展示同栋的多个套间，不能凭链接吞掉另一条明确的挂牌。"""
     norm = normalize(address)
     unit = addrutil.unit_key(address)
-    if norm:
+    norms = set(_norm_variants(address)) | set(_norm_variants(addrutil.without_unit(address)))
+    norms.discard("")
+    if norm and norms:
         rows = con.execute(
-            "SELECT id,address,quality FROM records WHERE address_norm IN (?,?) AND id!=?",
-            (norm, normalize(addrutil.without_unit(address)), exclude_id))
+            "SELECT id,address,quality FROM records WHERE address_norm IN (%s) AND id!=?"
+            % ",".join("?" * len(norms)),
+            (*sorted(norms), exclude_id))
         for row in rows:
             # 无房号的旧卡片仍可按原楼栋地址重试；有明确房号的候选须核对已选套间。
             other = (_qualified_address(row["address"], _quality_dict(row["quality"]))
@@ -582,7 +637,7 @@ def _can_claim_price(con, rid, address, listing_url, budget) -> bool:
     elif crexi._building_parts(row["address"]) and crexi._building_parts(address):
         if not crexi.same_building(row["address"], address):
             return False
-    elif row["address_norm"] != normalize(address):
+    elif row["address_norm"] not in _norm_variants(address):
         return False
     if _find_existing_record_id(con, address, listing_url, exclude_id=rid):
         return False
@@ -590,6 +645,8 @@ def _can_claim_price(con, rid, address, listing_url, budget) -> bool:
 
 
 def _retry_quality(quality, budget=None):
+    if quality is not None and not isinstance(quality, dict):
+        return quality  # 保留非法类型，交给 _quality_json 统一报 TypeError。
     result = dict(quality or {})
     context = dict(result["retry_context"]) if isinstance(result.get("retry_context"), dict) else {}
     checks = result.get("smarty_checks") or []
@@ -1368,8 +1425,12 @@ def count_known() -> int:
 def is_known_address(address: str) -> bool:
     con = _con()
     try:
-        row = con.execute("SELECT 1 FROM known_addresses WHERE address_norm=?",
-                          (normalize(address),)).fetchone()
+        norms = [n for n in _norm_variants(address) if n]
+        if not norms:
+            return False
+        row = con.execute(
+            "SELECT 1 FROM known_addresses WHERE address_norm IN (%s)"
+            % ",".join("?" * len(norms)), norms).fetchone()
         return row is not None
     finally:
         con.close()
@@ -1396,6 +1457,7 @@ def apply_manual_review(record_id, conclusion, notes, expected):
             if conclusion == "通过" and norm:
                 con.execute("INSERT OR IGNORE INTO known_addresses(address_norm,raw,from_review) VALUES (?,?,1)",
                             (norm, address))
+                _drop_known_excluded(con, address)
             elif old["conclusion"] == "通过":
                 others = con.execute("SELECT address FROM records WHERE conclusion='通过'")
                 if not any(normalize(r["address"]) == norm for r in others):
@@ -1416,6 +1478,7 @@ def finalize_automatic_pass(record_id, address):
             con.execute("UPDATE records SET conclusion='通过' WHERE id=?", (record_id,))
             con.execute("INSERT OR IGNORE INTO known_addresses(address_norm, raw, from_review) VALUES (?,?,1)",
                         (normalize(address), address))
+            _drop_known_excluded(con, address)
             _assign_list_seq(con, record_id, "通过")
             if old and old["conclusion"] in _SEQ_COL and old["conclusion"] != "通过":
                 _renumber_list(con, old["conclusion"])
@@ -1561,6 +1624,108 @@ def list_known() -> list[dict]:
         return [dict(r) for r in rows]
     finally:
         con.close()
+
+
+_TECH_FAILURE = re.compile(
+    r"403|429|超时|timeout|timed out|504|502|503|api\s*[（(]?\s*调用\s*[)）]?\s*失败|调用失败|"
+    r"网络(?:异常|错误|超时|连接|不可用|失败)|连接(?:失败|异常|超时|被重置|拒绝)|"
+    r"读取失败|读取异常|访问失败|页面读取|验证码|captcha|人机|额度|quota|限速|"
+    r"拒绝访问|DeepSeek|Gateway|技术问题|未取得可用", re.I)
+
+
+def _known_record_map(con) -> dict:
+    mapping: dict = {}
+    for r in con.execute(
+            "SELECT id,address,address_norm,conclusion,notes,step1,step2,step3,step4 FROM records"):
+        keys = {r["address_norm"]} | set(_norm_variants(r["address"] or ""))
+        for key in keys:
+            if key:
+                mapping.setdefault(key, []).append(r)
+    return mapping
+
+
+def _known_keys(raw: str, address_norm: str) -> set:
+    return {address_norm} | {n for n in _norm_variants(raw or "") if n}
+
+
+def _classify_known_failures(rows):
+    """返回 None 表示保留在通过收录表；否则 (kind, record_id, reason)。"""
+    if not rows or any(r["conclusion"] == "通过" for r in rows):
+        return None
+    technical = []
+    for r in rows:
+        text = " ".join(str(r[k] or "") for k in
+                        ("conclusion", "notes", "step1", "step2", "step3", "step4"))
+        if r["conclusion"] == "待重试" or _TECH_FAILURE.search(text):
+            technical.append(r)
+    picked = technical or rows
+    kind = "error" if technical else "failed"
+    picked = sorted(picked, key=lambda r: r["id"], reverse=True)
+    lines, seen = [], set()
+    for r in picked:
+        msg = (r["notes"] or r["step1"] or "").strip()
+        line = (f"{r['conclusion']}：{msg}" if msg else r["conclusion"])[:180]
+        if line not in seen:
+            seen.add(line)
+            lines.append(line)
+    return kind, int(picked[0]["id"]), "；".join(lines)[:300]
+
+
+def _separate_known_failures(con) -> dict:
+    """把误入收录表的未通过/技术异常地址移到 known_excluded，不删除数据。"""
+    mapping = _known_record_map(con)
+    moved = {"error": 0, "failed": 0}
+    now = datetime.now().isoformat(timespec="seconds")
+    for k in con.execute(
+            "SELECT id,address_norm,raw,from_review FROM known_addresses").fetchall():
+        if k["from_review"]:
+            continue
+        hits, seen = [], set()
+        for key in _known_keys(k["raw"], k["address_norm"]):
+            for r in mapping.get(key, []):
+                if r["id"] not in seen:
+                    seen.add(r["id"])
+                    hits.append(r)
+        cls = _classify_known_failures(hits)
+        if not cls:
+            continue
+        kind, record_id, reason = cls
+        con.execute(
+            "INSERT OR REPLACE INTO known_excluded"
+            " (address_norm, raw, kind, reason, record_id, created_at) VALUES (?,?,?,?,?,?)",
+            (k["address_norm"], k["raw"], kind, reason, record_id, now))
+        con.execute("DELETE FROM known_addresses WHERE id=?", (k["id"],))
+        moved[kind] += 1
+    return moved
+
+
+def separate_known_failures() -> dict:
+    with _lock:
+        con = _con()
+        try:
+            result = _separate_known_failures(con)
+            con.commit()
+            return result
+        finally:
+            con.close()
+
+
+def list_known_excluded() -> list[dict]:
+    con = _con()
+    try:
+        rows = con.execute(
+            "SELECT id,address_norm,raw,kind,reason,record_id,created_at"
+            " FROM known_excluded ORDER BY id DESC").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def _drop_known_excluded(con, address: str) -> None:
+    norms = [n for n in _norm_variants(address) if n]
+    if norms:
+        con.execute("DELETE FROM known_excluded WHERE address_norm IN (%s)"
+                    % ",".join("?" * len(norms)), norms)
 
 
 # ---------- Smarty 缓存与每日额度 ----------

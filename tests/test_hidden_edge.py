@@ -1,5 +1,6 @@
 import unittest
 import re
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import tests
@@ -39,3 +40,19 @@ class HiddenEdgeTests(unittest.TestCase):
              patch.object(browser.subprocess, "run", return_value=SimpleNamespace(stdout=output)) as command:
             self.assertEqual(browser._all_profile_pids(), {profile:{42}})
             self.assertIn("msedge.exe", command.call_args.args[0][-1])
+
+    def test_edge_launch_suppresses_window_before_launch_returns(self):
+        launch = Mock(return_value=SimpleNamespace(on=Mock(), new_page=Mock()))
+        st = SimpleNamespace(pw=SimpleNamespace(chromium=SimpleNamespace(
+            launch_persistent_context=launch)), extra=None)
+        with patch.object(browser, "_tls", st), \
+             patch.object(browser, "_sync_route", return_value=0), \
+             patch.object(browser.config, "CHROME_PROFILE_DIR", Path("data/chrome_profile")), \
+             patch.object(browser, "_launch_watching_new_windows",
+                          side_effect=lambda fn: fn()) as watch, \
+             patch.object(browser, "_hide_edge_context") as hide, \
+             patch.object(browser, "_minimize_chrome_window"):
+            browser.new_page_in("edge_profile_listings", standard_edge=True)
+        watch.assert_called_once()
+        hide.assert_called_once()
+        self.assertEqual(launch.call_args.kwargs["channel"], "msedge")
