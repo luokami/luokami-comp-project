@@ -1298,6 +1298,11 @@ class TaskRunner:
 
             # 查重前置：与收录表比对
             if store.is_known_address(addr):
+                ticket = cand.get("_queued")
+                if isinstance(ticket, recovery.Ticket) and store.archive_known_retries(
+                        expected_record=ticket.row, cancelled=_cancelled):
+                    self.emit(f"已收录，已从重试队列归档 → {addr}")
+                    return
                 self.emit(f"命中收录表（已收录过），跳过 → {addr}", "warn")
                 return
 
@@ -2339,13 +2344,10 @@ class TaskRunner:
         with self._stats_lock:
             self._dispatch_queue = None
 
-        # 正常返回但尚未得到最终结论的记录，也允许后续任务重试。
+        # 仅收尾本任务已领取的记录，不能改动其它工人正在核查的地址。
         try:
-            if retry_items is None:
-                store.flush_running_records()
-            else:
-                for rid in self._attempted_ids:
-                    store.flush_running_records(rid)
+            for rid in self._attempted_ids:
+                store.flush_running_records(rid)
         except Exception:
             pass
 

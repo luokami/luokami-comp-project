@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
-from . import addrutil, config
+from . import addrutil, config, record_retry
 from .shot_paths import local_shots, repair_renamed_views
 from .steps.contact_quality import has_direct_contact
 from .record_retry import valid_budget
@@ -437,9 +437,15 @@ def init_db() -> None:
 def _finish_interrupted(con, record_id=None, note="任务结束，该地址未完成核查") -> int:
     sql = """UPDATE records SET conclusion='待重试', notes=?
              WHERE conclusion='核查中' AND IFNULL(source,'')!=''"""
+    args = (note,)
     if record_id is not None:
-        return con.execute(sql + " AND id=?", (note, record_id)).rowcount
-    return con.execute(sql, (note,)).rowcount
+        sql += " AND id=?"
+        args += (record_id,)
+    # 异常退出后只检查本次恢复的记录，不在启动时扫描或重写其它待重试。
+    recovered = con.execute(sql + " RETURNING id,email_trace", args).fetchall()
+    for row in recovered:
+        _archive_retries(con, kind="finished", record_id=row["id"], previous_trace=row["email_trace"])
+    return len(recovered)
 
 
 def flush_running_records(record_id=None, note="任务结束，该地址未完成核查") -> int:
@@ -966,6 +972,23 @@ def update_record(record_id: int, *, price_check=None, expected_record=None, **f
     """指定快照时仅在记录仍一致时写入并返回成功标志。无快照时保留原有返回值。"""
     old = expected_record if expected_record is not None else get_record(record_id)
     old_conclusion = (old or {}).get("conclusion") or ""
+    archive = (old or {}).get("quality", {}).get("retry_archive")
+    if old_conclusion == "无法重试" and isinstance(archive, dict):
+        if "quality" in fields:
+            fields["quality"] = {**(fields["quality"] or {}), "retry_archive": archive}
+        if (archive.get("kind") == "missing_identity" and not archive.get("blocked_reason")
+                and "conclusion" not in fields and not fields.get("reviewed")
+                and any(k in fields and fields[k] != old[k] for k in ("address", "listing_url"))):
+            # 先用原核查证据和补齐的身份复核，不能靠编辑清空证据而绕过限制。
+            proposed = dict(old, conclusion="待重试", address=fields.get("address", old["address"]),
+                            listing_url=fields.get("listing_url", old["listing_url"]))
+            if archive.get("unit"):
+                proposed["quality"] = dict(old["quality"], unit=archive["unit"])
+            if record_retry.plan(proposed)["eligible"]:
+                expected_record = old
+                fields["conclusion"] = "待重试"
+                if fields.get("notes", old["notes"]) == archive.get("reason"):
+                    fields["notes"] = archive.get("previous_notes", "")
     cleared_quality = "quality" in fields and fields["quality"] == {}
     if (old and fields.get("quality") == {} and "street_export" in old["quality"]
             and all(k not in fields or fields[k] == old[k] for k in ("address", "listing_url", "screenshots"))):
@@ -973,6 +996,9 @@ def update_record(record_id: int, *, price_check=None, expected_record=None, **f
         fields["quality"] = {"street_export": old["quality"]["street_export"]}
     if old and "quality" in fields and old["quality"].get("archived_shots"):
         fields["quality"] = {**(fields["quality"] or {}), "archived_shots": old["quality"]["archived_shots"]}
+    if (old and "quality" in fields and old["quality"].get("known_archive")
+            and all(k not in fields or fields[k] == old[k] for k in ("address", "source", "listing_url"))):
+        fields["quality"] = {**(fields["quality"] or {}), "known_archive": old["quality"]["known_archive"]}
     if old and "quality" in fields:
         previous = _retry_quality(old["quality"]).get("retry_context") or {}
         old_check = _quality_dict(old.get("price_check"))
@@ -1027,14 +1053,24 @@ def update_record(record_id: int, *, price_check=None, expected_record=None, **f
                 if not current or _row_to_dict(current) != expected_record:
                     return False
             _protect_manual(con, record_id)
-            con.execute(f"UPDATE records SET {', '.join(f'{c}=?' for c in cols)} WHERE id=?",
-                        (*vals, record_id))
-            # 编号与结论一并提交，避免退出写锁后人工改判导致二次重排。
             new_conclusion = str(fields.get("conclusion") or "")
+            finishing_retry = old_conclusion in ("核查中", "无法重试") and new_conclusion == "待重试"
+            sql = f"UPDATE records SET {', '.join(f'{c}=?' for c in cols)} WHERE id=?"
+            # RETURNING 取得 AFTER 触发器清空之前的记录，仅供同事务归档时恢复。
+            if finishing_retry:
+                sql += " RETURNING email_trace"
+            updated = con.execute(sql, (*vals, record_id))
+            trace = updated.fetchone() if finishing_retry else None
+            # 编号与结论一并提交，避免退出写锁后人工改判导致二次重排。
             if new_conclusion and new_conclusion != old_conclusion:
                 _assign_list_seq(con, record_id, new_conclusion)
                 if old_conclusion in _SEQ_COL:
                     _renumber_list(con, old_conclusion)
+                if trace:
+                    same_contact = all(k not in fields or fields[k] == old[k] for k in
+                                       ("address", "source", "listing_url", "agent", "phone", "email"))
+                    _archive_retries(con, kind="finished", record_id=record_id,
+                                     previous_trace=trace["email_trace"] if same_contact else None)
             con.commit()
             return True if expected_record is not None else None
         finally:
@@ -1425,18 +1461,91 @@ def count_known() -> int:
         con.close()
 
 
+def _is_known_address(con, address: str) -> bool:
+    norms = [n for n in _norm_variants(address) if n]
+    return bool(norms and con.execute(
+        "SELECT 1 FROM known_addresses WHERE address_norm IN (%s)"
+        % ",".join("?" * len(norms)), norms).fetchone())
+
+
 def is_known_address(address: str) -> bool:
     con = _con()
     try:
-        norms = [n for n in _norm_variants(address) if n]
-        if not norms:
-            return False
-        row = con.execute(
-            "SELECT 1 FROM known_addresses WHERE address_norm IN (%s)"
-            % ",".join("?" * len(norms)), norms).fetchone()
-        return row is not None
+        return _is_known_address(con, address)
     finally:
         con.close()
+
+
+def _archive_retries(con, *, kind="known", record_id=None, expected_record=None, cancelled=None,
+                     previous_trace=None) -> int:
+    """调用方持有写事务。单条核查收尾时先查收录，再判断原挂牌身份和预算。"""
+    sql = "SELECT id,address FROM records WHERE conclusion='待重试'"
+    if record_id is not None:
+        sql += " AND id=?"
+    candidates = con.execute(sql, () if record_id is None else (record_id,)).fetchall()
+    count = 0
+    for rid, address in candidates:
+        known = _is_known_address(con, address)
+        if kind != "finished" and kind != ("known" if known else "unretryable"):
+            continue
+        row = con.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
+        if expected_record is not None and _row_to_dict(row) != expected_record:
+            continue
+        quality = _quality_dict(row["quality"])
+        if known:
+            conclusion = "已收录"
+            reason = "地址已在收录表中，停止重试，原核查未完成"
+            quality["known_archive"] = {"reason": reason, "previous_notes": row["notes"]}
+        else:
+            saved = dict(row, quality=quality)
+            decision = record_retry.plan(saved)
+            if decision["eligible"] and decision["requires_budget"]:
+                archive_kind, reason = "missing_budget", "历史记录未保存原预算，无法自动核查"
+            elif not decision["eligible"] and decision["reason"] == record_retry.MISSING_IDENTITY:
+                archive_kind, reason = "missing_identity", decision["reason"]
+            else:
+                continue
+            conclusion = "无法重试"
+            quality["retry_archive"] = {"kind": archive_kind, "reason": reason, "previous_notes": row["notes"]}
+            if quality.get("unit"):
+                quality["retry_archive"]["unit"] = quality["unit"]
+            blocked = record_retry.saved_rejection(saved)
+            if blocked:
+                quality["retry_archive"]["blocked_reason"] = blocked
+        if cancelled is not None and cancelled():
+            break
+        con.execute("""UPDATE records SET conclusion=?, notes=?, quality=?
+                       WHERE id=? AND conclusion='待重试'""", (conclusion, reason, _quality_json(quality), rid))
+        # clear_changed_email_trace 触发器会随结论变更清空历史证据，归档没有更改联系人。
+        trace = previous_trace if previous_trace is not None else row["email_trace"]
+        if trace != "{}":
+            con.execute("UPDATE records SET email_trace=? WHERE id=?", (trace, rid))
+        count += 1
+    return count
+
+
+def _archive_saved_retries(kind, expected_record, cancelled) -> int:
+    with _lock:
+        con = _con()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            count = _archive_retries(
+                con, kind=kind, record_id=expected_record["id"] if expected_record is not None else None,
+                expected_record=expected_record, cancelled=cancelled)
+            con.commit()
+            return count
+        finally:
+            con.close()
+
+
+def archive_known_retries(*, expected_record=None, cancelled=None) -> int:
+    """清理存量重复项。传入排队快照时，仅处理该条且要求领取前内容未变化。"""
+    return _archive_saved_retries("known", expected_record, cancelled)
+
+
+def archive_unretryable_retries(*, expected_record=None, cancelled=None) -> int:
+    """归档缺原挂牌身份或需手填原预算的待重试，不移走仍在冷却中的记录。"""
+    return _archive_saved_retries("unretryable", expected_record, cancelled)
 
 
 def apply_manual_review(record_id, conclusion, notes, expected):
@@ -1461,6 +1570,7 @@ def apply_manual_review(record_id, conclusion, notes, expected):
                 con.execute("INSERT OR IGNORE INTO known_addresses(address_norm,raw,from_review) VALUES (?,?,1)",
                             (norm, address))
                 _drop_known_excluded(con, address)
+                _archive_retries(con)
             elif old["conclusion"] == "通过":
                 others = con.execute("SELECT address FROM records WHERE conclusion='通过'")
                 if not any(normalize(r["address"]) == norm for r in others):
@@ -1482,6 +1592,7 @@ def finalize_automatic_pass(record_id, address):
             con.execute("INSERT OR IGNORE INTO known_addresses(address_norm, raw, from_review) VALUES (?,?,1)",
                         (normalize(address), address))
             _drop_known_excluded(con, address)
+            _archive_retries(con)
             _assign_list_seq(con, record_id, "通过")
             if old and old["conclusion"] in _SEQ_COL and old["conclusion"] != "通过":
                 _renumber_list(con, old["conclusion"])
@@ -1506,6 +1617,8 @@ def import_known_addresses(addresses, source: str = "") -> int:
                 n += cur.rowcount
                 if not cur.rowcount and source != "auto":
                     con.execute("UPDATE known_addresses SET from_review=0 WHERE address_norm=?", (normalize(raw),))
+            if con.in_transaction:
+                _archive_retries(con)
             con.commit()
         finally:
             con.close()
@@ -1591,6 +1704,8 @@ def update_known_batch(items) -> dict:
                     ok += 1
                 else:
                     notfound += 1
+            if ok:
+                _archive_retries(con)
             con.commit()
         finally:
             con.close()
@@ -1611,10 +1726,12 @@ def update_known_address(kid: int, new_address: str) -> str:
                 cur = con.execute(
                     "UPDATE known_addresses SET address_norm=?, raw=?, from_review=0 WHERE id=?",
                     (normalize(new_address), new_address, int(kid)))
-                con.commit()
             except sqlite3.IntegrityError:
                 con.rollback()
                 return "duplicate"
+            if cur.rowcount:
+                _archive_retries(con)
+            con.commit()
             return "ok" if cur.rowcount > 0 else "notfound"
         finally:
             con.close()
@@ -1653,7 +1770,8 @@ def _known_keys(raw: str, address_norm: str) -> set:
 
 def _classify_known_failures(rows):
     """返回 None 表示保留在通过收录表；否则 (kind, record_id, reason)。"""
-    if not rows or any(r["conclusion"] == "通过" for r in rows):
+    rows = [r for r in rows if r["conclusion"] != "无法重试"]
+    if not rows or any(r["conclusion"] in ("通过", "已收录") for r in rows):
         return None
     technical = []
     for r in rows:

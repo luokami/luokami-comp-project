@@ -12,6 +12,7 @@ from . import addrutil
 DOMAINS = {"loopnet": "loopnet.com", "cityfeet": "cityfeet.com", "crexi": "crexi.com",
            "commercialcafe": "commercialcafe.com", "commercialsearch": "commercialsearch.com",
            "officespace": "officespace.com", "cbre": "cbre.com"}
+MISSING_IDENTITY = "缺少可核对的原挂牌链接或城市州，不能自动重试"
 
 
 def _object(value):
@@ -62,6 +63,50 @@ def revision(row):
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _smarty_hold_reason(row):
+    """发送状态和冷却期优先于缺资料归档，不能通过编辑绕过。"""
+    if _passed(row.get("step2")):
+        return ""
+    quality = _object(row.get("quality"))
+    checks = quality.get("smarty_checks") or []
+    last = checks[-1] if isinstance(checks, list) and checks and isinstance(checks[-1], dict) else {}
+    context = _object(quality.get("retry_context"))
+    if last.get("kind") == "uncertain_delivery" or context.get("smarty_delivery_uncertain"):
+        return "Smarty请求发送状态不明，不能自动重复计费"
+    retry_at = _object(_object(row.get("price_check")).get("smarty_resume")).get("after")
+    stored_wait = context.get("smarty_retry_after")
+    retry_at = max(v for v in (retry_at, stored_wait, 0) if _finite(v))
+    if _positive(retry_at) and retry_at > time.time():
+        return "Smarty仍在规定冷却期内，请到期后重试"
+    return ""
+
+
+def saved_rejection(row):
+    """只返回已保存证据的否决原因，不把旧报价或联系人用于修改后的挂牌。"""
+    quality = _object(row.get("quality"))
+    for key in ("terms", "listing", "business"):
+        if quality.get(key) is not None and not isinstance(quality[key], dict):
+            return "保存的核查证据结构无效，请重新核对记录"
+    terms = quality.get("terms") or {}
+    business = quality.get("business") or {}
+    if terms.get("office_status") not in (None, "office", "review", "unknown", "exclude"):
+        return "保存的办公用途状态无效，不复用该核查证据"
+    unit = str(quality.get("unit") or "").strip().casefold()
+    address_unit = addrutil.unit_key(row.get("address") or "").casefold()
+    if unit and address_unit and unit != address_unit:
+        return "保存的挂牌套间与记录地址存在明确冲突"
+    count = company_count(row.get("step4"))
+    if business.get("status") == "fail" or (count is not None and count > 5):
+        return "已保存的经营核查失败或同址公司数超过5家，不重试放行"
+    if quality.get("conflicts") or any(str(row.get(k) or "").startswith(("fail：", "fail:"))
+                                       for k in ("step3", "step4")):
+        return "记录包含明确冲突或核查失败，不自动重试"
+    if (terms.get("conflicts") or terms.get("term_conflicts")
+            or terms.get("availability") == "unavailable" or terms.get("office_status") == "exclude"):
+        return "保存的挂牌报价、可租状态或用途存在明确问题，不能续查放行"
+    return ""
+
+
 def plan(row, budget=None):
     out = dict(ok=True, eligible=False, requires_budget=False, budget=None,
                phase="listing", label="重新读取原挂牌", reason="")
@@ -69,6 +114,9 @@ def plan(row, budget=None):
         return dict(out, reason="仅重试状态的记录可以重试")
     if row.get("reviewed"):
         return dict(out, reason="保留历史人工决定，该记录不能自动重试")
+    hold = _smarty_hold_reason(row)
+    if hold:
+        return dict(out, reason=hold)
     source = row.get("source")
     domain = DOMAINS.get(source)
     try:
@@ -81,40 +129,14 @@ def plan(row, budget=None):
         valid_link = False
     location = addrutil.CITY_STATE_ZIP.search(row.get("address") or "")
     if not valid_link or not location:
-        return dict(out, reason="缺少可核对的原挂牌链接或城市州，不能自动重试")
+        return dict(out, reason=MISSING_IDENTITY)
+    rejection = saved_rejection(row)
+    if rejection:
+        return dict(out, reason=rejection)
     quality = _object(row.get("quality"))
-    for key in ("terms", "listing", "business"):
-        if quality.get(key) is not None and not isinstance(quality[key], dict):
-            return dict(out, reason="保存的核查证据结构无效，请重新核对记录")
     terms = quality.get("terms") or {}
-    business = quality.get("business") or {}
-    if terms.get("office_status") not in (None, "office", "review", "unknown", "exclude"):
-        return dict(out, reason="保存的办公用途状态无效，不复用该核查证据")
     unit = str(quality.get("unit") or "").strip().casefold()
-    address_unit = addrutil.unit_key(row["address"]).casefold()
-    if unit and address_unit and unit != address_unit:
-        return dict(out, reason="保存的挂牌套间与记录地址存在明确冲突")
-    count = company_count(row.get("step4"))
-    if business.get("status") == "fail" or (count is not None and count > 5):
-        return dict(out, reason="已保存的经营核查失败或同址公司数超过5家，不重试放行")
-    if quality.get("conflicts") or any(str(row.get(k) or "").startswith(("fail：", "fail:"))
-                                       for k in ("step3", "step4")):
-        return dict(out, reason="记录包含明确冲突或核查失败，不自动重试")
-    checks = quality.get("smarty_checks") or []
-    last = checks[-1] if isinstance(checks, list) and checks and isinstance(checks[-1], dict) else {}
-    if (last.get("kind") == "uncertain_delivery"
-            or _object(quality.get("retry_context")).get("smarty_delivery_uncertain")) and not _passed(row.get("step2")):
-        return dict(out, reason="Smarty请求发送状态不明，不能自动重复计费")
     price_check = _object(row.get("price_check"))
-    retry_at = _object(price_check.get("smarty_resume")).get("after")
-    stored_wait = _object(quality.get("retry_context")).get("smarty_retry_after")
-    retry_at = max(v for v in (retry_at, stored_wait, 0) if _finite(v))
-    if (_positive(retry_at) and retry_at > time.time()
-            and not _passed(row.get("step2"))):
-        return dict(out, reason="Smarty仍在规定冷却期内，请到期后重试")
-    if (terms.get("conflicts") or terms.get("term_conflicts")
-            or terms.get("availability") == "unavailable" or terms.get("office_status") == "exclude"):
-        return dict(out, reason="保存的挂牌报价、可租状态或用途存在明确问题，不能续查放行")
     saved = _object(quality.get("retry_context")).get("budget")
     if not valid_budget(saved):
         saved = price_check.get("budget")

@@ -30,6 +30,8 @@ class RecordRetryTests(unittest.TestCase):
     def create(self, n=101, *, budget=BUDGET, conclusion="待重试", quality=None, **fields):
         rid = store.insert_record({
             "source": "cityfeet", "address": f"{n} Main St, Caldwell, ID 83605",
+            # 缺预算旧记录直接模拟历史状态，不走当前任务收尾的自动归档。
+            "conclusion": "待重试" if budget is None and conclusion == "待重试" else "核查中",
             "listing_url": f"https://www.cityfeet.com/cont/listing/space-{n}",
             "step1": "warn：CityFeet 详情页 HTTP 403，待重试", "quality": quality or {},
         }, budget=budget)

@@ -87,7 +87,8 @@ class FutureChecks(unittest.TestCase):
     def test_restart_releases_interrupted_job_but_not_old_rejections(self):
         rid = self.case.legacy(notes="Smarty 额度耗尽，未完成验证")
         old = store.get_record(rid)
-        fields = dict(address="2 Test St, Birmingham, AL", source="crexi")
+        fields = dict(address="2 Test St, Birmingham, AL", source="crexi",
+                      listing_url="https://www.crexi.com/lease/properties/2")
         fresh = store.insert_record(fields, budget=(0, 2000))
         store.update_record(fresh, step2="pass", notes="采用套间 A")
         store.init_db()

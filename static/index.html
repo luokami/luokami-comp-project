@@ -148,6 +148,7 @@
   .badge-pass { color: var(--ok); background: var(--ok-soft); padding: 2px 10px; border-radius: 9px; font-size: 12px; }
   .badge-fail { color: var(--bad); background: var(--bad-soft); padding: 2px 10px; border-radius: 9px; font-size: 12px; }
   .badge-pending { color: var(--warn); background: var(--warn-soft); padding: 2px 10px; border-radius: 9px; font-size: 12px; }
+  .badge-archived { color: #475569; background: #f1f5f9; padding: 2px 10px; border-radius: 9px; font-size: 12px; }
   /* 数据源小标签：LoopNet / Crexi 两条线一眼分开 */
   .src { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 9px;
          font-size: 11px; background: var(--border); color: var(--ink-2); vertical-align: middle; }
@@ -1800,7 +1801,9 @@ function renderRecStats(s, matched, shown) {
       `<span class="dot"></span>${label} <b>${n}</b></button>`).join("")
     + `<span class="rec-count">当前筛选 ${matched} 条`
     + (shown < matched ? ` · 已显示 ${shown} 条` : "")
-    + (historical ? ` · 全部记录含 ${historical} 条历史旧状态` : "") + "</span>";
+    + (historical ? ` · 全部记录含 ${historical} 条历史旧状态` : "")
+    + (s["已收录"] ? ` · 已收录归档 ${s["已收录"]} 条` : "")
+    + (s["无法重试"] ? ` · 无法重试归档 ${s["无法重试"]} 条` : "") + "</span>";
   box.querySelectorAll(".rec-stat").forEach(btn => {
     btn.onclick = () => { $("#recFilter").value = btn.dataset.f; loadRecords(); };
   });
@@ -2186,6 +2189,7 @@ async function loadRecords(reset = true, signal = undefined) {
         📅 ${rdate}${rdate === today ? "（今天）" : ""} · ${esc(String((recs.filter(x => (x.created_at || "").slice(0, 10) === rdate)).length))} 条</td></tr>`;
     }
     const badge = r.conclusion === "通过" ? "badge-pass" : r.conclusion === "不通过" ? "badge-fail"
+      : ["已收录", "无法重试"].includes(r.conclusion) ? "badge-archived"
       : isHistorical(r.conclusion) ? "badge-history" : "badge-pending";
     // 原图和选出的街景分开显示，其他方向留在图片弹窗。
     const allShots = r.screenshots || [];
