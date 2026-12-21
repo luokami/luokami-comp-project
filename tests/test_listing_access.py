@@ -67,6 +67,7 @@ class ListingAccessTests(unittest.TestCase):
                             cityfeet._list_url("Antioch", "CA", 1))
 
     def test_loopnet_neighbor_does_not_consume_limit(self):
+        self.page.url = loopnet._search_url("Nashville", "TN", 0, 6023, 1)
         cards = [{"text": addr, "url": f"https://www.loopnet.com/Listing/Example/{i}/"}
                  for i, addr in enumerate(["111 Westwood Pl, Brentwood, TN 37027",
                                            "2504 Bransford Ave, Nashville, TN 37204"])]

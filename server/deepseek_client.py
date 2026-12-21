@@ -415,7 +415,9 @@ def _post_chat(payload: dict, headers: dict):
         try:
             # 暖连接按工人复用；API 单点故障不让整批采集重新检测网络。
             with _chat_slot(delay), provider_http.connection(
-                config.DEEPSEEK_BASE_URL, timeout=httpx.Timeout(150, connect=10)
+                config.DEEPSEEK_BASE_URL,
+                timeout=httpx.Timeout(150, connect=10),
+                direct=config.DEEPSEEK_DIRECT,
             ) as client:
                 # 初始化客户端期间也可能收到停止信号，提交前做最后一次非阻塞检查。
                 if not proxy_runtime.wait_ready(timeout=0):

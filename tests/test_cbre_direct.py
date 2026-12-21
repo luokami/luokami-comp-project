@@ -139,6 +139,7 @@ class CbreDirect(unittest.TestCase):
         pages = iter([[], [], [{"url": URL, "text": ""}], [], [], [], [], [], [card], [card], [card]])
         page.evaluate.side_effect = lambda js: next(pages) if js == cbre._CARDS_JS else "0 Results"
         with patch.object(cbre.browser, "new_page_in", return_value=page), patch.object(cbre, "_open"), \
+                patch.object(cbre, "_apply_office_filter"), \
                 patch.object(cbre.browser, "safe_close"), patch.object(cbre.browser, "shot", return_value=""):
             result = cbre.search_candidates("Phoenix", "AZ", 0, 5000)
         self.assertEqual(result["status"], "pass")

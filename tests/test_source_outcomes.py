@@ -32,8 +32,14 @@ class SourceOutcomeTests(unittest.TestCase):
     def run_sources(self, **results):
         calls = {}
         with ExitStack() as stack:
-            # 每组模拟响应对应独立任务，不继承上一组 403 的跨进程冷却。保留真实调度间隔。
-            stack.enter_context(patch("server.source_reads.SharedPacing", side_effect=lambda: SharedPacing(False)))
+            # 每组模拟响应对应独立任务，不继承上一组 403 的跨进程冷却或生产 5s 抖动等待。
+            real_reads = pipeline.SourceReads
+            stack.enter_context(patch.object(
+                pipeline, "SourceReads",
+                side_effect=lambda **kw: real_reads(
+                    SharedPacing(False), gaps={}, vendor_gaps={}, jitter=0.0, window_limits={},
+                ),
+            ))
             for source, pages in results.items():
                 feed = pipeline.feed_of(source)[0]
                 stack.enter_context(patch.object(feed, "fetch_broker_info", return_value={}))

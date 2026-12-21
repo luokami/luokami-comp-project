@@ -16,7 +16,8 @@ import math
 import re
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs, quote
+from copy import deepcopy
 
 from .. import browser, proxy_runtime
 from ..addrutil import CITY_STATE_ZIP, matches_location
@@ -52,9 +53,24 @@ def _slug(city: str, state: str) -> str:
 
 
 def _search_url(city: str, state: str, page_no: int) -> str:
-    """页码走 query 参数：?page=2（第 1 页不带参数）。"""
-    url = f"{_SEARCH}{_slug(city, state)}"
-    return f"{url}?page={page_no}" if page_no > 1 else url
+    """官网实际 Office 城市分类页；旧 /search/properties-for-lease 会丢类型参数。"""
+    city_path = quote(re.sub(r"\s+", "_", city.strip()), safe="")
+    url = f"{_BASE}/lease/properties/{quote(state.strip().upper(), safe='')}/{city_path}/Office"
+    return url + (f"?page={page_no}" if page_no > 1 else "")
+
+
+def _office_search_context(url, city, state):
+    actual = urlsplit(str(url))
+    if actual.hostname not in {"www.crexi.com", "crexi.com"}:
+        return False
+    params = parse_qs(actual.query, keep_blank_values=True)
+    # 官网把 /lease/properties/AZ/Mesa/Office 正规化为此路径。
+    canonical = actual.path.rstrip("/") == f"/search/office-properties-for-lease/{_slug(city, state)}"
+    office_path = actual.path.rstrip("/") == urlsplit(_search_url(city, state, 1)).path
+    office_tree = (actual.path == "/search" and params.get("searchType") == ["Lease"]
+                   and "propertyAttributes.type_tree_Office" in params)
+    return bool(canonical or office_path or office_tree or (
+        actual.path.rstrip("/") == "/lease/properties" and params.get("types[]") == ["Office"]))
 
 
 _CARDS_JS = r"""
@@ -170,6 +186,16 @@ def _addr_from_line(line: str, prev: str) -> str:
     return f"{prev}, {line}"
 
 
+_CARD_USE_RE = re.compile(
+    r"^(?:(?:(?:general|medical|creative|executive|traditional|private)\s+)?office(?:\s+(?:space|building|suite))?"
+    r"|(?:retail|industrial|warehouse|manufacturing|land|multifamily|apartment|restaurant|"
+    r"hospitality|hotel|flex(?:\s+space)?|mixed[- ]use|special\s+purpose|coworking|auto\s+repair|"
+    r"self[- ]storage|storage|showroom))"
+    r"(?:\s*,\s*(?:office|retail|industrial|warehouse|land|flex|medical\s+office|multifamily|restaurant|mixed[- ]use))*$",
+    re.I,
+)
+
+
 def _parse_card_text(text: str) -> dict:
     """解析搜索页卡片文案。实测（英文、未翻译）：
 
@@ -188,6 +214,7 @@ def _parse_card_text(text: str) -> dict:
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     price = ""
     addr = ""
+    use_type = ""
     for i, line in enumerate(lines):
         low = line.lower()
         if not price:
@@ -195,6 +222,8 @@ def _parse_card_text(text: str) -> dict:
                 price = ""
             elif line.startswith("$"):
                 price = _parse_price(line)
+        if not use_type and _CARD_USE_RE.fullmatch(line):
+            use_type = line
         if addr:
             continue
         m = _CITY_LINE_RE.match(line)
@@ -207,6 +236,7 @@ def _parse_card_text(text: str) -> dict:
     return {"address": re.sub(r"\s+", " ", addr).strip(" |,"),
             "price": price,
             "area": _parse_area("\n".join(lines)),
+            "use_type": use_type,
             "undisclosed": undisclosed and not price}
 
 
@@ -776,6 +806,9 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
         error = check_response("Crexi", response)
         if error:
             return error
+        if not _office_search_context(pg.url, city, state):
+            return {"status": "fail", "retryable": True, "candidates": [],
+                    "screenshot": "", "total_pages": 0, "message": "Crexi 重定向后丢失 Office 筛选"}
         cards: list = []
         for _ in range(12):
             cards = pg.evaluate(_CARDS_JS) or []
@@ -1181,6 +1214,32 @@ def _api_failure(exc):
             "candidates": [], "screenshot": "", "total_pages": 0, **fields}
 
 
+def _office_filters(payload):
+    """只采信搜索页实际发出的 Office 类型条件，不猜测私有 API 字段名。"""
+    def office(value):
+        if isinstance(value, str):
+            return value.casefold() == "office"
+        if isinstance(value, list):
+            return len(value) == 1 and office(value[0])
+        if isinstance(value, dict):
+            if len(value) != 1 or str(next(iter(value))).casefold() != "office":
+                return False
+            subtypes = next(iter(value.values()))
+            return (subtypes is True or isinstance(subtypes, list) and all(
+                isinstance(s, str) and s.casefold() not in {"retail", "industrial", "land", "restaurant"}
+                for s in subtypes))
+        return False
+
+    filters = payload.get("filters") if isinstance(payload, dict) else None
+    if not isinstance(filters, dict):
+        return {}
+    return {k: deepcopy(v) for k, v in filters.items()
+            if k != "address" and ("type" in k.casefold() or "property" in k.casefold())
+            and isinstance(v, dict) and str(v.get("mode", "")).casefold() == "include"
+            and any(v.get(name) for name in ("values", "structuredValues"))
+            and all(office(v[name]) for name in ("values", "structuredValues") if v.get(name))}
+
+
 def _api_search(pg, city: str, state: str, page_no: int, size: int) -> dict:
     payload = {
         "excludeFilters": [], "excludeSort": [], "ids": [], "boundingBox": None,
@@ -1190,6 +1249,10 @@ def _api_search(pg, city: str, state: str, page_no: int, size: int) -> dict:
         "from": (page_no - 1) * size, "searchTypes": ["Lease"], "size": size,
         "sorting": {"searchAttributes.crexiSearchRank": "Descending",
                     "listingAttributes.dateActivated": "Descending"},
+    }
+    # 2026-12-22 已从官网实际成功请求核实，不再额外导航探测筛选。
+    payload["filters"]["propertyAttributes.type"] = {
+        "mode": "Include", "structuredValues": ["Office"], "type": "Plain", "values": [],
     }
     return _api_fetch(pg, payload)
 
@@ -1232,6 +1295,8 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         return incomplete("缺少有效挂牌列表")
     items = data["items"]
+    if "filters" in data and "propertyAttributes.type" not in _office_filters(data):
+        return incomplete("未确认 Office 筛选回执")
     count = data.get("totalCount")
     total = int(count) if re.fullmatch(r"[0-9]{1,18}", str(count)) else None
     total_pages = math.ceil(total / size) if total else 0

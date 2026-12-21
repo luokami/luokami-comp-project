@@ -79,7 +79,7 @@ def warm_available(endpoint):
     except httpx.ConnectError:
         # 这里只是优化提示，正式入口仍须先走 wait_ready/原有次数预算。
         return False
-    entry = pool.entries.get((_origin(endpoint), signature))
+    entry = pool.entries.get((_origin(endpoint), signature, False))
     return bool(entry and time.monotonic() - entry["used"] <= 45
                 and (not entry["tun"] or proxy_discovery.tun_active()))
 
@@ -92,19 +92,21 @@ def _check(signature, tun):
 
 
 @contextmanager
-def connection(endpoint, *, timeout):
-    """每工人/同源复用。仅自动模式可退到已确认的活动 TUN，绝不裸直连回退。
+def connection(endpoint, *, timeout, direct=False):
+    """每工人/同源复用。仅自动模式可退到已确认的活动 TUN，绝不裸直连回退；
+    显式 direct=True 时始终直连（proxy=None, trust_env=False），不走系统代理。
 
     无凭证同源 HEAD 先完成握手；计费请求仍由调用方发送和计数。
     传输状态不明时销毁连接并原样抛出，不能包装成可重试建连错误。
     """
+    direct = bool(direct)
     origin = _origin(endpoint)
     signature = _signature()
     pool = _pool()
-    key = (origin, signature)
+    key = (origin, signature, direct)
     # 配置/网络换代后销毁旧连接；线程只服务有限几个 API 目标。
     for old in list(pool.entries):
-        if old[1] != signature or (old[0] == origin and old != key):
+        if old[1] != signature or (old[0] == origin and old[2] == direct and old != key):
             pool.entries.pop(old)["client"].close()
             pool.prefer_tun.discard(old)
     pool.prefer_tun = {old for old in pool.prefer_tun if old[1] == signature}
@@ -119,13 +121,16 @@ def connection(endpoint, *, timeout):
             pool.entries.pop(key)["client"].close()
             raise
     else:
-        proxy = signature[1]
-        tun_fallback = bool(proxy and signature[2] == "auto" and proxy_discovery.tun_active())
-        routes = [(proxy, False)]
-        if tun_fallback:
-            routes.append(("", True))
-        if key in pool.prefer_tun and tun_fallback:
-            routes.reverse()
+        if direct:
+            routes = [("", False)]
+        else:
+            proxy = signature[1]
+            tun_fallback = bool(proxy and signature[2] == "auto" and proxy_discovery.tun_active())
+            routes = [(proxy, False)]
+            if tun_fallback:
+                routes.append(("", True))
+            if key in pool.prefer_tun and tun_fallback:
+                routes.reverse()
         for index, (route, tun) in enumerate(routes):
             _check(signature, tun)
             client = httpx.Client(
@@ -160,7 +165,7 @@ def connection(endpoint, *, timeout):
     except httpx.TransportError as exc:
         pool.entries.pop(key, None)
         entry["client"].close()
-        if retryable_connect(exc) and signature[1] and signature[2] == "auto":
+        if not direct and retryable_connect(exc) and signature[1] and signature[2] == "auto":
             pool.prefer_tun.add(key)
         if retryable_connect(exc):
             raise TargetConnectError("API 连接未建立，业务请求未发送") from None

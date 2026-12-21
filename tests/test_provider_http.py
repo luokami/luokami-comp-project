@@ -275,3 +275,41 @@ class ProviderConnectionTests(unittest.TestCase):
         self.assertEqual(self.factory.call_count, 1)
         self.assertEqual(len(self.calls), 3)
         self.recover.assert_not_called()
+
+    def test_deepseek_direct_bypasses_system_proxy_even_when_proxy_configured(self):
+        self.handler = lambda request, proxy: httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        for mode in ("manual", "auto"):
+            with self.subTest(mode=mode):
+                net.clear()
+                self.calls.clear()
+                self.factory.reset_mock()
+                net.config.PROXY_MODE = mode
+                with patch.object(ai.config, "DEEPSEEK_BASE_URL", "https://provider.invalid/v1"), \
+                        patch.object(ai.config, "DEEPSEEK_DIRECT", True):
+                    self.assertEqual(ai._chat_content([], 100), "ok")
+                    self.assertEqual(ai._chat_content([], 100), "ok")
+                self.assertEqual(self.factory.call_count, 1)
+                self.assertIsNone(self.factory.call_args.kwargs["proxy"])
+                self.assertIs(self.factory.call_args.kwargs["trust_env"], False)
+                self.assertTrue(all(proxy is None for proxy, _ in self.calls))
+
+    def test_deepseek_direct_false_still_uses_proxy(self):
+        self.handler = lambda request, proxy: httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        with patch.object(ai.config, "DEEPSEEK_BASE_URL", "https://provider.invalid/v1"), \
+                patch.object(ai.config, "DEEPSEEK_DIRECT", False):
+            self.assertEqual(ai._chat_content([], 100), "ok")
+        self.assertEqual(self.factory.call_args.kwargs["proxy"], "http://127.0.0.1:8000")
+        self.assertTrue(all(proxy == "http://127.0.0.1:8000" for proxy, _ in self.calls))
+
+    def test_direct_connection_still_respects_cancel_before_post(self):
+        def handle(request, proxy):
+            self.ready.return_value = False
+            return httpx.Response(200)
+
+        self.handler = handle
+        with self.assertRaises(net.TargetConnectError):
+            with net.connection(ENDPOINT, timeout=30, direct=True) as client:
+                client.post(ENDPOINT, json={"x": 1})
+        self.assertEqual([r.method for _, r in self.calls], ["HEAD"])
+        self.assertIsNone(self.calls[0][0])
+        self.assertTrue(all(c.is_closed for c in self.clients))

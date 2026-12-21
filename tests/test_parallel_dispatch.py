@@ -43,6 +43,14 @@ class ParallelDispatchTests(unittest.TestCase):
         self.enterContext(patch.object(pipeline, "queue", SimpleNamespace(
             Queue=_OfflineQueue, Empty=queue.Empty, Full=queue.Full,
         )))
+        from server.shared_pacing import SharedPacing
+        real_reads = pipeline.SourceReads
+        self.enterContext(patch.object(
+            pipeline, "SourceReads",
+            side_effect=lambda **kw: real_reads(
+                SharedPacing(False), gaps={}, vendor_gaps={}, jitter=0.0, window_limits={},
+            ),
+        ))
 
     def runner(self, sources):
         return pipeline.TaskRunner("offline-parallel", {

@@ -19,6 +19,7 @@ class SearchPageIntegrity(unittest.TestCase):
         self.navigate = self.enterContext(patch.object(cafe.browser, "goto_retry", return_value=None))
         self.enterContext(patch.object(cafe.browser, "shot", return_value=""))
         self.enterContext(patch.object(cafe, "_wait_challenge"))
+        self.enterContext(patch.object(cbre, "_apply_office_filter"))
 
     def read(self, script, *args):
         if script == "() => document.body.innerText":

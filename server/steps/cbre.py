@@ -20,7 +20,8 @@
 """
 import re
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit, parse_qsl, urlencode
+from ..lease_policy import office_use
 
 from .. import browser
 from ..browser import note_navigation_error
@@ -250,10 +251,183 @@ def _observe_query(response, query):
     url = urlsplit(response.url)
     if url.hostname not in {"www.cbre.com", "cbre.com"} or url.path != "/listings-api/propertylistings/query":
         return
+    params = dict(parse_qsl(url.query))
+    if params.get("PageSize") and params["PageSize"] != "24":
+        return  # 地图点位查询不是挂牌分页，不能用它的拒绝判定列表失败。
+    if query.get("expected_page") is not None and (
+            params.get("Common.UsageType") != "Office" or params.get("Common.Aspects") != "isLetting"
+            or params.get("PageSize") != "24" or params.get("Page") != str(query["expected_page"])):
+        return
     if response.status in (401, 403, 429):
         query["error"] = listing_access.check_response("CBRE 房源查询", response)
     elif response.status == 200:
         query["received"] = True
+        query["office_response"] = response
+
+
+def _apply_office_filter(pg, city, state, page_no, query):
+    """使用官网真实的 Property Type/Office 控件，避免猜测 URL 参数。"""
+    direct_response = query.get("office_response")
+    if direct_response is None:
+        filters = pg.get_by_role("button", name="Filters", exact=True).first
+        desktop = not filters.is_visible()
+        if desktop:
+            opener = pg.get_by_text("All Property Types", exact=True).first
+            if not opener.is_visible():
+                opener = pg.get_by_text("Office", exact=True).first
+            opener.click(timeout=5000)
+        else:
+            filters.click(timeout=5000)
+        office = pg.get_by_label("Office", exact=True)
+        already_selected = desktop and office.is_checked()
+        query.clear()
+        query["expected_page"] = 1
+    sent = []
+    completed = query.get("finished_requests", [])
+    requested_page = [page_no if direct_response is not None else 1]
+
+    def remember(request):
+        parsed = urlsplit(request.url)
+        params = dict(parse_qsl(parsed.query))
+        if (parsed.path == "/listings-api/propertylistings/query"
+                and params.get("Common.UsageType") == "Office"
+                and params.get("Common.Aspects") == "isLetting"
+                and params.get("PageSize") == "24"
+                and params.get("Page") == str(requested_page[0])):
+            sent.append(request)
+
+    def current_response(response):
+        return (urlsplit(response.url).hostname in {"www.cbre.com", "cbre.com"}
+                and any(response.request is request for request in sent))
+
+    def finished(request):
+        completed.append(request)
+
+    def accepted(response):
+        error = listing_access.check_response("CBRE Office 查询", response)
+        if error and error.get("blocked"):
+            raise _PageError(error)
+        if response.status != 200:
+            raise _PageError(listing_access.failure("CBRE Office 查询未成功，未采用旧列表", retryable=True))
+        content_type = response.headers.get("content-type", "").lower()
+        if "json" not in content_type:
+            raise _PageError(listing_access.failure("CBRE Office 查询未返回 JSON", retryable=True))
+        # 按同一请求对象等正文结束，不能使用跨文档重置的 performance 时间。
+        deadline = time.monotonic() + 10
+        while not any(response.request is request for request in completed):
+            if browser.stop_requested() or time.monotonic() >= deadline:
+                raise TimeoutError("CBRE Office 查询正文未完成")
+            pg.wait_for_timeout(50)
+        try:
+            payload = response.json()
+        except ValueError:
+            raise _PageError(listing_access.failure("CBRE Office 查询 JSON 无效", retryable=True)) from None
+        def result_container(value):
+            if not isinstance(value, dict) or value.get("error"):
+                return None
+            for name in ("Documents", "items", "results", "listings", "properties", "propertyListings", "documents", "hits"):
+                if isinstance(value.get(name), list):
+                    rows = value[name]
+                    # 官网查询的 Documents 是按查询分组的二维数组，组内才是挂牌。
+                    if name == "Documents" and rows and all(isinstance(group, list) for group in rows):
+                        rows = [row for group in rows for row in group]
+                    return rows, value
+            for name in ("data", "response", "payload", "result", "d"):
+                found = result_container(value.get(name))
+                if found is not None:
+                    return found
+            return None
+        container = result_container(payload)
+        if container is None:
+            raise _PageError(listing_access.failure("CBRE Office 响应缺少可确认的主结果集", retryable=True))
+        items, metadata = container
+        ids, counts = set(), []
+        for key, item in metadata.items():
+            if str(key).casefold() in {"documentcount", "total", "totalcount", "totalresults", "resultcount", "totalhits"} and type(item) is int:
+                counts.append(item)
+        def collect(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if str(key).casefold() not in {"recommendations", "facets", "similar", "related", "brokers", "contacts"}:
+                        collect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+            elif isinstance(value, str):
+                if re.fullmatch(r"US-[A-Z]+-\d+", value, re.I):
+                    ids.add(value.casefold())
+                ident = _listing_id(value)
+                if ident:
+                    ids.add(ident)
+        for item in items:
+            previous = ids
+            ids = set()
+            if "Documents" in metadata:
+                # 官网原生记录有明确主键；不把关联楼栋/经纪人的其它ID当挂牌。
+                primary = item.get("Common.PrimaryKey") if isinstance(item, dict) else None
+                if isinstance(primary, str) and re.fullmatch(r"US-[A-Z]+-\d+", primary, re.I):
+                    ids.add(primary.casefold())
+            else:
+                collect(item)
+            if not ids:
+                raise _PageError(listing_access.failure("CBRE Office 主列表存在未识别条目，当前页未采用", retryable=True))
+            ids.update(previous)
+        total = metadata.get("DocumentCount")
+        beyond = type(total) is int and total >= 0 and requested_page[0] > max(1, (total + 23) // 24)
+        empty = not items and (beyond or bool(counts) and all(count == 0 for count in counts))
+        if items and (beyond or any(count == 0 for count in counts)):
+            raise _PageError(listing_access.failure("CBRE Office 条目与总数矛盾", retryable=True))
+        if not ids and not empty:
+            raise _PageError(listing_access.failure("CBRE Office 响应无法确认房源标识", retryable=True))
+        query.update(office_ids=ids, office_empty=empty)
+        query["validated_office_response"] = response
+        query["received"] = True
+
+    if direct_response is not None:
+        accepted(direct_response)
+        return
+    pg.on("request", remember)
+    pg.on("requestfinished", finished)
+    try:
+        if desktop:
+            # 桌面分类下拉框在勾选时自动提交，不存在 Apply 按钮。
+            with pg.expect_response(current_response, timeout=15000) as pending:
+                if already_selected:
+                    current = urlsplit(pg.url)
+                    params = [(k, v) for k, v in parse_qsl(current.query, keep_blank_values=True)
+                              if k not in {"propertytype", "transactiontype", "page"}]
+                    params.extend((("propertytype", "Office"), ("transactiontype", "isLetting")))
+                    pg.goto(urlunsplit((current.scheme, current.netloc, current.path, urlencode(params), "")),
+                            timeout=15000, wait_until="commit")
+                else:
+                    office.check(timeout=5000)
+                    if not office.is_checked():
+                        raise RuntimeError("CBRE Office 筛选未选中")
+        else:
+            office.check(timeout=5000)
+            if not office.is_checked():
+                raise RuntimeError("CBRE Office 筛选未选中")
+            with pg.expect_response(current_response, timeout=15000) as pending:
+                pg.get_by_role("button", name="Apply", exact=True).last.click(timeout=5000)
+        accepted(pending.value)
+        if page_no > 1:
+            current = urlsplit(pg.url)
+            params = [(k, v) for k, v in parse_qsl(current.query, keep_blank_values=True) if k != "page"]
+            if not any(re.search(r"\boffice\b", v, re.I) for _, v in params):
+                raise RuntimeError("CBRE 未提供可确认的 Office 翻页条件")
+            params.append(("page", str(page_no)))
+            filtered = urlunsplit((current.scheme, current.netloc, current.path, urlencode(params), ""))
+            query.clear()
+            query["expected_page"] = page_no
+            sent.clear()
+            completed.clear()
+            requested_page[0] = page_no
+            with pg.expect_response(current_response, timeout=15000) as next_page:
+                _open(pg, filtered, _list_ready_js(state), tries=1, wait=1000, query=query)
+            accepted(next_page.value)
+    finally:
+        pg.remove_listener("request", remember)
+        pg.remove_listener("requestfinished", finished)
 
 
 def search_candidates(city: str, state: str, price_min: int, price_max: int,
@@ -263,23 +437,45 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     # 页面默认 transactiontype=allTypes，会把「For Sale」的房源一起返回
     # （实测 Nashville 第 1 页混进 Industrial For Sale）。
     url = (f"{_BASE}/properties/properties-for-lease/commercial-space"
-           f"?location={quote(city + ', ' + state, safe='')}&transactiontype=isLetting")
+           f"?location={quote(city + ', ' + state, safe='')}&transactiontype=isLetting&propertytype=Office")
     if page_no > 1:
         url += f"&page={page_no}"
     shot = ""
     texts: list = []
     pg = browser.new_page_in(_PROFILE)
     try:
-        query = {}
+        query = {"expected_page": page_no, "finished_requests": []}
         pg.on("response", lambda response: _observe_query(response, query))
+        pg.on("requestfinished", lambda request: query.setdefault("finished_requests", []).append(request)
+              if urlsplit(request.url).path == "/listings-api/propertylistings/query" else None)
         # 首次访问 CBRE 常只拿到「纯文字」骨架（CSS/JS 被跨源拦截），_open 会 reload 自愈；
         # 就绪条件用「目标州的卡片已出现」，避免抓到筛选生效前的默认城市结果
         # 列表首屏实测要 12s 左右（Nashville t=4s 0 张、t=8s 0 张、t=12s 25 张），
         # 等待时间给不够就会误判成「本页没有房源」
         _open(pg, url, _list_ready_js(state), tries=3, wait=13000, retry_wait=9000, query=query)
-        texts, low = _stable_cards(pg, city, state)
+        _apply_office_filter(pg, city, state, page_no, query)
+        settled = False
+        for attempt in range(3):
+            latest = query.get("office_response")
+            if latest is not None and latest is not query.get("validated_office_response"):
+                _apply_office_filter(pg, city, state, page_no, query)
+            texts, low = _stable_cards(pg, city, state)
+            if query.get("office_response") is not query.get("validated_office_response"):
+                continue  # 定位/地图联动可能在首次列表之后再发一轮同页查询。
+            rendered = {_listing_id(c.get("url", "")) for c in texts if isinstance(c, dict)}
+            if ("office_ids" not in query or query["office_ids"].issubset(rendered)
+                    and not (query["office_empty"] and (texts or "loading" in low))):
+                settled = True
+                break
+        if not settled:
+            return listing_access.failure("CBRE Office 新结果尚未完整渲染，未采用旧列表", retryable=True)
         if query.get("error"):
             return query["error"]
+        if "office_ids" in query:
+            rendered = {_listing_id(c.get("url", "")) for c in texts if isinstance(c, dict)}
+            if not query["office_ids"].issubset(rendered) or (query["office_empty"] and (texts or "loading" in low)):
+                return listing_access.failure("CBRE Office 新结果尚未完整渲染，未采用旧列表", retryable=True)
+            texts = [c for c in texts if isinstance(c, dict) and _listing_id(c.get("url", "")) in query["office_ids"]]
         shot = browser.shot(pg, f"{tag}_cbre")
         blocked = commercialcafe._blocked(low)
         if blocked or (not texts and "page not found" in low):
@@ -308,6 +504,8 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             continue
         p = _parse_card(text, city, state)
         if not p:
+            continue
+        if office_use(p.get("use_type")) == "exclude":
             continue
         key = re.sub(r"[^a-z0-9]+", "", p["address"].lower())
         if key in seen:

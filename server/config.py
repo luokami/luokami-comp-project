@@ -33,6 +33,9 @@ _DEEPSEEK_MODEL_DEFAULT = "deepseek-flash"
 DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
 DEEPSEEK_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "")
 DEEPSEEK_VISION_MODEL = os.environ.get("DEEPSEEK_VISION_MODEL", "")
+# DeepSeek 默认直连（不走系统/海外代理），避免中转站在代理节点抖动时触发 ReadError。
+# 如需走代理，可设环境变量 DEEPSEEK_DIRECT=0 或在 data/config.json 中设 "deepseek_direct": false。
+DEEPSEEK_DIRECT = os.environ.get("DEEPSEEK_DIRECT", "1").lower() not in ("0", "false", "no")
 
 # OpenCorporates 查重阈值：同址注册公司数 ≤ 5 视为通过
 OPENCORPORATES_LIMIT = int(os.environ.get("OPENCORPORATES_LIMIT", "5"))
@@ -79,7 +82,7 @@ def _load_config_json() -> None:
         return
     global SMARTY_AUTH_ID, SMARTY_AUTH_TOKEN, DEEPSEEK_API_KEY, PROXY_URL, HUNTER_API_KEY, APOLLO_API_KEY, SERPER_API_KEY
     global PROXY_MODE, FILE_PROXY_URL, EMAIL_ENRICH_ENABLED, PHONE_ENRICH_PAID
-    global DEEPSEEK_BASE_URL, DEEPSEEK_VISION_MODEL, SMARTY_DEMO_KEY
+    global DEEPSEEK_BASE_URL, DEEPSEEK_VISION_MODEL, DEEPSEEK_DIRECT, SMARTY_DEMO_KEY
     SMARTY_AUTH_ID = SMARTY_AUTH_ID or str(cfg.get("smarty_auth_id") or "")
     SMARTY_AUTH_TOKEN = SMARTY_AUTH_TOKEN or str(cfg.get("smarty_auth_token") or "")
     SMARTY_DEMO_KEY = SMARTY_DEMO_KEY or str(cfg.get("smarty_demo_key") or "")
@@ -89,6 +92,8 @@ def _load_config_json() -> None:
                          or _DEEPSEEK_BASE_DEFAULT)
     DEEPSEEK_VISION_MODEL = (DEEPSEEK_VISION_MODEL or str(cfg.get("deepseek_model") or "")
                              or _DEEPSEEK_MODEL_DEFAULT)
+    if "DEEPSEEK_DIRECT" not in os.environ and "deepseek_direct" in cfg:
+        DEEPSEEK_DIRECT = str(cfg["deepseek_direct"]).lower() not in ("0", "false", "no")
     FILE_PROXY_URL = str(cfg.get("proxy_url") or "")
     PROXY_URL = PROXY_URL or FILE_PROXY_URL
     PROXY_MODE = PROXY_MODE or str(cfg.get("proxy_mode") or "")

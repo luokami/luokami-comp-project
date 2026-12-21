@@ -454,7 +454,7 @@ def _record_block() -> None:
 def _search_url(city: str, state: str, price_min: int, price_max: int, page_no: int) -> str:
     """LoopNet 页码走路径段：/for-lease/2/?pr=0-2000。
     注意 &pg=2 这种 query 参数会被静默忽略（永远返回第 1 页，实测确认）。"""
-    base = f"{_BASE}/search/commercial-real-estate/{_slug(city, state)}/for-lease/"
+    base = f"{_BASE}/search/office-space/{_slug(city, state)}/for-lease/"
     if page_no > 1:
         base += f"{page_no}/"
     return f"{base}?pr={price_min}-{price_max}"
@@ -499,6 +499,9 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             if meta.get("blocked"):
                 _record_block()
             return meta
+        final_url = urlsplit(str(page.url))
+        if final_url.hostname not in {"www.loopnet.com", "loopnet.com"} or not final_url.path.startswith("/search/office-space/"):
+            return listing_access.failure("LoopNet 重定向后丢失 Office 筛选", retryable=True)
         total_pages = _parse_total_pages(page)
         info = paginate.check(page, page_no)
         if page_no > 1 and info["page_ok"] is False:

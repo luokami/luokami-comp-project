@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import traceback
+from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import closing, ExitStack
 from datetime import datetime
 
@@ -22,6 +23,7 @@ from .source_progress import SourceProgress, detail_issue
 from .browser import read_with_recovery, ReadDeadlineExceeded
 from .listing_quality import Evidence, Observations, space_unit, standard_matches
 from .lease_policy import office_use
+from .detail_lane import DetailLane
 from .quote_review import quote_review_reason
 from .shot_paths import listing_photos
 from .terms_quality import assess_terms
@@ -228,11 +230,22 @@ def _loopnet_detail_needed(card, price_state):
             or not all(card.get(k) for k in ("agent", "phone", "email")))
 
 
+def _card_excluded_use(cand) -> bool:
+    """列表卡片已明确标为非办公用途，且不含任何非排除套间时，直接跳过详情页请求。"""
+    if office_use(cand.get("use_type")) != "exclude":
+        return False
+    spaces = cand.get("spaces") or []
+    return not any(isinstance(s, dict) and s.get("use_type") and office_use(s.get("use_type")) != "exclude"
+                   for s in spaces)
+
+
 def _detail_needed(cand, source, feed, price_state):
     if cand.get("detail_loaded"):
         return False
     if "_preloaded_detail" in cand:
         return True
+    if _card_excluded_use(cand):
+        return False
     if source == "loopnet":
         return _loopnet_detail_needed(cand, price_state)
     has_api_price = any(_valid_monthly(s.get("monthly")) for s in cand.get("spaces") or [])
@@ -395,7 +408,13 @@ class TaskRunner:
         self.stopped = False
         self._broker_cache = broker_directory.BrokerCache()
         self._loopnet_denied = False
-        self._source_recovery = SourceRecovery(scheduler=SourceReads())
+        self._source_recovery = SourceRecovery(
+            delays=(120, 360),
+            scheduler=SourceReads(jitter=0.35),
+        )
+        self._detail_pools: dict = {}
+        self._detail_pools_enabled = False
+        self._detail_pool_lock = threading.Lock()
         self.current_record = 0  # 正在核查的记录 id（中止时用它兜底改判）
         self.current_step = ""  # 正在执行的步骤名（终止进度提示用）
         self._stop_at = 0.0
@@ -533,22 +552,118 @@ class TaskRunner:
         self.source_progress.source_recovered(key)
         self.emit(f"{feed_of(key)[1]} 已恢复，继续读取")
 
+    def _run_in_detail_lane(self, key: str, fn):
+        """多工人模式下，每个站点固定由唯一专属线程和独立浏览器 Profile 读取详情，保持稳定会话。"""
+        if not self._detail_pools_enabled:
+            return fn()
+        if self.stopped or browser.stop_requested():
+            raise ReadDeadlineExceeded("详情读取已停止")
+        with self._detail_pool_lock:
+            pool = self._detail_pools.get(key)
+            if pool is not None and pool.closed and not pool.thread.is_alive():
+                self._detail_pools.pop(key)
+                pool = None
+            if pool is None:
+                namespace = "" if key == "crexi" else f"_d_{key}"
+                resource = str(config.CHROME_PROFILE_DIR) + namespace
+                try:
+                    pool = DetailLane(f"detail-{key}", lambda: browser.close_current(), resource=resource)
+                except RuntimeError:
+                    raise ReadDeadlineExceeded("该来源旧详情线程尚未退出，本轮隔离该会话") from None
+                self._detail_pools[key] = pool
+        wid = getattr(self._wid_tls, "wid", None)
+        rid = getattr(self._wid_tls, "record_id", None)
+
+        budget = {}
+
+        def task():
+            prev_wid = getattr(self._wid_tls, "wid", None)
+            prev_rid = getattr(self._wid_tls, "record_id", None)
+            # Crexi 沿用已登录主配置；其它工人使用 _w1/_w2，避免同目录冲突。
+            browser.set_worker_ns("" if key == "crexi" else f"_d_{key}")
+            self._wid_tls.wid = wid
+            self._wid_tls.record_id = rid
+            try:
+                with browser.read_scope(lambda phase: None if pool.closed else
+                                        self.emit(f"详情补抓：{phase}")) as scope:
+                    budget["scope"] = scope if isinstance(scope, dict) else {
+                        "deadline": time.monotonic() + browser.DETAIL_READ_SECONDS}
+                    if self.stopped or browser.stop_requested():
+                        raise ReadDeadlineExceeded("详情读取已停止")
+                    return fn()
+            finally:
+                self._wid_tls.wid = prev_wid
+                self._wid_tls.record_id = prev_rid
+
+        try:
+            future = pool.submit(task)
+        except RuntimeError:
+            raise ReadDeadlineExceeded("该来源详情会话已停止，本轮不再重用") from None
+        queued_until = time.monotonic() + browser.DETAIL_READ_SECONDS
+        hard_until = time.monotonic() + 900
+        while True:
+            now = time.monotonic()
+            scope = budget.get("scope")
+            expired = (now >= hard_until or
+                       (scope is None and now >= queued_until) or
+                       (scope is not None and not scope.get("paused")
+                        and scope.get("clock", time.monotonic)() >= scope["deadline"]))
+            if self.stopped or browser.stop_requested() or expired:
+                pool.close(timeout=.1 if future.done() else 0)
+                future.cancel()
+                raise ReadDeadlineExceeded("详情读取已停止" if self.stopped or browser.stop_requested()
+                                           else "详情补抓超过时间预算，保留为待重试")
+            try:
+                value = future.result(timeout=.1)
+                now = time.monotonic()
+                scope = budget.get("scope")
+                if (self.stopped or browser.stop_requested() or now >= hard_until
+                        or (scope is not None and not scope.get("paused")
+                            and scope.get("clock", time.monotonic)() >= scope["deadline"])):
+                    pool.close(timeout=.1)
+                    raise ReadDeadlineExceeded("详情读取结束时已取消或超过预算，未采用迟到结果")
+                return value
+            except FutureTimeout:
+                if future.done():
+                    # 若是任务自身抛 TimeoutError，让异常向上传递；若恰好完成，
+                    # 下一轮仍必须经过公共预算复查，不能从这里直接采用结果。
+                    error = future.exception()
+                    if error is not None:
+                        raise error
+
+    def _close_detail_pools(self) -> None:
+        with self._detail_pool_lock:
+            pools = list(self._detail_pools.items())
+            self._detail_pools.clear()
+        # 所有来源共用一个收尾预算，不能逐个无上限等待。
+        deadline = time.monotonic() + 2.0
+        for _, pool in pools:
+            pool.close()
+        for _, pool in pools:
+            pool.close(timeout=max(0, deadline - time.monotonic()))
+
     def _source_detail(self, key, url, *, defer_busy=False, on_start=None, **kwargs):
-        def attempt():
-            if on_start is not None:
-                on_start()
-            with browser.read_scope(lambda phase: self.emit(f"详情补抓：{phase}")):
+        def _do_fetch():
+            # 多工人预算由专属线程向等待方公开；单工人仍使用原同步预算。
+            with (ExitStack() if self._detail_pools_enabled else
+                  browser.read_scope(lambda phase: self.emit(f"详情补抓：{phase}"))):
                 if key != "loopnet":
                     return read_with_recovery(lambda: feed_of(key)[0].fetch_broker_info(url, **kwargs))
                 if self._loopnet_denied or self.stopped:
                     return {"blocked": True}
                 result = read_with_recovery(lambda: loopnet.fetch_broker_info(url, **kwargs))
-                if result.get("blocked") and (result.get("http_status") not in (403, 429)
-                                              or result.get("requires_verification")
-                                              or result.get("auth_required")):
-                    self._loopnet_denied = True
-                    self.emit("LoopNet 需要验证，停止自动打开后续详情页", "warn")
                 return result
+
+        def attempt():
+            if on_start is not None:
+                on_start()
+            result = self._run_in_detail_lane(key, _do_fetch)
+            if key == "loopnet" and result.get("blocked") and (
+                    result.get("http_status") not in (403, 429)
+                    or result.get("requires_verification") or result.get("auth_required")):
+                self._loopnet_denied = True
+                self.emit("LoopNet 需要验证，停止自动打开后续详情页", "warn")
+            return result
 
         reader = self._source_recovery.scheduled(
             key, attempt, lambda: self.stopped, cache_key=detail_key(url),
@@ -1530,6 +1645,7 @@ class TaskRunner:
             evidence.unit = evidence.unit or unit_key(addr)
             fetch_detail = None
             if (not (need_detail or rejected_detail or cand.get("detail_loaded"))
+                    and not _card_excluded_use(cand)
                     and c_source != "loopnet" and cand.get("listing_url")):
                 def fetch_detail():
                     return self._source_detail(c_source, cand["listing_url"])
@@ -2185,7 +2301,7 @@ class TaskRunner:
         def _worker(wid: int):
             self._wid_tls.wid = wid
             # 工人1 沿用主配置（保留 Crexi 登录态）；工人2+ 用独立配置目录 _wN
-            browser.set_worker_ns(f"_w{wid}" if wid > 1 else "")
+            browser.set_worker_ns(f"_w{wid}" if self._detail_pools_enabled or wid > 1 else "")
             try:
                 while not _cancelled():
                     if approved >= target:
@@ -2328,14 +2444,19 @@ class TaskRunner:
             for i in range(1, n_workers + 1):
                 wths.append(threading.Thread(target=_worker, args=(i,), daemon=True,
                                              name=f"worker-{i}"))
+        self._detail_pools_enabled = True
         producer = threading.Thread(target=_produce, daemon=True, name="producer")
-        producer.start()
-        for t in wths:
-            t.start()
-        for t in wths:
-            t.join()
-        # 未收尾的读页线程不能与下一城市使用同一浏览器配置。
-        producer.join()
+        try:
+            producer.start()
+            for t in wths:
+                t.start()
+            for t in wths:
+                t.join()
+            # 未收尾的读页线程不能与下一城市使用同一浏览器配置。
+            producer.join()
+        finally:
+            self._close_detail_pools()
+            self._detail_pools_enabled = False
         if (pages_to_commit and not _cancelled() and q.empty()
                 and "候选队列" not in incomplete and "候选处理" not in incomplete):
             retry_keys = {store.page_key(city, state, price_min, price_max, source=key)

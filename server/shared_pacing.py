@@ -23,7 +23,16 @@ else:
     import fcntl
 
 
-_SITES = {"crexi", "loopnet", "cityfeet", "commercialcafe", "commercialsearch", "officespace", "cbre"}
+_SITES = {
+    "crexi", "loopnet", "cityfeet", "commercialcafe", "commercialsearch", "officespace", "cbre",
+    "costar", "yardi",
+}
+VENDOR_OF = {
+    "loopnet": "costar",
+    "cityfeet": "costar",
+    "commercialcafe": "yardi",
+    "commercialsearch": "yardi",
+}
 _RECORD = struct.Struct("!ddd")  # 最近一次开始、允许下次开始、拒绝后的冷却截止
 _MAX_WAIT = 900.0
 
@@ -90,34 +99,53 @@ class SharedPacing:
                 self._states = _local.setdefault(self._directory, {key: _State() for key in _SITES})
 
     @contextmanager
-    def try_acquire(self, source, min_gap):
+    def try_acquire(self, source, min_gap, *, vendor=None, vendor_gap=0.0):
         state = self._states[source]
         gap = max(0.0, min(float(min_gap), _MAX_WAIT))
+        vkey = vendor if (vendor and vendor != source) else None
+        vstate = self._states[vkey] if vkey else None
+        vgap = max(0.0, min(float(vendor_gap), _MAX_WAIT)) if vkey else 0.0
         slot = Slot(shared=self._directory is not None)
+        # 固定锁序：先厂商桶、后站点桶，杜绝死锁。
+        v_locked = False
+        if vstate is not None:
+            if not vstate.lock.acquire(blocking=False):
+                yield slot
+                return
+            v_locked = True
         if not state.lock.acquire(blocking=False):
+            if v_locked:
+                vstate.lock.release()
             yield slot
             return
         fd = None
+        vfd = None
+
+        def degraded_for(st, name):
+            slot.shared = False
+            if not st.warned:
+                logging.getLogger(__name__).warning("%s 共享限速文件不可用，已降级为本进程限速", name)
+                st.warned = True
 
         def degraded():
-            slot.shared = False
-            if not state.warned:
-                logging.getLogger(__name__).warning("%s 共享限速文件不可用，已降级为本进程限速", source)
-                state.warned = True
+            degraded_for(st=state, name=source)
 
-        def publish():
-            if fd is None or not slot.shared:
+        def publish_one(handle, st, name):
+            if handle is None or not slot.shared:
                 return
             offset = self._wall() - self._clock()
-            raw = _RECORD.pack(state.started + offset, state.earliest + offset,
-                               state.cooldown + offset if math.isfinite(state.cooldown) else 0)
+            raw = _RECORD.pack(st.started + offset, st.earliest + offset,
+                               st.cooldown + offset if math.isfinite(st.cooldown) else 0)
             try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                if os.write(fd, raw) != len(raw):
+                os.lseek(handle, 0, os.SEEK_SET)
+                if os.write(handle, raw) != len(raw):
                     raise OSError("限速文件未完整写入")
-                state.seen = raw
+                st.seen = raw
             except OSError:
-                degraded()
+                degraded_for(st, name)
+
+        def publish():
+            publish_one(fd, state, source)
 
         def extend(seconds):
             deadline = self._clock() + seconds
@@ -125,35 +153,65 @@ class SharedPacing:
                 state.cooldown = deadline
                 publish()
 
+        def read_remote(handle, st):
+            if handle is None:
+                return
+            raw = os.read(handle, _RECORD.size)
+            if raw != st.seen and len(raw) == _RECORD.size:
+                # 每个远端版本只换算一次。系统时钟回拨或文件异常不能无限推后本地截止。
+                st.seen = raw
+                wall, now_ = self._wall(), self._clock()
+                start, earliest, cooldown = _RECORD.unpack(raw)
+                if all(math.isfinite(x) and x >= 0 for x in (start, earliest, cooldown)):
+                    st.started = max(st.started, now_ + min(0.0, start - wall))
+                    st.earliest = max(st.earliest, now_ + min(_MAX_WAIT, earliest - wall))
+                    st.cooldown = max(st.cooldown, now_ + min(_MAX_WAIT, cooldown - wall))
+
         try:
             if self._directory is not None:
+                if vstate is not None:
+                    try:
+                        vfd = _open_locked(self._directory / (vkey + ".lock"))
+                        if vfd is not None:
+                            read_remote(vfd, vstate)
+                    except OSError:
+                        degraded_for(vstate, vkey)
+                    else:
+                        if vfd is None:
+                            yield slot
+                            return
+                    if slot.shared and vfd is None:
+                        yield slot
+                        return
                 try:
                     fd = _open_locked(self._directory / (source + ".lock"))
-                    raw = os.read(fd, _RECORD.size) if fd is not None else b""
+                    if fd is not None:
+                        read_remote(fd, state)
                 except OSError:
                     degraded()
-                    raw = b""
+                else:
+                    # 厂商 IO 降级不能覆盖站点文件的明确互斥锁冲突。
+                    if fd is None:
+                        yield slot
+                        return
                 if slot.shared and fd is None:
                     yield slot
                     return
-                if raw != state.seen and len(raw) == _RECORD.size:
-                    # 每个远端版本只换算一次。系统时钟回拨或文件异常不能无限推后本地截止。
-                    state.seen = raw
-                    wall, now = self._wall(), self._clock()
-                    start, earliest, cooldown = _RECORD.unpack(raw)
-                    if all(math.isfinite(x) and x >= 0 for x in (start, earliest, cooldown)):
-                        state.started = max(state.started, now + min(0.0, start - wall))
-                        state.earliest = max(state.earliest, now + min(_MAX_WAIT, earliest - wall))
-                        state.cooldown = max(state.cooldown, now + min(_MAX_WAIT, cooldown - wall))
             now = self._clock()
-            delay = max(state.earliest, state.started + gap, state.cooldown) - now
-            if delay > 0:
-                slot.wait = min(delay, _MAX_WAIT)
+            s_delay = max(state.earliest, state.started + gap, state.cooldown) - now
+            v_delay = (max(vstate.earliest, vstate.started + vgap, vstate.cooldown) - now) if vstate is not None else -math.inf
+            # 只有两把桶同时就绪才写入开始时间，避免一方冷却时白白占用另一方间隔。
+            if s_delay > 0 or v_delay > 0:
+                slot.wait = min(max(s_delay, v_delay), _MAX_WAIT)
                 slot.cooling = state.cooldown > now
             else:
                 state.started, state.earliest, state.cooldown = now, now + gap, -math.inf
+                if vstate is not None:
+                    vstate.started, vstate.earliest, vstate.cooldown = now, now + vgap, -math.inf
                 slot.acquired, slot.wait, slot._extend = True, 0.0, extend
-                publish()
+                publish_one(fd, state, source)
+                if vstate is not None:
+                    publish_one(vfd, vstate, vkey)
                 yield slot
                 return
         finally:
@@ -164,5 +222,13 @@ class SharedPacing:
             except OSError:
                 degraded()
             finally:
-                state.lock.release()
+                try:
+                    if vfd is not None:
+                        os.close(vfd)
+                except OSError:
+                    degraded_for(vstate, vkey)
+                finally:
+                    state.lock.release()
+                    if v_locked:
+                        vstate.lock.release()
         yield slot

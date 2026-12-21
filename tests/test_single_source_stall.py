@@ -13,6 +13,7 @@ from tests.test_backup_pipeline import _OfflineQueue
 from tests.test_denied_pipeline import _result
 from tests.test_parallel_dispatch import _page
 from server import browser, pipeline, proxy_runtime, store
+from server.shared_pacing import SharedPacing
 from server.steps import cbre, loopnet
 
 
@@ -346,7 +347,7 @@ class SingleSourceStallTests(unittest.TestCase):
         self.search.return_value = _page("crexi", 101)
         snapshots = []
 
-        def ready():
+        def ready(**kwargs):
             if threading.current_thread().name == "worker-1" and not snapshots:
                 snapshots.append((runner.dispatch_status(), runner.worker_stats.get(1, {}).copy(),
                                   store.page_seen_set(self.key), self.detail.call_count))
@@ -449,7 +450,11 @@ class SingleSourceStallTests(unittest.TestCase):
         for workers in (1, 3, 6):
             with self.subTest(workers=workers):
                 store.page_reset(self.key)
-                runner = self.runner(workers)
+                real_reads = pipeline.SourceReads
+                with patch.object(pipeline, "SourceReads", side_effect=lambda **kw: real_reads(
+                        SharedPacing(False), gaps={}, vendor_gaps={}, jitter=0.0, window_limits={},
+                )):
+                    runner = self.runner(workers)
                 waiting = set()
                 lock = threading.Lock()
                 blocked = threading.Event()

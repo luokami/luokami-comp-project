@@ -1324,7 +1324,9 @@ def page_key(city: str, state: str, price_min: int, price_max: int,
              source: str = "loopnet") -> str:
     """翻页记忆按「数据源」隔离：LoopNet 与 Crexi 的总页数/页码互不相干。"""
     src = str(source or "loopnet").strip().lower()
-    return (f"{src}|{str(city).strip().lower()}|{str(state).strip().lower()}"
+    # Office 搜索的页序/总数与旧全品类不兼容；只换键，不迁移或删除历史数据。
+    scope = "|office-v1" if src in {"loopnet", "crexi", "cbre"} else ""
+    return (f"{src}{scope}|{str(city).strip().lower()}|{str(state).strip().lower()}"
             f"|{int(price_min)}-{int(price_max)}")
 
 

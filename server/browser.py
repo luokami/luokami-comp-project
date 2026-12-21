@@ -654,10 +654,11 @@ def report_read_phase(message):
 def read_scope(report, timeout=DETAIL_READ_SECONDS):
     """同线程读取预算；不重放写库/AI调用。合法站点冷却单独计时。"""
     previous = getattr(_tls, "read_scope", None)
-    scope = {"deadline": time.monotonic() + timeout, "report": report, "paused": False}
+    scope = {"deadline": time.monotonic() + timeout, "clock": time.monotonic,
+             "report": report, "paused": False}
     _tls.read_scope = scope
     try:
-        yield
+        yield scope
     finally:
         _tls.read_scope = previous
 

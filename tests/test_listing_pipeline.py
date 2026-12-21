@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import tests  # Initialize the isolated store also with unittest discover -s tests.
-from server import config, pipeline, store
+from server import browser as real_browser, config, pipeline, store
+from server.shared_pacing import SharedPacing
 
 
 class _FastSourceQueue(pipeline.SourceQueue):
@@ -21,6 +22,9 @@ def suite(number, size, monthly, **fields):
 class ListingPipelineTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(pipeline, "SourceQueue", _FastSourceQueue))
+        real_reads = pipeline.SourceReads
+        self.enterContext(patch.object(pipeline, "SourceReads", side_effect=lambda *a, **kw: real_reads(
+            SharedPacing(False), gaps={}, vendor_gaps={}, jitter=0, window_limits={})))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.multiple(
             config, DATA_DIR=root, DB_PATH=root / "app.db",
@@ -31,6 +35,9 @@ class ListingPipelineTests(unittest.TestCase):
         self.enterContext(patch("server.browser.sync_playwright", side_effect=AssertionError("browser")))
         for name in ("browser", "deepseek_client", "smarty", "streetview", "opencorporates"):
             self.enterContext(patch.object(pipeline, name))
+        pipeline.browser.stop_requested.return_value = False
+        pipeline.browser.DETAIL_READ_SECONDS = real_browser.DETAIL_READ_SECONDS
+        pipeline.browser.read_scope.side_effect = real_browser.read_scope
         pipeline.browser.submit.side_effect = lambda fn: Mock(result=Mock(return_value=fn()))
         pipeline.streetview.grab_listing_photos.return_value = []
         pipeline.streetview.download_photo_urls.return_value = []

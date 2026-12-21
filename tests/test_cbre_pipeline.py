@@ -35,6 +35,7 @@ class CbrePipelineTests(unittest.TestCase):
             Queue=backup._OfflineQueue, Empty=queue.Empty, Full=queue.Full,
         )))
         self.enterContext(patch.object(cbre, "browser", pipeline.browser))
+        self.enterContext(patch.object(cbre, "_apply_office_filter"))  # 筛选交互由专项测试覆盖。
         self.enterContext(patch.object(cbre, "_reveal_contacts", return_value=[
             {"name": "Avery Reed", "phone": "205-555-0189", "email": "avery@example.org"},
         ]))
