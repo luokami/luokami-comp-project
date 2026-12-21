@@ -6,10 +6,12 @@
   截图列按本批记录中各类图片的最大数量动态展开：记录里有多少张可用截图
   就导多少张，每张独占一列，不再封顶 4 张，也不会互相重叠。
   房源照片包括来源图、入选街景和旧版留存的未复筛街景。
+  通过记录的待复核街景仅供复核，单列工作表，不作为通过依据。
 """
 import mimetypes
 import re
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Windows 的 mimetypes 默认不认 .webp，openpyxl 保存时会 KeyError: '.webp'
@@ -21,6 +23,7 @@ from openpyxl.comments import Comment
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.hyperlink import Hyperlink
 
 from . import config, proxy_runtime, store
 from . import browser
@@ -108,26 +111,54 @@ def is_street_photo(name: str) -> bool:
         r"r\d+_(?:photo_sv[\w.\-]*|maps_review_-?[\d.]+_-?[\d.]+_\d+_[\w-]+_\d+)\.(?:png|jpe?g|webp)", name, re.I))
 
 
-def _classify_shots(screenshots: list, street_export=None) -> tuple:
+@dataclass
+class _ImageReport:
+    pending: list = field(default_factory=list)
+    excluded: int = 0
+    missing: int = 0
+    foreign: int = 0
+    errors: int = 0
+    duplicates: int = 0
+    unreadable: int = 0
+
+
+def _classify_shots(screenshots: list, street_export=None, *, report=None, record_id=None, archived=()) -> tuple:
     """按记录顺序保留网页中的图片，每个文件只导一次，排除地图错误页。"""
     smarty, photos, oc = [], [], []
+    report = report or _ImageReport()
     seen = set()
     for p in screenshots or []:
         if not p:
             continue
         path = Path(p)
-        if path in seen or not path.is_file():
+        if path in seen:
+            report.duplicates += 1
             continue
         seen.add(path)
         low = path.name.lower()
-        if is_street_photo(low) and isinstance(street_export, dict) and path.name in street_export:
-            if street_export[path.name] is True:
-                photos.append(p)
-        elif "_maps_review_" in low:
+        owner = re.match(r"^r(\d+)_", low)
+        if owner and record_id is not None and int(owner[1]) != record_id and path.name not in archived:
+            report.foreign += 1
             continue
+        chosen = is_street_photo(low) and isinstance(street_export, dict) and path.name in street_export
+        if chosen and street_export[path.name] is not True:
+            report.excluded += 1
+            continue
+        if not path.is_file():
+            report.missing += 1
+            continue
+        if chosen:
+            photos.append(p)
+        elif "_maps_review_" in low:
+            if is_street_photo(low):
+                report.pending.append(p)
+            else:
+                report.errors += 1
         elif _MAP_SHOT.match(low):
             if _STREET_VIEW.fullmatch(low):
                 photos.append(p)
+            else:
+                report.errors += 1
         elif "_photo_sv" in low:
             photos.append(p)
         elif "smarty" in low:
@@ -137,22 +168,38 @@ def _classify_shots(screenshots: list, street_export=None) -> tuple:
         else:
             # photo* 以及任何未归类的可用截图都落到房源照片区，保证全导。
             photos.append(p)
-    return smarty, dedupe_photos(photos, collapse_pans=not street_export), oc
+    # 主表中已入选的街景按像素去掉副本，不能再用同机位或画面相似度合并不同朝向。
+    # 挂牌原图仍择优保留高清版本，两类图片按原记录中的位置交错展示。
+    street = [p for p in photos if is_street_photo(Path(p).name)]
+    if street:
+        keep = set(dedupe_photos(street, exact_only=True))
+        keep.update(dedupe_photos([p for p in photos if p not in street]))
+        unique = [p for p in photos if p in keep]
+    else:
+        unique = dedupe_photos(photos)
+    report.duplicates += len(photos) - len(unique)
+    if report.pending:
+        # 先放主表照片，同一张图不能同时提示“已入选”和“待复核”。
+        distinct = dedupe_photos([*unique, *report.pending], exact_only=True)
+        pending = [p for p in distinct if p not in unique]
+        report.duplicates += len(report.pending) - len(pending)
+        report.pending = pending
+    return smarty, unique, oc
 
 
-def _embed(ws, col_idx: int, row_idx: int, img_path: str):
+def _embed(ws, col_idx: int, row_idx: int, img_path: str) -> bool:
     """把图片内嵌到 (row_idx, col_idx) 单元格，等比缩放到 _IMG_W 宽。
     一张图一个独立列，不再做列内像素偏移，天然不会叠在图/列上。"""
     if not img_path or not Path(img_path).is_file():
-        return
+        ws.cell(row=row_idx, column=col_idx, value="截图文件缺失")
+        return False
     try:
         # openpyxl 对 webp 会转 PNG 数据，但 media 文件仍叫 .webp，
         # 保存时查 mimetypes '.webp' 抛 KeyError（Windows 实测导出 500）。
         # 这里先把 webp 转成真正的 PNG 再内嵌，扩展名和数据一致。
-        src = img_path
+        from PIL import Image as PILImage
         if Path(img_path).suffix.lower() == ".webp":
             from io import BytesIO
-            from PIL import Image as PILImage
             with PILImage.open(img_path) as im:
                 buf = BytesIO()
                 im.convert("RGB").save(buf, format="PNG")
@@ -160,24 +207,35 @@ def _embed(ws, col_idx: int, row_idx: int, img_path: str):
             img = XLImage(buf)
             img._webp_buf = buf  # 持有引用，避免 save 前被回收
         else:
-            img = XLImage(src)
+            # XLImage 默认只读图片头，截断的 JPEG 仍会被写入工作簿。
+            with PILImage.open(img_path) as im:
+                im.load()
+            img = XLImage(img_path)
         ratio = min(_IMG_W / img.width, 96 / max(img.height, 1))
         img.width = int(img.width * ratio)
         img.height = int(img.height * ratio)
         img.anchor = f"{get_column_letter(col_idx)}{row_idx}"
         ws.add_image(img)
+        return True
     except Exception:
         ws.cell(row=row_idx, column=col_idx, value="截图加载失败")
+        return False
 
 
-def _image_layout(records: list) -> tuple:
+def _image_layout(records: list, *, reports=None) -> tuple:
     """按本批记录的最大图片数动态生成图片列。
 
     一类图一个独立列组：smarty照片1..N / 房源照片1..N / 查重截图1..N。
     每张图独占一列，列宽统一 _IMG_COL_W，因此永远不会叠在一起。
     """
-    groups = [_classify_shots(r.get("screenshots"), (r.get("quality") or {}).get("street_export"))
-              for r in records]
+    groups = []
+    for r in records:
+        quality = r.get("quality") or {}
+        report = _ImageReport()
+        groups.append(_classify_shots(r.get("screenshots"), quality.get("street_export"), report=report,
+                                      record_id=r.get("id"), archived=quality.get("archived_shots") or ()))
+        if reports is not None:
+            reports.append(report)
     n_sm = max([len(g[0]) for g in groups] + [1])
     n_ph = max([len(g[1]) for g in groups] + [1])
     n_oc = max([len(g[2]) for g in groups] + [1])
@@ -186,10 +244,10 @@ def _image_layout(records: list) -> tuple:
                + [f"smarty截图{k + 1}" for k in range(n_sm)]
                + [f"房源照片{k + 1}" for k in range(n_ph)]
                + [f"查重截图{k + 1}" for k in range(n_oc)]
-               + COLUMNS[11:])   # 邮箱 / 数据源
+               + COLUMNS[11:] + ["图片说明"])
     widths = (_BASE_WIDTHS
               + [_IMG_COL_W] * (n_sm + n_ph + n_oc)
-              + _TAIL_WIDTHS)
+              + _TAIL_WIDTHS + [44])
 
     sm_start = 9
     ph_start = sm_start + n_sm
@@ -367,6 +425,26 @@ def start_photo_backfill_async(records: list) -> bool:
     return True
 
 
+def _image_note(record, report, counts, pending):
+    sm, ph, oc = counts
+    lines = [f"主表 {sm + ph + oc} 张，其中房源照片 {ph} 张"]
+    if pending:
+        lines.append(f"另有 {pending} 张街景未入选，见「待复核街景」")
+    elif report.pending and record.get("conclusion") != "通过":
+        lines.append(f"未入选街景 {len(report.pending)} 张，未导出")
+    if not sm:
+        lines.append("无可导出的 Smarty 截图")
+    if not oc:
+        lines.append(("查重使用同址缓存，" if "同址缓存" in (record.get("step4") or "") else "")
+                     + "本条无可导出的查重截图")
+    for count, reason in ((report.excluded, "人工排除"), (report.foreign, "非本记录，已排除"),
+                          (report.missing, "文件缺失"), (report.unreadable, "图片加载失败"),
+                          (report.errors, "无效地图截图"), (report.duplicates, "重复图已合并")):
+        if count:
+            lines.append(f"{reason} {count} 张")
+    return "\n".join(lines)
+
+
 def export_records(records: list, sheet_name: str = "核查通过记录",
                    out_path: str = "") -> str:
     """records：store.list_records() 过滤后的列表（顺序按导出先后）。返回 xlsx 路径。
@@ -394,8 +472,9 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
             print(f"[导出兜底] {len(still)} 条缺照片，本次导出先用现有图；"
                   f"后台补图{'已启动' if started else '进行中'}，下次导出自动带上。")
 
+    reports = []
     (groups, headers, widths, sm_start, ph_start,
-     oc_start, email_col, source_col) = _image_layout(records)
+     oc_start, email_col, source_col) = _image_layout(records, reports=reports)
     wb = Workbook()
     ws = wb.active
     ws.title = (sheet_name or "核查记录")[:31]  # Excel sheet 名上限 31 字符
@@ -415,6 +494,18 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
         cell.border = thin
         ws.column_dimensions[get_column_letter(c)].width = width
     ws.row_dimensions[1].height = 22
+    review = None
+    if any(r.get("conclusion") == "通过" and report.pending for r, report in zip(records, reports)):
+        review = wb.create_sheet("待复核街景")
+        review.freeze_panes = "A2"
+        for col, (title, width) in enumerate((("主表序号", 12), ("记录 ID", 12), ("地址", 45),
+                                               ("候选序号", 12), ("未入选街景，不能作为通过依据", 36)), 1):
+            cell = review.cell(1, col, title)
+            cell.font = header_font
+            cell.fill = PatternFill("solid", fgColor="92400E")
+            cell.alignment = center
+            review.column_dimensions[get_column_letter(col)].width = width
+        review.row_dimensions[1].height = 24
 
     for i, (r, (smarty, photos, oc)) in enumerate(zip(records, groups), 1):
         row = i + 1
@@ -440,10 +531,13 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
             cell.alignment = left if c in (3, 8, email_col) else center
 
         # 每张图独占一列：有多少张导多少张，锚点天然不重叠。
-        for k, p in enumerate(smarty):
-            _embed(ws, sm_start + k, row, p)
+        report = reports[i - 1]
+        n_sm = sum(_embed(ws, sm_start + k, row, p) for k, p in enumerate(smarty))
+        n_ph = 0
         for k, p in enumerate(photos):
-            _embed(ws, ph_start + k, row, p)
+            if not _embed(ws, ph_start + k, row, p):
+                continue
+            n_ph += 1
             name = Path(p).name.lower()
             choices = (r.get("quality") or {}).get("street_export") or {}
             if Path(p).name in choices and is_street_photo(name):
@@ -451,11 +545,31 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
             elif _STREET_VIEW.fullmatch(name) or ("_photo_sv" in name and "_photo_sv_ok_" not in name):
                 ws.cell(row=row, column=ph_start + k).comment = Comment(
                     "旧版街景，未按新版规则复筛目标建筑，请核对。", "核查系统")
+        n_oc = sum(_embed(ws, oc_start + k, row, p) for k, p in enumerate(oc))
+        report.unreadable = len(smarty) + len(photos) + len(oc) - n_sm - n_ph - n_oc
+        pending = 0
+        if review is not None and r.get("conclusion") == "通过" and report.pending:
+            start = review.max_row + 1
+            for index, path in enumerate(report.pending, 1):
+                line = start + index - 1
+                for col, value in enumerate((i, r.get("id"), r.get("address", ""), index), 1):
+                    cell = review.cell(line, col, value)
+                    cell.alignment = left if col == 3 else center
+                    cell.border = thin
+                review.row_dimensions[line].height = _ROW_H * 0.75
+                pending += _embed(review, 5, line, path)
+            report.unreadable += len(report.pending) - pending
         if not photos:
-            ws.cell(row=row, column=ph_start, value="无房源照片")
-        for k, p in enumerate(oc):
-            _embed(ws, oc_start + k, row, p)
-        ws.row_dimensions[row].height = _ROW_H * 0.75
+            label = f"无入选图，另有 {pending} 张待复核" if pending else "无房源照片"
+            ws.cell(row, ph_start, label).alignment = left
+        note = _image_note(r, report, (n_sm, n_ph, n_oc), pending)
+        cell = ws.cell(row, source_col + 1, note)
+        cell.border = thin
+        cell.alignment = left
+        if pending:
+            cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"'{review.title}'!A{start}")
+            cell.font = Font(name="Arial", size=11, color="1D4ED8", underline="single")
+        ws.row_dimensions[row].height = max(_ROW_H * 0.75, 17 * len(note.splitlines()))
 
     if not out_path:
         out_dir = config.DATA_DIR / "exports"

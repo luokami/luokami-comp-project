@@ -111,11 +111,28 @@ def _same_panorama(a, b):
                 and abs((int(one[2]) - int(two[2]) + 180) % 360 - 180) <= 36)
 
 
-def dedupe_photos(paths: list, *, collapse_pans=False) -> list:
+def dedupe_photos(paths: list, *, collapse_pans=False, exact_only=False) -> list:
     """各组占据首次出现的位置，同组只留清晰度最高的一张，读图失败交给上层处理。"""
     unique = list(dict.fromkeys(paths))
     if len(unique) < 2:
         return unique
+    if exact_only:
+        # 已逐张认可的街景不能再按相似构图或同机位合并，只删除相同像素副本。
+        seen, result = set(), []
+        for path in unique:
+            try:
+                with Image.open(path) as source:
+                    image = ImageOps.exif_transpose(source).convert("RGB")
+                digest = hashlib.sha256(str(image.size).encode())
+                digest.update(image.tobytes())
+                key = digest.digest()
+            except (OSError, ValueError, TypeError, SyntaxError, Image.DecompressionBombError, KeyError, IndexError):
+                result.append(path)
+                continue
+            if key not in seen:
+                seen.add(key)
+                result.append(path)
+        return result
     result = []
     groups = {}
     for path in unique:

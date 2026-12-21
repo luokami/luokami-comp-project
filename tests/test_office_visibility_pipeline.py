@@ -21,7 +21,7 @@ class OfficeVisibilityPipelineTests(unittest.TestCase):
         pipeline.deepseek_client.check_office_photos.return_value = {"conclusion": "office"}
         pipeline.streetview.check_street_view.side_effect = streetview.check_street_view
         self.enterContext(patch.object(streetview, "read_with_recovery", return_value=["view.jpg"]))
-        self.enterContext(patch.object(streetview, "dedupe_photos", side_effect=lambda paths: paths))
+        self.enterContext(patch.object(streetview, "dedupe_photos", side_effect=lambda paths, **kwargs: paths))
         self.enterContext(patch.object(streetview, "_select_views", return_value=(["view.jpg"], [])))
         self.vision = self.enterContext(patch.object(
             streetview.deepseek_client, "compare_images", side_effect=lambda *a, **kw: limited_comparison()))

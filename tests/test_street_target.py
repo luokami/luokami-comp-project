@@ -123,3 +123,54 @@ class StreetTargetTests(unittest.TestCase):
         self.assertEqual(sv._capture_street_views(self.page, "address", "r10"), [])
         self.assertEqual(self.goto.call_count, 1)
         self.shot.assert_not_called()
+
+    def test_limited_search_can_still_use_a_verified_nearby_panorama(self):
+        self.page.url = "/maps/search/?query=address"
+        self.page.evaluate.return_value = "You're seeing a limited view of Google Maps. See more"
+        self.page.wait_for_url.side_effect = sv.PlaywrightTimeout("no automatic place")
+        with patch.object(sv, "_geocode", return_value=(35.0002, -118)), \
+                patch.object(sv, "_view_near", return_value=(35, -118, 180, "valid")):
+            result = sv._open_address_view(self.page, "address")
+        self.assertEqual(result, (35, -118, 0, "valid", (35.0002, -118)))
+
+    def test_failed_limited_search_reports_access_issue_after_fallback(self):
+        self.page.url = "/maps/search/?query=address"
+        self.page.evaluate.return_value = "You’re seeing a limited view of Google Maps. See more"
+        self.page.wait_for_url.side_effect = sv.PlaywrightTimeout("no automatic place")
+        with patch.object(sv, "_geocode", return_value=(35.0002, -118)), \
+                patch.object(sv, "_view_near", return_value=None) as nearby:
+            with self.assertRaises(sv.GoogleMapsLimitedError):
+                sv._open_address_view(self.page, "address")
+        nearby.assert_called_once_with(self.page, (35.0002, -118))
+
+    def test_limited_capture_stops_without_a_second_page(self):
+        from server.pipeline import _street_unavailable
+        with patch.object(sv, "new_page"), patch.object(sv, "safe_close") as close, \
+                patch.object(sv, "_capture_street_views", side_effect=sv.GoogleMapsLimitedError("受限视图")) as take:
+            result = sv._read_maps("address", "r1084", ["original.jpg"])
+        self.assertEqual(take.call_count, 1)
+        self.assertEqual(close.call_count, 1)
+        self.assertTrue(_street_unavailable(result))
+        self.assertIn("访问失败", result["message"])
+        self.assertEqual(result["photos"], ["original.jpg"])
+
+    def test_late_limited_notice_is_remembered_before_coordinate_navigation(self):
+        self.page.url = "/maps/search/?query=address"
+        self.page.evaluate.side_effect = ["Search results", "You're seeing a limited view of Google Maps"]
+        self.page.wait_for_url.side_effect = sv.PlaywrightTimeout("late details")
+        with patch.object(sv, "_geocode", return_value=(35.0002, -118)), \
+                patch.object(sv, "_open_search_place", return_value=None), \
+                patch.object(sv, "_view_near", return_value=None):
+            with self.assertRaises(sv.GoogleMapsLimitedError):
+                sv._open_address_view(self.page, "address")
+
+    def test_address_evidence_reports_limited_view_and_closes_page(self):
+        from server import browser
+        with patch.object(browser, "new_page_in", return_value=self.page), \
+                patch.object(sv, "safe_close") as close, \
+                patch.object(sv, "_capture_street_views", side_effect=sv.GoogleMapsLimitedError("受限视图")):
+            result = sv.capture_address_main("address")
+        self.assertEqual(result["status"], "suspect")
+        self.assertIn("访问失败", result["message"])
+        self.assertEqual(result["screenshot"], "")
+        close.assert_called_once_with(self.page)

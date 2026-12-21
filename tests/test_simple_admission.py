@@ -59,7 +59,7 @@ class AddressViewFallbackTests(unittest.TestCase):
                 kw["details"].update(visible_number=number, business={})
                 return [1]
             with patch.object(sv, "read_with_recovery", return_value=["street.png"]), \
-                 patch.object(sv, "dedupe_photos", side_effect=lambda x: x), \
+                 patch.object(sv, "dedupe_photos", side_effect=lambda x, **kwargs: x), \
                  patch.object(sv.deepseek_client, "pick_best_streetviews", side_effect=pick), \
                  patch.object(sv, "_select_views", return_value=(["street.png"], [])), \
                  patch.object(sv.business_check, "assess", return_value={"status":"pass","reason":"未见铺面"}):

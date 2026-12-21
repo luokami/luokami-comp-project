@@ -228,9 +228,10 @@ class BusinessTests(unittest.TestCase):
             dict(view=2, scene="facade", source=[1], feature="首层可见临街咖啡店门面和营业牌")])
         self.enterContext(patch.object(streetview, "read_with_recovery", return_value=views))
         self.enterContext(patch.object(streetview.deepseek_client, "compare_images", return_value=result))
-        # 采集时两张都清晰，展示时仅保留一个近似角度，走真实重命名和编号重建。
-        self.enterContext(patch.object(streetview, "dedupe_photos",
-            side_effect=lambda shots, collapse_pans=False: shots[:1] if collapse_pans else shots))
+        # 即使展示最终只保存一个角度，也不能丢掉另一个已匹配视角的经营冲突。
+        original_select = streetview._select_views
+        self.enterContext(patch.object(streetview, "_select_views",
+            side_effect=lambda shots, indices: original_select(shots, indices[:1])))
         got = streetview.check_street_view(ADDRESS, photos=["original"], check_business=True,
                                           office_verified=True)
         self.assertEqual(got["detail"]["valid_views"], [1])
@@ -327,7 +328,7 @@ class BusinessTests(unittest.TestCase):
 
     def test_streetview_gate_including_missing_original(self):
         self.enterContext(patch.object(streetview, "read_with_recovery", return_value=["view"]))
-        self.enterContext(patch.object(streetview, "dedupe_photos", side_effect=lambda paths: paths))
+        self.enterContext(patch.object(streetview, "dedupe_photos", side_effect=lambda paths, **kwargs: paths))
         self.enterContext(patch.object(streetview, "_select_views", return_value=(["view"], [])))
         vision = self.enterContext(patch.object(streetview.deepseek_client, "compare_images"))
         for result, expected in [(comparison(), "pass"),
