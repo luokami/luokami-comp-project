@@ -228,6 +228,9 @@ def _stream_profile(url, *, timeout=5):
     deadline = time.monotonic() + max(8, timeout + 3)
     with httpx.stream("GET", url, follow_redirects=False, timeout=timeout, headers={"Accept-Encoding": "identity"},
                       proxy=proxy_runtime.url() or None, trust_env=False) as r:
+        # 匿名主页要求登录只影响该页，不能停掉公开挂牌。站点限流交给调度器。
+        if r.status_code in (403, 429):
+            r.raise_for_status()
         if r.status_code != 200 or "text/html" not in r.headers.get("content-type", "").lower():
             return ""
         if r.headers.get("content-encoding", "identity").lower() != "identity":
@@ -268,5 +271,9 @@ def lookup_profile(cand):
                   "phone": person.get("telephone"), "email": person.get("email")}
         sanitize_contact(result)
         return result if result["phone"] or result["email"] else {}
+    except httpx.HTTPStatusError as exc:
+        response = exc.response
+        return {"blocked": True, "http_status": response.status_code,
+                "retry_after": response.headers.get("retry-after"), "status": "fail"}
     except (httpx.HTTPError, OSError, ValueError, TypeError):
         return {}

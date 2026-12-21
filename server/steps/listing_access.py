@@ -1,9 +1,41 @@
 """各房源站的导航结果与页面内容分开判断。"""
 import re
 import time
+from copy import deepcopy
 from urllib.parse import urlsplit
 
 from .. import browser
+
+
+def manual_details(urls, fetch, *, client, screenshot=False, detail_loaded=False, accept=None):
+    """手动链接逐条走同一详情读取路径。已读到的部分也保留，遇拒绝立即停止。"""
+    candidates, shot = [], ""
+    for url in urls or ():
+        url = (url or "").strip()
+        if not url:
+            continue
+        if client.stop_requested():
+            return {"status": "warn", "cancelled": True, "candidates": candidates,
+                    "message": "已停止读取手动链接", "screenshot": shot}
+        info = (fetch(url, screenshot=not shot) if screenshot else fetch(url)) or {}
+        if (info.get("blocked") or info.get("auth_required") or info.get("requires_verification")
+                or info.get("http_status") in (401, 403, 429)):
+            return {**info, "status": "fail", "blocked": True, "candidates": candidates,
+                    "message": info.get("message") or "手动链接访问受限，停止本来源后续读取",
+                    "screenshot": info.get("screenshot") or shot}
+        if (not info.get("address") or info.get("status") == "fail" or info.get("unverified_address")
+                or info.get("gone") or info.get("not_found") or (accept and not accept(info))):
+            continue
+        shot = shot or info.get("screenshot", "")
+        card = dict(info, listing_url=url)
+        if detail_loaded:
+            card["detail_loaded"] = True
+        else:
+            # 严格核价的站仍需按原规则合并报价、检查套间和地址，但不必再打开网页。
+            card["_preloaded_detail"] = deepcopy(info)
+        candidates.append(card)
+    return {"status": "pass" if candidates else "warn", "candidates": candidates, "screenshot": shot,
+            "message": f"手动链接解析出 {len(candidates)} 个候选房源"}
 
 
 def failure(message, **fields):

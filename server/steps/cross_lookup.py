@@ -248,9 +248,10 @@ def _matches_listing(address, suite_name, other):
 
 def _via_crexi(address: str, suite_name: str = "", *, source_read=None) -> dict:
     """Crexi 按地址查同楼盘 → 详情页（登录态下电话可见）。"""
-    def read(operation):
-        return source_read("crexi", operation) if source_read is not None else operation()
-    hit = read(lambda: crexi.lookup_suites_by_address(address)) or {}
+    from ..source_reads import detail_key
+    def read(operation, key):
+        return source_read("crexi", operation, cache_key=key) if source_read is not None else operation()
+    hit = read(lambda: crexi.lookup_suites_by_address(address), ("address", address.strip())) or {}
     if not hit or hit.get("blocked") or hit.get("gone") or hit.get("status") == "fail":
         return {}
     # Crexi 的搜索接口已核对楼栋。传入完整地址或任何套间时仍要求原始地址证据。
@@ -262,7 +263,7 @@ def _via_crexi(address: str, suite_name: str = "", *, source_read=None) -> dict:
     merge_contact(result, hit or {})
     if url and not (result.get("phone") and result.get("email")):
         try:
-            info = read(lambda: crexi.fetch_broker_info(url))
+            info = read(lambda: crexi.fetch_broker_info(url), detail_key(url))
         except Exception:
             info = {}  # 详情页不可用时保留接口已确认的字段
         if (info and not info.get("gone") and not info.get("blocked") and info.get("status") != "fail"

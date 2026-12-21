@@ -554,22 +554,10 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             "total_pages": total_pages, "page_ok": True}
 
 
-def candidates_from_urls(urls: list) -> dict:
+def candidates_from_urls(urls: list, *, fetch_detail=None) -> dict:
     """手动房源链接兜底：逐条打开详情页解析候选。"""
-    candidates = []
-    shot = ""
-    for u in urls:
-        if browser.stop_requested():
-            break
-        info = fetch_broker_info(u.strip(), screenshot=not shot)
-        if info.get("blocked"):
-            return {**info, "candidates": candidates}
-        if info.get("address") and not info.get("unverified_address") and not info.get("status") == "fail":
-            shot = shot or info.get("screenshot", "")
-            candidates.append(dict(info, listing_url=u.strip(), detail_loaded=True))
-    return {"status": "pass" if candidates else "warn",
-            "message": f"手动链接解析出 {len(candidates)} 个候选房源",
-            "candidates": candidates, "screenshot": shot or ""}
+    return listing_access.manual_details(urls, fetch_detail or fetch_broker_info, client=browser,
+                                         screenshot=True, detail_loaded=True)
 
 
 _SPACES_JS = r"""

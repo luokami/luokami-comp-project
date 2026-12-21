@@ -66,13 +66,21 @@ def _failure(info):
 
 
 class SourceRecovery:
-    def __init__(self, clock=time.monotonic, wall_clock=time.time, delays=(60, 180), max_delay=900):
+    def __init__(self, clock=time.monotonic, wall_clock=time.time, delays=(60, 180), max_delay=900,
+                 *, scheduler=None):
+        self._scheduler = scheduler
         self._clock = clock
         self._wall_clock = wall_clock
         self._delays = tuple(delays)
         self._max_delay = max_delay
         self._lock = Lock()
         self._states = {}
+
+    def scheduled(self, source, operation, cancelled, *, cache_key=None, optional=False, **callbacks):
+        if self._scheduler is None:
+            return self.read(source, operation, cancelled, **callbacks)
+        return self._scheduler.read(self, source, operation, cancelled, cache_key=cache_key,
+                                    optional=optional, **callbacks)
 
     def _waiting(self, state):
         if state.exhausted or not state.pause:
@@ -127,7 +135,7 @@ class SourceRecovery:
             self._schedule(source, state, max(earliest, state.pause.resume_at) if probe else earliest)
 
     def read(self, source, operation, cancelled=lambda: False, on_cooling=lambda pause: None,
-             on_recovered=lambda: None):
+             on_recovered=lambda: None, *, stop_on_block=False):
         """yield 冷却信号，恢复后重做本读者的操作。整个任务内不重置已用次数。"""
         notified = 0
         while not cancelled():
@@ -166,7 +174,8 @@ class SourceRecovery:
                     state.probing = False
                 if retry and not state.exhausted:
                     self._deny(source, state, info, probe)
-                elif not state.exhausted and (_manual(info) or (state.pause and info.get("blocked"))):
+                elif not state.exhausted and (_manual(info) or
+                                              ((state.pause or stop_on_block) and info.get("blocked"))):
                     state.denied = info.copy()
                     state.exhausted = True
                 elif probe and not state.exhausted:

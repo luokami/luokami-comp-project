@@ -209,7 +209,7 @@ class ListingPipelineTests(unittest.TestCase):
             "spaces": [suite(202, 1500, 1800)],
         }
         row = self.run_listing("commercialcafe", {}, undisclosed=True)
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertFalse(row["price"])
         self.assertEqual(store.count_known(), 0)
         self.lookup_suites.assert_not_called()
@@ -220,7 +220,7 @@ class ListingPipelineTests(unittest.TestCase):
         row = self.run_listing("crexi", {
             "spaces": [suite(101, 800, None, rate=rate, suspected_total=2950)],
         }, price=rate, area="800")
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertFalse(row["price"])
         self.assertFalse(row["step2"])
         self.assertEqual(store.count_known(), 0)
@@ -248,7 +248,7 @@ class ListingPipelineTests(unittest.TestCase):
             {"status": "pass", "message": "Verified", "standard_address": other},
         ]
         row = self.run_listing("crexi", {}, spaces=[suite(101, 800, 1250)])
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertTrue(row["step2"].startswith("warn"))
         self.assertNotIn("202", row["address"])
         self.assertEqual(store.list_known(), [])
@@ -266,7 +266,7 @@ class ListingPipelineTests(unittest.TestCase):
              "standard_address": "123 Example St STE 202, Birmingham, AL 35203"},
         ]
         row = self.run_listing("crexi", {}, spaces=[suite(101, 800, 1250)])
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertTrue(row["step2"].startswith("warn"))
         self.assertNotIn("202", row["address"])
         self.assertEqual(store.list_known(), [])

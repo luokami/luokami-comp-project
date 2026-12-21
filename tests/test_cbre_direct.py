@@ -118,6 +118,21 @@ class CbreDirect(unittest.TestCase):
                                                             "Industrial For Sale/Lease - Available December 2026")})
         self.assertEqual((info["use_type"], info["available_date"]), ("Industrial", "December 2026"))
 
+    def test_query_denial_stops_refresh_but_ignores_unrelated_resources(self):
+        query = {}
+        response = Mock(status=429, url="https://www.cbre.com/fonts/font.woff",
+                        headers={"Retry-After": "80"})
+        cbre._observe_query(response, query)
+        self.assertEqual(query, {})
+        response.url = "https://www.cbre.com/listings-api/propertylistings/query?x=1"
+        cbre._observe_query(response, query)
+        page = Mock()
+        with self.assertRaises(cbre._PageError):
+            cbre._open(page, URL, "ready", query=query)
+        self.assertEqual(query["error"]["retry_after"], "80")
+        page.reload.assert_not_called()
+        page.goto.assert_not_called()
+
     def test_list_skeleton_waits_for_stable_local_cards(self):
         page = Mock()
         card = {"text": "Office For Lease\n10201 S 51st St\nPhoenix, AZ 85044", "url": URL}

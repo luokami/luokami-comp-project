@@ -805,16 +805,9 @@ def fetch_broker_info(listing_url: str, *, parse_detail=None) -> dict:
     return info
 
 
-def candidates_from_urls(urls: list, *, fetch=None) -> dict:
-    out = []
-    for u in urls or []:
-        u = (u or "").strip()
-        if not u:
-            continue
-        info = (fetch or fetch_broker_info)(u)
-        if not info.get("address"):
-            continue
-        disclosed = info.get("price") or any(s.get("monthly") for s in info.get("spaces", []))
-        out.append({**info, "undisclosed": not disclosed, "listing_url": u})
-    return {"status": "pass" if out else "warn",
-            "message": f"手动链接解析出 {len(out)} 个候选", "candidates": out, "screenshot": ""}
+def candidates_from_urls(urls: list, *, fetch=None, fetch_detail=None) -> dict:
+    result = listing_access.manual_details(urls, fetch_detail or fetch or fetch_broker_info, client=browser)
+    for info in result["candidates"]:
+        disclosed = info.get("price") or any(s.get("monthly") for s in info.get("spaces") or [])
+        info["undisclosed"] = not disclosed
+    return result

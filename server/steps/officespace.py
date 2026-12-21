@@ -733,25 +733,24 @@ def fetch_broker_info(listing_url: str) -> dict:
     return info
 
 
-def candidates_from_urls(urls: list) -> dict:
-    out, problems = [], []
-    for u in urls or []:
-        u = (u or "").strip()
-        if not u:
-            continue
-        info = fetch_broker_info(u)
-        if not info.get("address") or not (info.get("price") or info.get("spaces")):
-            problems.append(u)
-            continue
-        out.append({**info, "listing_url": u,
-                    "undisclosed": not (info.get("price") or any(
-                        s.get("monthly") for s in info.get("spaces", [])))})
+def candidates_from_urls(urls: list, *, fetch_detail=None) -> dict:
+    links = [u for u in urls or () if u and u.strip()]
+    result = listing_access.manual_details(
+        links, fetch_detail or fetch_broker_info, client=browser,
+        accept=lambda d: d.get("price") or d.get("spaces"))
+    out = result["candidates"]
+    for info in out:
+        info["undisclosed"] = not (info.get("price") or any(
+            s.get("monthly") for s in info.get("spaces") or []))
+    if result.get("blocked") or result.get("cancelled"):
+        return result
+    problems = len(links) - len(out)
     if not out:
         return {"status": "fail", "screenshot": "",
-                "message": f"OfficeSpace 链接未解析出地址/价格（{len(problems)} 条），"
+                "message": f"OfficeSpace 链接未解析出地址/价格（{problems} 条），"
                            f"请确认是 officespace.com/<州>/<城市>/<id> 详情页链接",
                 "candidates": []}
     msg = f"手动链接解析出 {len(out)} 个 OfficeSpace 候选"
     if problems:
-        msg += f"（{len(problems)} 条未解析出地址或价格，已跳过）"
+        msg += f"（{problems} 条未解析出地址或价格，已跳过）"
     return {"status": "pass", "message": msg, "candidates": out, "screenshot": ""}

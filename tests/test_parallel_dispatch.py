@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from contextlib import contextmanager
 
 import tests
 from tests import test_listing_pipeline as fixtures
@@ -73,21 +74,30 @@ class ParallelDispatchTests(unittest.TestCase):
             checks.append(slow_started.wait(5))
             return _page("crexi", *range(101, 107))
 
-        def detail(url):
+        # 六名工人可同时核对名单，即使同一网站的网络读取必须排队。
+        sanitize = pipeline.cross_lookup.sanitize_contact
+
+        def check_card(card):
+            thread = threading.current_thread()
+            if not getattr(runner._wid_tls, "wid", None):
+                return sanitize(card)
             with lock:
-                active.add(threading.current_thread())
+                if thread in active:
+                    return sanitize(card)
+                active.add(thread)
                 if len(active) == 6:
                     snapshots.append(runner.dispatch_status())
                     all_busy.set()
             checks.append(all_busy.wait(5))
-            return {"gone": True}
+            return sanitize(card)
 
         with patch.object(cbre, "search_candidates", side_effect=slow), \
                 patch.object(crexi, "search_candidates", side_effect=fast), \
-                patch.object(crexi, "fetch_broker_info", side_effect=detail) as fetch:
+                patch.object(pipeline.cross_lookup, "sanitize_contact", side_effect=check_card), \
+                patch.object(crexi, "fetch_broker_info", return_value={"gone": True}) as fetch:
             runner.run()
         self.check_finished(runner)
-        self.assertEqual(checks, [True] * 8, "One source stalled the other or detail workers ran serially")
+        self.assertEqual(checks, [True] * 8, "A slow source stalled the six workers")
         self.assertEqual(fetch.call_count, 6)
         self.assertEqual(runner.processed, 6)
         self.assertEqual(len(store.list_records()), 6)
@@ -231,9 +241,12 @@ class ParallelDispatchTests(unittest.TestCase):
             if threading.current_thread().name == "producer":
                 drained_sources.set()
 
-        def detail(url):
+        original_updates = store.automatic_record_updates
+
+        @contextmanager
+        def hold_processing():
             with lock:
-                entered.add(url)
+                entered.add(threading.current_thread())
                 last = len(entered) == 6
             if last:
                 # The producer has queued all 40 and finished reading the source.
@@ -242,15 +255,17 @@ class ParallelDispatchTests(unittest.TestCase):
                     snapshots.append(runner.dispatch_status())
                 runner.stopped = True
                 release.set()
-            if not release.wait(7):
+            if not release.wait(15):
                 runner.stopped = True
                 release.set()
-            return {"gone": True}
+            with original_updates():
+                yield
 
         pipeline.browser.close_current.side_effect = closed
         with patch.object(crexi, "search_candidates", return_value=_page("crexi", *range(101, 141))), \
                 patch.object(cbre, "search_candidates", return_value=_result("warn", "empty", empty=True)), \
-                patch.object(crexi, "fetch_broker_info", side_effect=detail) as fetch:
+                patch.object(store, "automatic_record_updates", hold_processing), \
+                patch.object(crexi, "fetch_broker_info", return_value={"gone": True}) as fetch:
             runner.run()
         self.check_finished(runner)
         snapshot, = snapshots

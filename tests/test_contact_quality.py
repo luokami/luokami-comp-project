@@ -88,6 +88,18 @@ class ContactTests(unittest.TestCase):
 
 
 class ProfileTests(unittest.TestCase):
+    def test_private_profile_does_not_block_public_listings_but_rate_limit_propagates(self):
+        with patch.object(cq.httpx, "stream") as request:
+            response = request.return_value.__enter__.return_value
+            response.status_code = 401
+            self.assertEqual(cross.lookup_profile(CARD), {})
+            response.status_code = 429
+            real = cq.httpx.Response(429, request=cq.httpx.Request("GET", PROFILE),
+                                     headers={"Retry-After": "74"})
+            response.raise_for_status.side_effect = real.raise_for_status
+            result = cross.lookup_profile(CARD)
+            self.assertEqual((result["http_status"], result["retry_after"]), (429, "74"))
+
     def test_accept_unique_named_profile_on_same_listing(self):
         page = Mock(url=LISTING)
         page.evaluate.return_value = [["Sam Reed", PROFILE + "-other"], ["Avery Reed", PROFILE + "?token=dummy"]]

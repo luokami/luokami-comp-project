@@ -16,9 +16,10 @@ from . import browser, campus, config, deepseek_client, email_enrich, proxy_runt
 from .addrutil import CITY_STATE_ZIP, clean_address, listing_parts, matches_location, same_building, unit_key
 from .candidate_dispatch import parallel_batches, serial_batches
 from .source_recovery import SourceRecovery
+from .source_reads import SourceReads, detail_key
 from .source_queue import SourceQueue
 from .source_progress import SourceProgress, detail_issue
-from .browser import read_with_recovery, cooperative_lock, ReadDeadlineExceeded
+from .browser import read_with_recovery, ReadDeadlineExceeded
 from .listing_quality import Evidence, Observations, space_unit, standard_matches
 from .lease_policy import office_use
 from .quote_review import quote_review_reason
@@ -230,6 +231,8 @@ def _loopnet_detail_needed(card, price_state):
 def _detail_needed(cand, source, feed, price_state):
     if cand.get("detail_loaded"):
         return False
+    if "_preloaded_detail" in cand:
+        return True
     if source == "loopnet":
         return _loopnet_detail_needed(cand, price_state)
     has_api_price = any(_valid_monthly(s.get("monthly")) for s in cand.get("spaces") or [])
@@ -352,7 +355,7 @@ def _detail_addr_better(cur: str, det: str) -> bool:
     return bool(m1 and m2 and m1.group(0) == m2.group(0))
 
 
-def _manual_candidates(urls: list, source: str = "loopnet") -> dict:
+def _manual_candidates(urls: list, source: str = "loopnet", *, fetch_detail=None) -> dict:
     """手动链接：只解析与当前步骤1 数据源同站的链接。
 
     各数据源互不替代——选了 Crexi 就只认 crexi.com 的链接，贴了别家链接
@@ -366,11 +369,13 @@ def _manual_candidates(urls: list, source: str = "loopnet") -> dict:
                 "message": f"当前步骤1 数据源是 {label}，但手动链接里没有 {expect} 的链接；"
                            f"两条线不互相替代，请改贴 {label} 详情页链接，"
                            f"或把数据源切换为另一家后重跑"}
-    r = mod.candidates_from_urls(ok)
+    unique = list(dict.fromkeys(u.strip() for u in ok))
+    r = mod.candidates_from_urls(unique, **({"fetch_detail": fetch_detail} if fetch_detail else {}))
     msg = r.get("message") or ""
     if skipped:
         msg += f"（已忽略 {len(skipped)} 条非 {label} 链接）"
-    return {"status": "pass" if r.get("candidates") else "warn",
+    return {**r, "status": "fail" if r.get("status") == "fail" or r.get("blocked") else
+            ("pass" if r.get("candidates") else "warn"),
             "message": msg or "手动链接未解析出候选",
             "candidates": r.get("candidates") or [],
             "screenshot": r.get("screenshot") or ""}
@@ -387,9 +392,8 @@ class TaskRunner:
         self.done = False
         self.stopped = False
         self._broker_cache = broker_directory.BrokerCache()
-        self._loopnet_detail_lock = threading.Lock()
         self._loopnet_denied = False
-        self._source_recovery = SourceRecovery()
+        self._source_recovery = SourceRecovery(scheduler=SourceReads())
         self.current_record = 0  # 正在核查的记录 id（中止时用它兜底改判）
         self.current_step = ""  # 正在执行的步骤名（终止进度提示用）
         self._stop_at = 0.0
@@ -527,14 +531,16 @@ class TaskRunner:
         self.source_progress.source_recovered(key)
         self.emit(f"{feed_of(key)[1]} 已恢复，继续读取")
 
-    def _source_detail(self, key, url):
+    def _source_detail(self, key, url, *, defer_busy=False, on_start=None, **kwargs):
         def attempt():
+            if on_start is not None:
+                on_start()
             with browser.read_scope(lambda phase: self.emit(f"详情补抓：{phase}")):
                 if key != "loopnet":
-                    return read_with_recovery(lambda: feed_of(key)[0].fetch_broker_info(url))
+                    return read_with_recovery(lambda: feed_of(key)[0].fetch_broker_info(url, **kwargs))
                 if self._loopnet_denied or self.stopped:
                     return {"blocked": True}
-                result = read_with_recovery(lambda: loopnet.fetch_broker_info(url))
+                result = read_with_recovery(lambda: loopnet.fetch_broker_info(url, **kwargs))
                 if result.get("blocked") and (result.get("http_status") not in (403, 429)
                                               or result.get("requires_verification")
                                               or result.get("auth_required")):
@@ -542,39 +548,36 @@ class TaskRunner:
                     self.emit("LoopNet 需要验证，停止自动打开后续详情页", "warn")
                 return result
 
-        reader = self._source_recovery.read(
-            key, attempt, lambda: self.stopped,
+        reader = self._source_recovery.scheduled(
+            key, attempt, lambda: self.stopped, cache_key=detail_key(url),
             on_cooling=lambda pause: self._cooling(key, "详情", pause),
             on_recovered=lambda: self._source_restored(key))
+        return self._finish_read(reader, defer_busy=defer_busy)
+
+    def _finish_read(self, reader, *, defer_busy=False):
         with closing(reader):
-            if not self.stopped:
+            while not self.stopped:
                 try:
-                    if key == "loopnet":
-                        # 拿锁后才检查共享冷却；排队者不能在首个403后继续撞站。
-                        with cooperative_lock(self._loopnet_detail_lock, "等待LoopNet详情请求队列", lambda: self.stopped):
-                            pause = next(reader)
-                    else:
-                        pause = next(reader)
+                    pause = next(reader)
                 except StopIteration as done:
                     return done.value if done.value is not None else {"blocked": True}
-                # 不占工人等待；主详情候选退回队列，可选补证直接保留缺字段。
-                return {"status": "fail", "blocked": True, "cooldown_pending": True,
-                        "message": pause.reason}
+                if defer_busy or pause.attempt or pause.reason == "共享冷却":
+                    return {"status": "fail", "blocked": True, "cooldown_pending": True,
+                            "read_after": pause.resume_at if not pause.attempt else 0, "message": pause.reason}
+                # 已经建档的补充读取不能重跑价格、地址或付费步骤，仅等待当前站点空闲。
+                wait = min(0.2, max(0, pause.resume_at - time.monotonic()))
+                with browser.read_wait("同站请求排队", wait, announce=False):
+                    time.sleep(wait)
         return {"status": "fail", "blocked": True, "message": "任务已停止"}
 
-    def _optional_source_read(self, key, read):
+    def _optional_source_read(self, key, read, *, cache_key=None):
         # 可选照片/跨源补联系人不能抢到期探测，也不能绕过来源冷却。
         if self.stopped or not self._source_recovery.available(key):
             return {"status": "fail", "blocked": True, "message": "来源受限，跳过可选补证"}
-        reader = self._source_recovery.read(
-            key, lambda: read_with_recovery(read), lambda: self.stopped,
+        reader = self._source_recovery.scheduled(
+            key, lambda: read_with_recovery(read), lambda: self.stopped, cache_key=cache_key, optional=True,
             on_cooling=lambda pause: self._cooling(key, "详情", pause))
-        with closing(reader):
-            try:
-                next(reader)
-            except StopIteration as done:
-                return done.value if done.value is not None else {}
-        return {"status": "fail", "blocked": True, "message": "来源冷却，保留缺失字段"}
+        return self._finish_read(reader)
 
     def run(self, *, check_network=False) -> None:
         try:
@@ -832,8 +835,9 @@ class TaskRunner:
                     self._source_restored(source_key)
                     progress.list_recovered(source_key)
                     self.emit(f"{_label} 已恢复，继续第 {number} 页")
-                result = yield from self._source_recovery.read(
+                result = yield from self._source_recovery.scheduled(
                     source_key, read, _cancelled,
+                    cache_key=None if hasattr(_feed, "search_pages") else ("page", skey, number),
                     on_cooling=lambda pause: self._cooling(source_key, "列表", pause),
                     on_recovered=restored)
                 if result is not None and result.get("status") != "fail" and not result.get("blocked"):
@@ -1198,7 +1202,8 @@ class TaskRunner:
         elif manual_urls:
             self.emit(f"检测到 {len(manual_urls)} 条手动房源链接，跳过自动搜索（反爬兜底模式）...")
             progress.update(source, listing="手动读取中")
-            r1 = read_with_recovery(lambda: _manual_candidates(manual_urls, source))
+            r1 = _manual_candidates(manual_urls, source, fetch_detail=lambda url, **opts:
+                                    self._source_detail(source, url, **opts))
             progress.update(source, listing="手动链接" if r1["candidates"] else "未解析",
                             add={"candidates": len(r1["candidates"])})
             self.emit(f"步骤1结果：{r1['message']}", "pass" if r1["status"] == "pass" else "warn")
@@ -1755,7 +1760,7 @@ class TaskRunner:
                         lambda: streetview.grab_listing_photos(
                             photo_listing, tag=f"r{record_id}", address=addr,
                             fetch_detail=lambda url: self._optional_source_read(
-                                c_source, lambda: c_feed.fetch_broker_info(url))))
+                                c_source, lambda: c_feed.fetch_broker_info(url), cache_key=detail_key(url))))
                 if photos:
                     # 获取后立刻保存，终止、预筛失败和地址核查失败均保留原图。
                     store.update_record(record_id, screenshots=photos[:3])
@@ -2157,7 +2162,8 @@ class TaskRunner:
                     if cand is None or _cancelled():
                         return
                     worker_source = (cand.get("source") or source).strip().lower()
-                    if self._source_recovery.failure(worker_source):
+                    if ("_preloaded_detail" not in cand and not cand.get("detail_loaded")
+                            and self._source_recovery.failure(worker_source)):
                         _incomplete(f"detail:{worker_source}", f"{feed_of(worker_source)[1]} 仍受限，"
                                     "本来源剩余候选保留待重试，不启动后续核查")
                         continue
@@ -2199,24 +2205,32 @@ class TaskRunner:
                                     addr, cand["listing_url"], budget=budget,
                                     previous_address=cand.get("_previous_address", "")))
                                 and _detail_needed(cand, worker_source, feed, _price_state(cand)[0])):
-                            self.current_step = "补抓详情页"
-                            if not cand.get("_processed_started"):
-                                with self._stats_lock:
-                                    self.processed += 1
-                                progress.update(worker_source, add={"processed": 1})
-                                cand["_processed_started"] = True
-                            self.emit("预读详情页（遇临时拒绝保留候选，让出工人）...")
-                            progress.update(worker_source, add={"reading": 1})
+                            reading = False
+
+                            def start_read():
+                                nonlocal reading
+                                reading = True
+                                self.current_step = "补抓详情页"
+                                if not cand.get("_processed_started"):
+                                    with self._stats_lock:
+                                        self.processed += 1
+                                    progress.update(worker_source, add={"processed": 1})
+                                    cand["_processed_started"] = True
+                                self.emit("预读详情页（遇临时拒绝保留候选，让出工人）...")
+                                progress.update(worker_source, add={"reading": 1})
+
                             try:
-                                info = self._source_detail(worker_source, cand["listing_url"])
+                                info = self._source_detail(worker_source, cand["listing_url"],
+                                                           defer_busy=True, on_start=start_read)
                             except ReadDeadlineExceeded:
                                 info = {"status": "fail", "unverified_address": True,
                                         "message": "详情补抓超过时间预算，待重试"}
                                 self.emit("详情补抓未完成：超过时间预算，保留为待重试", "warn")
                             finally:
-                                progress.update(worker_source, add={"reading": -1})
+                                if reading:
+                                    progress.update(worker_source, add={"reading": -1})
                             if info.get("cooldown_pending"):
-                                q.defer(cand)
+                                q.defer(cand, read_after=info.get("read_after", 0))
                                 continue
                             cand["_preloaded_detail"] = info
                         ready = cand.get("_round_ready")

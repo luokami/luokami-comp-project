@@ -24,7 +24,7 @@ from ..terms_quality import is_fee_label, offer_conditions, raw_quote, rent_part
 from .contact_quality import _phone_key, extract_profile_url
 from .broker_directory import extract_broker_url
 from .listing_phone import supplement_phone
-from .listing_access import check_access, check_response, open_page, response_fields, verification_fields
+from .listing_access import check_access, check_response, manual_details, open_page, response_fields, verification_fields
 from .loopnet import _parse_area, _parse_price
 
 _BASE = "https://www.crexi.com"
@@ -1280,29 +1280,9 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             "screenshot": "", "total_pages": total_pages}
 
 
-def candidates_from_urls(urls: list) -> dict:
+def candidates_from_urls(urls: list, *, fetch_detail=None) -> dict:
     """手动房源链接兜底：逐条打开 Crexi 详情页解析候选。"""
-    candidates = []
-    pg = browser.new_page()
-    shot_path = ""
-    try:
-        for u in urls:
-            u = (u or "").strip()
-            if not u:
-                continue
-            try:
-                browser.goto_retry(pg, u, timeout=60000, wait=6000)
-                shot_path = shot_path or browser.shot(pg, "manual_crexi")
-                cand = _detail_candidate(pg, u)
-                if cand.get("address"):
-                    candidates.append(cand)
-            except Exception:
-                continue
-    finally:
-        browser.safe_close(pg)
-    return {"status": "pass" if candidates else "warn",
-            "message": f"手动链接解析出 {len(candidates)} 个候选房源",
-            "candidates": candidates, "screenshot": shot_path or ""}
+    return manual_details(urls, fetch_detail or fetch_broker_info, client=browser, screenshot=True)
 
 
 _PHOTOS_JS = r"""
@@ -1347,7 +1327,7 @@ def _photo_urls(pg, limit: int = 8, *, expected_id: str = "") -> list:
         return []
 
 
-def fetch_broker_info(listing_url: str) -> dict:
+def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
     """详情页补抓 价格/经纪人/面积 + 各套间面积与单价（spaces）+ 房源图 URL。
     电话/邮箱未登录打码 → 返回空串（不猜、不伪造）。
 
@@ -1404,12 +1384,28 @@ def fetch_broker_info(listing_url: str) -> dict:
                 break
             pg.wait_for_timeout(1000)
         cand = _detail_candidate(pg, listing_url)
+        # 慢连接下套间占位元素可能先于挂牌正文出现。复用当前页，不发起第二次导航。
+        for _ in range(6):
+            if not cand or any(cand.get(k) for k in ("address", "spaces", "price", "agent")):
+                break
+            if browser.stop_requested():
+                return {**empty, "status": "fail"}
+            pg.wait_for_timeout(1000)
+            cand = _detail_candidate(pg, listing_url)
         if not cand:
             info["gone"] = True  # 已重定向，禁止后续步骤重开错页采图。
             return info
+        if not any(cand.get(k) for k in ("address", "spaces", "price", "agent")):
+            body = pg.evaluate("() => document.body?.innerText.slice(0, 1200) || ''")
+            title = str(pg.title() or "")
+            error = check_access("Crexi", None, title, body if isinstance(body, str) else "")
+            return {**empty, **(error or {"status": "fail", "retryable": True,
+                                         "message": "Crexi 详情正文未加载完成，待重试"})}
+        if screenshot:
+            info["screenshot"] = browser.shot(pg, "manual_crexi", pending_fonts=True)
         info["price_uncertain"] = cand["price_uncertain"]
         for k in ("address", "price", "agent", "area", "phone", "email", "raw_price", "building_sf",
-                  "brokerage", "broker_license", "identity_conflict",
+                  "building_area", "undisclosed", "brokerage", "broker_license", "identity_conflict",
                   "use_type", "available_date", "contact_form", "contact_hidden", "contact_action", "term_conflicts"):
             info[k] = cand.get(k, "")
         info["spaces"] = cand.get("spaces") or []

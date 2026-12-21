@@ -10,11 +10,24 @@ class SourceQueue:
         self._recovery = recovery
         self._default_source = default_source
         self._deferred = deque()
+        self._read_after = {}
 
-    def defer(self, candidate):
+    def defer(self, candidate, *, read_after=0):
         with self._ready.not_empty:
+            if read_after:
+                source = (candidate.get("source") or self._default_source).strip().lower()
+                self._read_after[source] = max(self._read_after.get(source, 0), read_after)
             self._deferred.append(candidate)
             self._ready.not_empty.notify()
+
+    def _waiting(self, source, item):
+        if "_preloaded_detail" in item or item.get("detail_loaded"):
+            return False
+        if self._recovery.peek(source) is not None:
+            return True
+        # 预读结束的房源可继续核价、读图、查地址，不为下一次站点请求等待。
+        return (self._read_after.get(source, 0) > time.monotonic()
+                and item.get("listing_url") and not getattr(item.get("_queued"), "resume", False))
 
     def put(self, item, block=True, timeout=None):
         return self._ready.put(item, block, timeout)
@@ -38,7 +51,7 @@ class SourceQueue:
                 for _ in range(len(ready.queue)):
                     item = ready.queue.popleft()
                     source = ((item or {}).get("source") or self._default_source).strip().lower()
-                    if item is not None and self._recovery.peek(source) is not None:
+                    if item is not None and self._waiting(source, item):
                         self._deferred.append(item)
                         ready.not_full.notify()
                     else:
@@ -48,7 +61,7 @@ class SourceQueue:
                         source = ((item or {}).get("source") or self._default_source).strip().lower()
                         ready_gate = (item or {}).get("_round_ready")
                         waiting_gate = (item or {}).get("_awaiting_round") and ready_gate is not None and not ready_gate.is_set()
-                        if item is None or (not waiting_gate and self._recovery.peek(source) is None):
+                        if item is None or (not waiting_gate and not self._waiting(source, item)):
                             items.rotate(-index)
                             result = items.popleft()
                             items.rotate(index)

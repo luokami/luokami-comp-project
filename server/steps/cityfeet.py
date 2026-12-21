@@ -390,19 +390,11 @@ def fetch_broker_info(listing_url: str) -> dict:
         browser.safe_close(pg)
 
 
-def candidates_from_urls(urls: list) -> dict:
+def candidates_from_urls(urls: list, *, fetch_detail=None) -> dict:
     """手动链接兜底：逐条打开 CityFeet 详情页解析候选。"""
-    out = []
-    for u in urls or []:
-        u = (u or "").strip()
-        if not u:
-            continue
-        info = fetch_broker_info(u)
-        if info.get("blocked"):
-            return {**info, "candidates": out}
-        if (not info.get("address") or info.get("unverified_address") or info.get("status") == "fail"
-                or not (info.get("price") or info.get("agent") or info.get("spaces"))):
-            continue
-        out.append(dict(info, undisclosed=not info.get("price"), listing_url=u, detail_loaded=True))
-    return {"status": "pass" if out else "warn",
-            "message": f"手动链接解析出 {len(out)} 个候选", "candidates": out, "screenshot": ""}
+    result = listing_access.manual_details(
+        urls, fetch_detail or fetch_broker_info, client=browser, detail_loaded=True,
+        accept=lambda d: d.get("price") or d.get("agent") or d.get("spaces"))
+    for info in result["candidates"]:
+        info["undisclosed"] = not info.get("price")
+    return result

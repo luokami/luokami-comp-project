@@ -160,6 +160,20 @@ class CrexiContactTests(unittest.TestCase):
             result = crexi.candidates_from_urls([LISTING_URL])
         self.assertEqual(result["candidates"][0]["spaces"][0]["monthly"], 2400)
 
+    def test_slow_detail_reuses_same_page_and_does_not_accept_blank_shell(self):
+        page = Mock(url=LISTING_URL)
+        page.title.return_value = "Listing"
+        page.evaluate.return_value = "Loading"
+        ready = crexi.parse_detail_text("10 Main Street For Lease", LISTING_URL)
+        blank = crexi.parse_detail_text("", LISTING_URL)
+        with patch.object(crexi.browser, "new_page", return_value=page), \
+                patch.object(crexi, "open_page", return_value=None) as nav, \
+                patch.object(crexi, "_detail_candidate", side_effect=[blank, ready] + [blank]*7), \
+                patch.object(crexi.browser, "safe_close"), patch.object(crexi, "_photo_urls", return_value=[]):
+            self.assertEqual(crexi.fetch_broker_info(LISTING_URL)["address"], "10 Main Street")
+            nav.assert_called_once()
+            self.assertTrue(crexi.fetch_broker_info(LISTING_URL)["retryable"])
+
     def test_detail_redirects_require_same_listing_id_and_site(self):
         page = Mock()
         page.title.return_value = "Listing"

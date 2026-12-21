@@ -219,6 +219,6 @@ def fetch_broker_info(listing_url: str) -> dict:
     return {"unverified_address": True}
 
 
-def candidates_from_urls(urls: list) -> dict:
+def candidates_from_urls(urls: list, *, fetch_detail=None) -> dict:
     return _cc.candidates_from_urls([u.strip() for u in urls if u and _detail_url(u.strip())],
-                                    fetch=fetch_broker_info)
+                                    fetch_detail=fetch_detail or fetch_broker_info)

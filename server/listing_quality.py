@@ -330,8 +330,11 @@ class Evidence:
         profile = detail.get("profile_url") or c.get("profile_url")
         agent = detail.get("agent") if detail.get("profile_url") else self.card_agent
         if not stopped() and missing() and profile and c.get("agent"):
-            attempt("经纪人主页", lambda: cross_lookup.lookup_profile(
-                dict(c, profile_url=profile, profile_agent=agent)))
+            def read_profile():
+                return cross_lookup.lookup_profile(dict(c, profile_url=profile, profile_agent=agent))
+
+            attempt("经纪人主页", read_profile if source_read is None else lambda: source_read(
+                c["source"], read_profile, cache_key=("profile", profile, c["agent"], agent)))
         if not stopped() and missing() and c.get("source") != "crexi" and (
                 c.get("agent") or (self.unit and (c.get("phone") or c.get("email")))):
             attempt("Crexi", lambda: cross_lookup.lookup_contact(

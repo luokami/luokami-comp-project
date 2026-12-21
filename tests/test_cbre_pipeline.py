@@ -39,6 +39,7 @@ class CbrePipelineTests(unittest.TestCase):
             {"name": "Avery Reed", "phone": "205-555-0189", "email": "avery@example.org"},
         ]))
         pipeline.browser.new_page_in.side_effect = self.new_page
+        pipeline.browser.stop_requested.return_value = False
         pipeline.browser.shot.return_value = ""
         self.cards = {1: [card()]}
         self.bodies = {_LOCAL: detail(), _OTHER: detail(street="456 Sample St", city=_OTHER_CITY)}
@@ -158,12 +159,13 @@ class CbrePipelineTests(unittest.TestCase):
 
     def test_unitless_rate_is_not_assumed_to_be_annual_per_square_foot(self):
         row = self.run_local(detail("Suite 101\n800 sqft\nLease Rate\n$24.50"))
-        self.assert_rejected(row, expected="待核查")
+        self.assert_rejected(row)
         self.assertNotIn("/SF/YR", row["price"].upper())
 
     def test_annual_rate_cannot_be_applied_to_unpriced_smaller_suite(self):
         row = self.run_local(detail("Suite 101\n500 sqft\nSuite 202\n2,000 sqft\nLease Rate\n$24/SF/YR"))
-        self.assert_rejected(row, expected="待核查")
+        self.assert_rejected(row)
+        self.assertNotIn("$1,000/月", row["price"])
 
     def test_building_rate_neither_prices_inquiry_suite_nor_overrides_explicit_rent(self):
         body = detail("Suite 101\n1,200 sqft\nLease Rate\nContact Broker for Pricing\n"

@@ -116,7 +116,7 @@ class _PageError(Exception):
 
 
 def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
-          retry_wait: int = 5000) -> bool:
+          retry_wait: int = 5000, *, query=None) -> bool:
     """打开页面并确认真的渲染出来了；没渲染就 reload（CBRE 首次访问会拦 CSS/JS）。
 
     实测：首次 goto 时 mediaassets.cbre.com 的 pre-optimized-min.css/js 被
@@ -124,6 +124,8 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
     reload 一次就完全正常（样表 9 → 18）。所以这里必须有自愈重试。
     """
     for i in range(tries):
+        if query and query.get("error"):
+            raise _PageError(query["error"])
         response = None
         navigation_ms = browser.navigation_timeout(60000)
         start = time.monotonic()
@@ -152,6 +154,8 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
         except Exception:
             pass
         browser.navigation_timeout(1)  # 截止后不再启动新的页面脚本。
+        if query and query.get("error"):
+            raise _PageError(query["error"])
         try:
             if pg.evaluate(ready):
                 return True
@@ -164,6 +168,9 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
                 body = pg.evaluate("() => document.body.innerText") or ""
                 if commercialcafe._blocked(body):
                     return False
+                if query and query.get("received") and pg.evaluate(_CARDS_JS):
+                    # 列表已返回，交给 _stable_cards 等待筛选稳定，避免刷新中断房源图和筛选。
+                    return True
                 if _EMPTY.search(body):
                     return True
         except (_PageError, browser.ReadDeadlineExceeded):
@@ -238,6 +245,17 @@ def _stable_cards(pg, city: str, state: str) -> tuple:
     return cards, low
 
 
+def _observe_query(response, query):
+    """只关注当前页面自身发起的房源查询，地图、字体、广告的拒绝不影响挂牌。"""
+    url = urlsplit(response.url)
+    if url.hostname not in {"www.cbre.com", "cbre.com"} or url.path != "/listings-api/propertylistings/query":
+        return
+    if response.status in (401, 403, 429):
+        query["error"] = listing_access.check_response("CBRE 房源查询", response)
+    elif response.status == 200:
+        query["received"] = True
+
+
 def search_candidates(city: str, state: str, price_min: int, price_max: int,
                       limit: int | None = 40, tag: str = "search", page: int = 1) -> dict:
     page_no = max(int(page or 1), 1)
@@ -252,12 +270,16 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     texts: list = []
     pg = browser.new_page_in(_PROFILE)
     try:
+        query = {}
+        pg.on("response", lambda response: _observe_query(response, query))
         # 首次访问 CBRE 常只拿到「纯文字」骨架（CSS/JS 被跨源拦截），_open 会 reload 自愈；
         # 就绪条件用「目标州的卡片已出现」，避免抓到筛选生效前的默认城市结果
         # 列表首屏实测要 12s 左右（Nashville t=4s 0 张、t=8s 0 张、t=12s 25 张），
         # 等待时间给不够就会误判成「本页没有房源」
-        _open(pg, url, _list_ready_js(state), tries=3, wait=13000, retry_wait=9000)
+        _open(pg, url, _list_ready_js(state), tries=3, wait=13000, retry_wait=9000, query=query)
         texts, low = _stable_cards(pg, city, state)
+        if query.get("error"):
+            return query["error"]
         shot = browser.shot(pg, f"{tag}_cbre")
         blocked = commercialcafe._blocked(low)
         if blocked or (not texts and "page not found" in low):
@@ -329,15 +351,20 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
 _DETAIL_JS = r"""
 () => {
     const t = document.body.innerText || "";
-    const imgs = [...document.querySelectorAll("img")]
-        .map(i => i.currentSrc || i.src || "")
-        .filter(s => s.startsWith("http") && s.includes("mediaassets.cbre.com")
-                     && !/\/global\/|sustainability|insights|careers/i.test(s));
+    const id = (location.pathname.match(/\/details\/([\w-]+)/i) || [])[1];
+    const imgs = [...new Set([...document.images].flatMap(i => [i.currentSrc, i.src, i.dataset.src])
+        .concat(performance.getEntriesByType("resource").filter(e => e.initiatorType === "img").map(e => e.name))
+        .filter(s => s && /^https?:/i.test(s)).filter(s => {
+            const {hostname, pathname} = new URL(s);
+            return id && /^(?:www\.|mediaassets\.)?cbre\.com$/i.test(hostname)
+                && pathname.toLowerCase().includes("/fileassets/" + id.toLowerCase() + "/")
+                && !/\.(?:svg|pdf)$/i.test(pathname);
+        }))];
     const contact_form = [...document.querySelectorAll("form")].some(f =>
         f.getClientRects().length && !f.closest("footer,nav") &&
         f.querySelector('input[type=email],input[name*="email" i]') &&
         f.querySelector('textarea,input[type=tel]') && /contact|inquir|broker/i.test(f.innerText));
-    return {text: t, imgs: imgs.slice(0, 10), contact_form};
+    return {text: t, imgs, contact_form};
 }
 """
 
@@ -888,27 +915,27 @@ def fetch_broker_info(listing_url: str) -> dict:
     return info
 
 
-def candidates_from_urls(urls: list) -> dict:
+def candidates_from_urls(urls: list, *, fetch_detail=None) -> dict:
     """手动贴 CBRE 详情页链接：解析出地址/单价/套间表/电话/邮箱后交给 pipeline。
 
     注意：手动链接不经过列表页，所以价格与联系方式全都从详情页取。
     """
-    out, problems = [], []
-    for u in urls or []:
-        u = (u or "").strip()
-        if not u:
-            continue
-        info = fetch_broker_info(u)
-        if not info.get("address") or not (info.get("price") or info.get("spaces")):
-            problems.append(u)
-            continue
-        out.append({**info, "undisclosed": False, "listing_url": u})
+    links = [u for u in urls or () if u and u.strip()]
+    result = listing_access.manual_details(
+        links, fetch_detail or fetch_broker_info, client=browser,
+        accept=lambda d: d.get("price") or d.get("spaces"))
+    out = result["candidates"]
+    for info in out:
+        info["undisclosed"] = False
+    if result.get("blocked") or result.get("cancelled"):
+        return result
+    problems = len(links) - len(out)
     if not out:
         return {"status": "fail", "screenshot": "",
-                "message": f"CBRE 链接未解析出价格/套间（{len(problems)} 条），"
+                "message": f"CBRE 链接未解析出价格/套间（{problems} 条），"
                            f"请确认是 cbre.com/properties/details 详情页链接",
                 "candidates": []}
     msg = f"手动链接解析出 {len(out)} 个 CBRE 候选"
     if problems:
-        msg += f"（{len(problems)} 条未解析到价格/套间，已跳过）"
+        msg += f"（{problems} 条未解析到价格/套间，已跳过）"
     return {"status": "pass", "message": msg, "candidates": out, "screenshot": ""}
