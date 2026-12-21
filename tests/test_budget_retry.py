@@ -78,7 +78,7 @@ class BudgetRetryTests(unittest.TestCase):
         self.assertEqual(self.rerun(high=2000), old)
         retry = self.rerun()
         self.assertEqual(len(self.details), 1)
-        self.assertEqual(retry["conclusion"], "待核查")
+        self.assertEqual(retry["conclusion"], "不通过")
         self.assertEqual(len(retry["price_history"]), 1)
         self.assertEqual(self.rerun(), retry)
         self.assertFalse(self.details)

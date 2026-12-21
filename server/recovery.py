@@ -13,13 +13,7 @@ from .shot_paths import listing_photos
 class Ticket(NamedTuple):
     row: dict
     resume: dict | None
-
-
-def review_marker(budget, *, attempted=False):
-    check = {"budget": list(budget), "monthly": []}
-    if not attempted:
-        check["review_after"] = time.time() + 86400
-    return check
+    explicit: bool = False
 
 
 def smarty_marker(report, budget, *, suite=False, resumed=False, photo_listing=True):
@@ -65,8 +59,8 @@ def due(city, state, budget, sources, domains, *, limit=20):
                         or not budget[0] <= payable <= budget[1]
                         or row["quality"].get("conflicts")):
                     continue
-            elif (row["conclusion"] != "待核查" or check.get("budget") != list(budget)
-                  or not 0 < check.get("review_after", 0) <= now):
+            else:
+                # 已归档的旧待核查不再自动补证，也不改写历史结论。
                 continue
         except (KeyError, TypeError, ValueError):
             continue
@@ -89,6 +83,7 @@ def restore(row):
         if key in q:
             setattr(evidence, key, q[key])
     evidence.origins = q.get("contacts", {})
+    evidence.address_status = q.get("address_status", evidence.address_status)
     evidence.raw_card = q.get("card_price", "")
     photos = listing_photos(row["id"], row["screenshots"], q.get("archived_shots") or ())
     return card, evidence, photos

@@ -19,6 +19,7 @@
 地址里的州/城市与请求一致，不匹配的卡片直接丢弃，避免把外州房源混进任务。
 """
 import re
+import time
 from urllib.parse import quote, urlsplit
 
 from .. import browser
@@ -27,7 +28,7 @@ from ..terms_quality import raw_quote, rent_part
 from .contact_quality import extract_profile_url, identity, sanitize_contact
 from .listing_phone import ambiguous_contacts, supplement_phone
 from ..addrutil import CITY_STATE_ZIP as _CITY_STATE, matches_location
-from . import commercialcafe
+from . import commercialcafe, listing_access
 from .loopnet import monthly_price
 
 _BASE = "https://www.cbre.com"
@@ -107,6 +108,13 @@ _DETAIL_READY = ("() => document.querySelectorAll(\"button[class*='brokerContact
                  " || (document.body.innerText || '').includes('Spaces Available')")
 
 
+class _PageError(Exception):
+    """保留首航或刷新返回的结构化错误，避免把拒绝访问当成未渲染。"""
+    def __init__(self, result):
+        self.result = result
+        super().__init__(result.get("message", "CBRE 页面不可用"))
+
+
 def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
           retry_wait: int = 5000) -> bool:
     """打开页面并确认真的渲染出来了；没渲染就 reload（CBRE 首次访问会拦 CSS/JS）。
@@ -118,20 +126,25 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
     for i in range(tries):
         response = None
         navigation_ms = browser.navigation_timeout(60000)
+        start = time.monotonic()
         try:
             if i == 0:
-                response = pg.goto(url, timeout=navigation_ms, wait_until="domcontentloaded")
+                response = pg.goto(url, timeout=navigation_ms, wait_until="commit")
             else:
-                response = pg.reload(timeout=navigation_ms, wait_until="domcontentloaded")
-        except browser.ReadDeadlineExceeded:
+                response = pg.reload(timeout=navigation_ms, wait_until="commit")
+            classify = listing_access.detail_error if ready == _DETAIL_READY else listing_access.check_response
+            if error := classify("CBRE", response):
+                if error.get("not_found"):  # CBRE 列表 404 不能证明已到末页。
+                    error = listing_access.failure(error["message"], http_status=error["http_status"])
+                raise _PageError(error)
+            if response is not None:
+                remaining = max(1, navigation_ms - int(1000 * (time.monotonic() - start)))
+                pg.wait_for_load_state("domcontentloaded", timeout=browser.navigation_timeout(remaining))
+        except (browser.ReadDeadlineExceeded, _PageError):
             raise
         except Exception as exc:
             if note_navigation_error(exc):
                 raise
-        if ready != _DETAIL_READY and response and isinstance(response.status, int) and response.status >= 400:
-            if response.status in (401, 403, 429):
-                raise PermissionError(f"HTTP {response.status}")
-            raise RuntimeError(f"HTTP {response.status}")
         delay = wait if i == 0 else retry_wait
         content_ms = browser.navigation_timeout(delay)
         try:
@@ -142,12 +155,19 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
         try:
             if pg.evaluate(ready):
                 return True
-            if ready != _DETAIL_READY:
+            if ready == _DETAIL_READY:
+                body = pg.locator("body").inner_text(timeout=browser.navigation_timeout(1000))
+                if isinstance(body, str) and commercialcafe._blocked(body):
+                    raise _PageError(listing_access.failure("CBRE 详情页访问受限", blocked=True,
+                                                            **listing_access.verification_fields(body)))
+            else:
                 body = pg.evaluate("() => document.body.innerText") or ""
                 if commercialcafe._blocked(body):
                     return False
                 if _EMPTY.search(body):
                     return True
+        except (_PageError, browser.ReadDeadlineExceeded):
+            raise
         except Exception:
             pass
     return False
@@ -241,16 +261,13 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         shot = browser.shot(pg, f"{tag}_cbre")
         blocked = commercialcafe._blocked(low)
         if blocked or (not texts and "page not found" in low):
-            return {"status": "fail", "blocked": blocked,
+            return {"status": "fail", "blocked": blocked, **listing_access.verification_fields(low),
                     "message": "CBRE 页面异常（404/拦截），请检查城市名或稍后重试",
                     "candidates": [], "screenshot": shot, "total_pages": 0}
-    except PermissionError as e:
-        return {"status": "fail", "blocked": True, "message": f"CBRE 访问受限，{e}",
-                "candidates": [], "screenshot": shot, "total_pages": 0}
+    except _PageError as e:
+        return e.result
     except Exception as e:
-        return {"status": "fail", "retryable": "timeout" in type(e).__name__.lower(),
-                "message": f"CBRE 访问失败: {str(e)[:80]}",
-                "candidates": [], "screenshot": shot, "total_pages": 0}
+        return {**listing_access.navigation_error("CBRE", e), "screenshot": shot}
     finally:
         browser.safe_close(pg)
 
@@ -814,6 +831,8 @@ def fetch_broker_info(listing_url: str) -> dict:
         body, previous = "", None
         for attempt in range(9):
             body = pg.evaluate("() => document.body.innerText") or ""
+            if commercialcafe._blocked(body):
+                return {**info, "blocked": True, **listing_access.verification_fields(body)}
             snapshot = _detail_lines(body)
             rate = _detail_rate(snapshot)
             table = _detail_spaces(snapshot, rate)
@@ -860,6 +879,8 @@ def fetch_broker_info(listing_url: str) -> dict:
         supplement_phone(pg, listing_url, info)
         if info.get("agent"):
             info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
+    except _PageError as e:
+        return {**info, **e.result}
     except Exception:
         info["status"] = "fail"
     finally:

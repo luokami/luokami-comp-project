@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from server import store
 from server import excel_export
 from server.image_cache import screenshot_response
-from server import proxy_runtime
+from server import address_evidence, proxy_runtime, record_retry
 from server.steps import smarty
 from server.steps.contact_quality import direct_links
 from server.steps import opencorporates
@@ -54,9 +54,8 @@ def index():
 
 # ---------- 核查记录 ----------
 
-_EDITABLE_FIELDS = ("address", "price", "area", "agent", "phone", "email",
-                    "listing_url", "conclusion", "notes", "reviewed")
-_CONCLUSIONS = ("通过", "不通过", "待人工", "待核查", "待重试", "核查中")
+_EDITABLE_FIELDS = ("address", "price", "area", "agent", "phone", "email", "listing_url", "notes")
+_CONCLUSIONS = ("通过", "不通过", "待重试", "核查中")
 
 
 def _record_presentation(row):
@@ -124,6 +123,43 @@ _email_stop = threading.Event()
 _email_expected_fields = ("created_at", "agent", "address", "phone", "listing_url")
 
 
+@app.post("/api/address-evidence/start")
+def api_address_evidence_start(body: dict):
+    address = body.get("address")
+    if not isinstance(address, str) or not address.strip():
+        raise HTTPException(400, "请输入一个美国地址")
+    address = address.strip()
+    if len(address) > 300 or not address.isprintable():
+        raise HTTPException(400, "请输入单行地址，最多 300 个字符")
+    force_refresh = body.get("force_refresh", False)
+    if not isinstance(force_refresh, bool):
+        raise HTTPException(400, "force_refresh 必须是布尔值")
+    with _task_start_lock:
+        if task_running() or recheck_status().get("running") or _email_record_lock.locked():
+            raise HTTPException(409, "核查或邮箱补查正在运行，请完成后再取证")
+        job = address_evidence.start(address, force_refresh=force_refresh)
+        if job is None:
+            raise HTTPException(409, "已有地址正在取证，请先等待完成")
+        return job
+
+
+@app.get("/api/address-evidence/status")
+def api_address_evidence_status():
+    return address_evidence.status()
+
+
+def _claim_email():
+    """在任务启动锁内检查是否可以补查，并占用邮箱处理锁。"""
+    if address_evidence.running():
+        return "地址取证正在运行，请完成后再补查邮箱"
+    _, current = active_task()
+    if current and getattr(current, "params", {}).get("_retry_ticket"):
+        return "单条重试正在运行，请结束后再补查邮箱"
+    if not _email_record_lock.acquire(blocking=False):
+        return "已有邮箱正在补查，请稍后再试"
+    return ""
+
+
 def _new_email_job(total=0):
     return dict(ok=True, job_id=uuid.uuid4().hex if total else "", running=bool(total),
                 stopping=False, stopped=False, total=total, completed=0, hits=0,
@@ -180,8 +216,9 @@ def api_email_record(body: dict):
     """保留旧版同步入口，和后台任务使用相同的目标核对和权限。"""
     _validate_email_options(body)
     rid, expected = _email_target(body)
-    if not _email_record_lock.acquire(blocking=False):
-        return {"ok": False, "error": "已有邮箱正在补查，请稍后再试"}
+    with _task_start_lock:
+        if error := _claim_email():
+            return {"ok": False, "error": error}
     try:
         result = _check_email_record(rid, expected, body.get("refresh_miss", False))
         if result.get("error"):
@@ -271,11 +308,11 @@ def api_email_start(body: dict):
     targets = [_email_target(item) for item in records]
     if len({rid for rid, _ in targets}) != len(targets):
         raise HTTPException(400, "补查记录不能重复")
-    with _email_job_lock:
+    with _task_start_lock, _email_job_lock:
         if not store.config.EMAIL_ENRICH_ENABLED:
             return dict(_email_job, ok=False, error="邮箱补全已关闭")
-        if not _email_record_lock.acquire(blocking=False):
-            return dict(_email_job, ok=False, error="已有邮箱正在补查，请稍后再试")
+        if error := _claim_email():
+            return dict(_email_job, ok=False, error=error)
         try:
             _email_stop.clear()
             _email_job.update(_new_email_job(len(targets)))
@@ -307,8 +344,9 @@ def api_email_stop(body: dict):
 
 @app.post("/api/email-enrich")
 def api_email_enrich(body: dict):
-    if not _email_record_lock.acquire(blocking=False):
-        return {"ok": False, "error": "已有邮箱正在补查，请稍后再试"}
+    with _task_start_lock:
+        if error := _claim_email():
+            return {"ok": False, "error": error}
     try:
         return _email_enrich_batch(body)
     finally:
@@ -358,32 +396,7 @@ def _email_enrich_batch(body: dict):
 
 @app.post("/api/records")
 def api_record_create(body: dict):
-    addr = (body.get("address") or "").strip()
-    if not addr:
-        raise HTTPException(400, "地址必填")
-    conclusion = (body.get("conclusion") or "待人工").strip()
-    if conclusion not in _CONCLUSIONS:
-        raise HTTPException(400, f"conclusion 只能是 {'/'.join(_CONCLUSIONS)}")
-    rid = store.insert_record({
-        "address": addr,
-        "price": (body.get("price") or "").strip(),
-        "agent": (body.get("agent") or "").strip(),
-        "phone": (body.get("phone") or "").strip(),
-        "email": (body.get("email") or "").strip(),
-        "area": (body.get("area") or "").strip(),
-        "listing_url": (body.get("listing_url") or "").strip(),
-        "step1": (body.get("step1") or "pass：手动录入"),
-        "screenshots": [],
-        "notes": (body.get("notes") or "").strip(),
-        "conclusion": conclusion,
-    })
-    if not rid:
-        # insert_record 在锁内复查过地址/链接：返回 0 说明库里已有同一栋楼
-        # 或同一挂牌链接，手动新增也必须拦住（昨天只拦了流水线，漏了这里）。
-        raise HTTPException(409, "库内已有该地址/该链接的核查记录，不重复新增")
-    if conclusion == "通过":
-        store.import_known_addresses([addr], source="manual")
-    return {"ok": True, "id": rid}
+    raise HTTPException(410, "人工录入和判定功能已移除，请使用自动核查")
 
 
 @app.get("/api/records/{record_id}")
@@ -394,11 +407,51 @@ def api_record_get(record_id: int):
     return _record_presentation(row)
 
 
+@app.get("/api/records/{record_id}/retry")
+def api_record_retry_plan(record_id: int):
+    row = store.get_record(record_id)
+    if row is None:
+        raise HTTPException(404, "记录不存在")
+    return {**record_retry.plan(row), "expected_created_at": row["created_at"],
+            "expected_revision": record_retry.revision(row), "address": row["address"]}
+
+
+@app.post("/api/records/{record_id}/retry")
+def api_record_retry(record_id: int, body: dict):
+    with _task_start_lock:
+        if (task_running() or recheck_status().get("running") or address_evidence.running()
+                or _email_record_lock.locked()):
+            raise HTTPException(409, "已有核查、地址取证或邮箱任务在运行，请结束后再重试")
+        row = store.get_record(record_id)
+        if row is None:
+            raise HTTPException(404, "记录不存在")
+        if not body.get("expected_created_at") or not body.get("expected_revision"):
+            raise HTTPException(400, "请重新打开重试确认，缺少记录版本")
+        if (body["expected_created_at"] != row["created_at"]
+                or body["expected_revision"] != record_retry.revision(row)):
+            raise HTTPException(409, "该记录已变化，请刷新后重新确认重试")
+        supplied = "price_min" in body or "price_max" in body
+        budget = [body.get("price_min"), body.get("price_max")] if supplied else None
+        if supplied and not record_retry.valid_budget(budget):
+            raise HTTPException(400, "请填写有效预算，0≤最低月租<最高月租")
+        decision = record_retry.plan(row, budget)
+        if not decision["eligible"]:
+            raise HTTPException(409, decision["reason"])
+        if decision["requires_budget"]:
+            raise HTTPException(400, "历史记录缺少原预算，请明确填写最低和最高月租")
+        prepared = record_retry.prepare(row, budget)
+        tid = uuid.uuid4().hex[:8]
+        start_task(tid, prepared["params"])
+        return {"ok": True, "task_id": tid, "phase": decision["phase"], "budget": decision["budget"]}
+
+
 @app.put("/api/records/{record_id}")
 def api_record_update(record_id: int, body: dict):
     old = store.get_record(record_id)
     if old is None:
         raise HTTPException(404, "记录不存在")
+    if any(k in body for k in ("conclusion", "reviewed", "manual_review")):
+        raise HTTPException(410, "人工判定功能已移除，结论由自动核查生成")
     fields = {}
     for k in _EDITABLE_FIELDS:
         if k in body:
@@ -407,22 +460,8 @@ def api_record_update(record_id: int, body: dict):
                 v = ""
             v = str(v).strip() if k != "reviewed" else int(bool(v))
             fields[k] = v
-    conclusion = fields.get("conclusion")
-    if conclusion is not None and conclusion not in _CONCLUSIONS:
-        raise HTTPException(400, f"conclusion 只能是 {'/'.join(_CONCLUSIONS)}")
-    manual_review = body.get("manual_review") is True
-    if manual_review:
-        if conclusion not in ("通过", "不通过", "待人工"):
-            raise HTTPException(400, "请选择人工复核结论")
-        if fields.keys() - {"conclusion", "notes", "reviewed"}:
-            raise HTTPException(400, "请将房源资料编辑和人工复核分开保存")
-        if not store.apply_manual_review(record_id, conclusion, fields.get("notes"), body):
-            raise HTTPException(409, "该房源记录已变化，请重新打开复核窗口")
-        return {"ok": True, "task_running": task_running(),
-                "recheck_running": bool(recheck_status().get("running"))}
-    if old["conclusion"] == "核查中" and conclusion in ("通过", "不通过", "待人工"):
-        # 即使选择保留待人工，也要阻止同一条记录的后台工作覆盖人工决定。
-        fields["reviewed"] = 1
+    if old["conclusion"] == "核查中":
+        raise HTTPException(409, "该记录正在核查，请结束后再编辑资料")
     addr = fields.get("address", old.get("address", ""))
     if "address" in fields and not addr:
         raise HTTPException(400, "地址不能为空")
@@ -434,16 +473,19 @@ def api_record_update(record_id: int, body: dict):
         url = str(fields.get("listing_url", old.get("listing_url", "")) or "").strip()
         if store.has_record_for_address(addr, url, exclude_id=record_id):
             raise HTTPException(409, "库内已有该地址/该链接的核查记录，不重复保存")
-    # “通过”本身只是人工标注；是否进入步骤3/4由前端单独询问，
-    # 因此主任务运行时仍可以先标注通过，但不能启动补充核查。
-    # conclusion 手动改为"通过" → 同步写入收录表（与流水线行为一致）；
-    # 未传 address 时用记录现有地址
-    if conclusion == "通过" and addr:
-        store.import_known_addresses([addr], source="manual")
     if any(k in fields and fields[k] != old.get(k) for k in
            ("address", "price", "area", "agent", "phone", "email", "listing_url", "source")):
         fields["quality"] = {}  # 手工改过字段，不能沿用旧的核价及来源。
-    store.update_record(record_id, **fields)
+        # 编辑地址不会重拍截图。连续编辑（包括改电话等）仍要记住原图属于哪个地址。
+        quality = old.get("quality") or {}
+        if (addr != old.get("address") or "evidence_address" in quality
+                or (quality and old.get("step2") and old.get("screenshots"))):
+            fields["quality"]["evidence_address"] = quality.get("evidence_address", old.get("address"))
+            if "street_export" in quality and all(fields.get(k, old.get(k)) == old.get(k)
+                                                   for k in ("address", "listing_url")):
+                fields["quality"]["street_export"] = quality["street_export"]
+    if not store.update_record(record_id, expected_record=old, **fields):
+        raise HTTPException(409, "该记录已变化，请刷新后重新编辑")
     return {"ok": True}
 
 
@@ -570,16 +612,7 @@ def _task_snapshot(tid, runner):
 
 @app.post("/api/records/{record_id}/recheck34")
 def api_record_recheck34(record_id: int):
-    """人工判定后补跑步骤3/4（街景AI对比 + 查重），异步执行。"""
-    with _task_start_lock:
-        if task_running():
-            raise HTTPException(409, "主核查任务进行中，暂不能补充核查，请等任务结束")
-        if not proxy_runtime.check_once():
-            raise HTTPException(503, proxy_runtime.status()["message"])
-        r = recheck_steps_34(record_id)
-    if not r.get("ok"):
-        raise HTTPException(409, r.get("message", "无法开始补充核查"))
-    return r
+    raise HTTPException(410, "人工补充核查入口已移除，请使用记录的重试入口")
 
 
 # ---------- 历史清理 ----------
@@ -895,6 +928,8 @@ def api_task_start(body: dict):
     task_id = uuid.uuid4().hex[:8]
     # 同一进程内浏览器目录和网络暂停信号共用，避免第二个任务覆盖首个任务。
     with _task_start_lock:
+        if address_evidence.running():
+            raise HTTPException(409, "地址取证正在运行，请完成后再启动核查")
         if task_running() or recheck_status().get("running"):
             raise HTTPException(409, "已有任务或补充核查正在运行，请等待完成或停止后再启动")
         start_task(task_id, params)
@@ -947,10 +982,13 @@ def api_task_events(task_id: str):
 
 @app.post("/api/tasks/{task_id}/stop")
 def api_task_stop(task_id: str):
-    runner = RUNNERS.get(task_id)
-    if runner is None:
-        raise HTTPException(404, "任务不存在")
-    runner.stop()
+    with _task_start_lock:
+        runner = RUNNERS.get(task_id)
+        if runner is None:
+            raise HTTPException(404, "任务不存在")
+        # 与新任务启动原子互斥，旧页面不能停止后续地址取证。
+        if not runner.done:
+            runner.stop()
     return {"ok": True}
 
 
@@ -985,7 +1023,7 @@ def api_export(conclusion: str = "通过", sheet: str = "", source: str = "",
             physical = picked
         else:
             scope = id_scope.strip() or conclusion
-            if scope not in (*_CONCLUSIONS, "all"):
+            if scope not in (*_CONCLUSIONS, "待人工", "待核查", "all"):
                 scope = ""
             if scope and scope != "all":
                 physical = store.resolve_record_ids(ids, conclusion=scope)

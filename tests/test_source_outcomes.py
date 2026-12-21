@@ -224,7 +224,7 @@ class SourceOutcomeTests(unittest.TestCase):
                     "area", "raw_price", "price", "price_uncertain", "undisclosed", "spaces",
                 )}
                 row = case.run_listing(source, detail, **fields)
-                self.assertEqual(row["conclusion"], "待核查")
+                self.assertEqual(row["conclusion"], "不通过")
                 self.assertNotRegex(row["notes"], "未披露|面议|未抓到")
                 self.assertRegex(row["notes"], "周期|计价|范围|区间|单位")
                 pipeline.smarty.verify_address.assert_not_called()

@@ -122,7 +122,7 @@ class ParallelDispatchTests(unittest.TestCase):
         self.assertEqual(checks, [True])
         second.assert_not_called()
         row, = store.list_records()
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertIn("月租", row["notes"])
         self.assertEqual(row["quality"]["comparisons"][0]["monthly"], 1800)
 
@@ -135,7 +135,7 @@ class ParallelDispatchTests(unittest.TestCase):
 
         def save(record_id, **fields):
             result = update(record_id, **fields)
-            if fields.get("conclusion") == "待核查" and "月租" in fields.get("notes", ""):
+            if fields.get("conclusion") == "不通过" and "月租" in fields.get("notes", ""):
                 checked.set()
             return result
 

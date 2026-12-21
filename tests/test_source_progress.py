@@ -5,6 +5,7 @@ from unittest.mock import patch
 import tests
 from server import pipeline
 from server.source_progress import SourceProgress, detail_issue
+from server.source_recovery import SourceRecovery
 from tests import test_listing_pipeline as fixtures
 from tests.test_denied_pipeline import _result, _success
 
@@ -36,10 +37,41 @@ class SourceProgressTests(unittest.TestCase):
         self.assertEqual(detail_issue({"unverified_address": True, "retryable": True}),
                          "详情页正文或地址未就绪")
 
+    def test_recovery_clears_only_its_own_phase_issue_and_timer(self):
+        progress = SourceProgress()
+        progress.begin_city("Mesa", {"crexi": "Crexi"})
+        progress.cooling("crexi", "列表", "HTTP 403", 60)
+        progress.cooling("crexi", "详情", "HTTP 429", 180)
+        progress.update("crexi", add={"reading": 1})
+        progress.detail_result("crexi", {"address": "123 Main St, Mesa, AZ"})
+        row = progress.snapshot()["rows"]["crexi"]
+        self.assertIn("列表 HTTP 403", row["issue"])
+        self.assertNotIn("429", row["issue"])
+        self.assertEqual(row["detail_retry_at"], 0)
+        self.assertGreater(row["list_retry_at"], 0)
+        progress.list_recovered("crexi")
+        row = progress.snapshot()["rows"]["crexi"]
+        self.assertEqual((row["issue"], row["list_retry_at"]), ("", 0))
+        progress.cooling("crexi", "列表", "HTTP 403", 60)
+        progress.list_issue("crexi", "HTTP 403", blocked=True)
+        self.assertEqual(progress.snapshot()["rows"]["crexi"]["list_retry_at"], 0)
+
+    def test_another_phase_can_restore_shared_source_without_erasing_other_failure(self):
+        progress = SourceProgress()
+        progress.begin_city("Mesa", {"crexi": "Crexi"})
+        progress.list_issue("crexi", "列表地址尚未核实")
+        progress.cooling("crexi", "详情", "HTTP 403", 60)
+        progress.source_recovered("crexi")
+        row = progress.snapshot()["rows"]["crexi"]
+        self.assertEqual((row["detail"], row["detail_retry_at"], row["detail_issue"]), ("等待补抓", 0, ""))
+        self.assertIn("列表地址尚未核实", row["issue"])
+
     def test_blocked_list_and_blocked_detail_are_separate(self):
         fixtures.ListingPipelineTests.setUp(self)
         runner = pipeline.TaskRunner("offline", dict(
             city="Birmingham", state="AL", source="loopnet,crexi", workers=2, target=3))
+        # 本测试仅核对状态分离，恢复重试由专门的集成测试验证。
+        runner._source_recovery = SourceRecovery(delays=())
         snapshots = []
 
         def detail(url):

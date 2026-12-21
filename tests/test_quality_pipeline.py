@@ -39,7 +39,7 @@ class QualityTests(unittest.TestCase):
         obs.observe(dict(address=UNIT.replace("Suite ", "#"), area="1200", price="$1700/MO"), "crexi")
         with patch.object(pipeline, "Observations", return_value=obs):
             row = self.run_case({"spaces": [fx.suite(102, 1200, 1500)]})
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertEqual(row["quality"]["terms"]["base_monthly"], 1500)
         self.assertEqual(row["quality"]["comparisons"][0]["monthly"], 1700)
         self.assertIn("月租", row["notes"])
@@ -55,7 +55,7 @@ class QualityTests(unittest.TestCase):
     def test_disputed_total_is_not_definitely_over_budget(self):
         bad = dict(fx.suite(102, 1200, 2800), rate="$15/SF/YR")
         row = self.run_case({"spaces": [bad]})
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertIsNone(row["quality"]["terms"]["base_monthly"])
         pipeline.smarty.verify_address.assert_not_called()
 
@@ -63,7 +63,7 @@ class QualityTests(unittest.TestCase):
         pipeline.smarty.verify_address.return_value = dict(status="pass", message="test",
                                                           standard_address=BASE)
         row = self.run_case({"spaces": [fx.suite(102, 1200, 1500)]}, address=UNIT)
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertEqual(row["address"], UNIT)
         pipeline.streetview.check_street_view.assert_not_called()
         self.lookup.assert_not_called()
@@ -82,7 +82,7 @@ class QualityTests(unittest.TestCase):
     def test_missing_unit_does_not_invent_a_suite(self):
         pipeline.smarty.verify_address.return_value = dict(status="fail", message="Missing suite")
         row = self.run_case({"price": "$1250/MO", "area": "750"})
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         pipeline.smarty.api_mine_suites.assert_not_called()
         pipeline.smarty.web_mine_suites.assert_not_called()
 

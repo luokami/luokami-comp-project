@@ -124,7 +124,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_incomplete_does_not_prove_over_budget(self):
         row = self.run_listing("loopnet", dict(spaces=[fx.suite(1, 3000, 5000)], spaces_incomplete=True))
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertTrue(row["quality"]["spaces_incomplete"])
 
     def test_already_leased_is_not_unknown(self):
@@ -143,6 +143,6 @@ class PipelineTests(unittest.TestCase):
     def test_contradictory_detail_blocks_anonymous_api_quote(self):
         row = self.run_listing("crexi", dict(spaces=[fx.suite(1, 1200, None, term_conflicts=["报价冲突"])]),
                                spaces=[dict(name="套间 1", size="1200", monthly=850)])
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertIn("报价冲突", row["quality"]["conflicts"])
         pipeline.smarty.verify_address.assert_not_called()

@@ -246,9 +246,11 @@ def _matches_listing(address, suite_name, other):
     return requested == listed
 
 
-def _via_crexi(address: str, suite_name: str = "") -> dict:
+def _via_crexi(address: str, suite_name: str = "", *, source_read=None) -> dict:
     """Crexi 按地址查同楼盘 → 详情页（登录态下电话可见）。"""
-    hit = crexi.lookup_suites_by_address(address) or {}
+    def read(operation):
+        return source_read("crexi", operation) if source_read is not None else operation()
+    hit = read(lambda: crexi.lookup_suites_by_address(address)) or {}
     if not hit or hit.get("blocked") or hit.get("gone") or hit.get("status") == "fail":
         return {}
     # Crexi 的搜索接口已核对楼栋。传入完整地址或任何套间时仍要求原始地址证据。
@@ -260,7 +262,7 @@ def _via_crexi(address: str, suite_name: str = "") -> dict:
     merge_contact(result, hit or {})
     if url and not (result.get("phone") and result.get("email")):
         try:
-            info = crexi.fetch_broker_info(url)
+            info = read(lambda: crexi.fetch_broker_info(url))
         except Exception:
             info = {}  # 详情页不可用时保留接口已确认的字段
         if (info and not info.get("gone") and not info.get("blocked") and info.get("status") != "fail"
@@ -269,7 +271,7 @@ def _via_crexi(address: str, suite_name: str = "") -> dict:
     return result if result.get("phone") or result.get("email") else {}
 
 
-def lookup_contact(address: str, exclude_source: str = "", tag: str = "cross", *, suite_name: str = "") -> dict:
+def lookup_contact(address: str, exclude_source: str = "", tag: str = "cross", *, suite_name: str = "", source_read=None) -> dict:
     """按地址交叉查经纪人联系方式。返回 {} 表示没查到。
 
     顺序：Crexi（登录态详情页）。LoopNet 详情页通道已停用（额度留给搜索页出候选）。
@@ -279,7 +281,8 @@ def lookup_contact(address: str, exclude_source: str = "", tag: str = "cross", *
     if not addr or not re.search(r"\d", addr):
         return {}
     if exclude_source != "crexi":
-        r = _via_crexi(addr, suite_name)
+        r = (_via_crexi(addr, suite_name) if source_read is None else
+             _via_crexi(addr, suite_name, source_read=source_read))
         if r.get("phone") or r.get("email"):
             return r
     return {}

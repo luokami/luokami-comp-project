@@ -311,7 +311,7 @@ class Evidence:
                   and peer.get("agent") and self.card.get("agent")):
                 self.merge(peer, "同套间")
 
-    def supplement(self, detail, stopped):
+    def supplement(self, detail, stopped, *, source_read=None):
         """At most one broker page and one cross-source lookup per qualified record."""
         if self.broker_context.get("identity_conflict"):
             return
@@ -336,7 +336,8 @@ class Evidence:
                 c.get("agent") or (self.unit and (c.get("phone") or c.get("email")))):
             attempt("Crexi", lambda: cross_lookup.lookup_contact(
                 c["address"], exclude_source=c["source"],
-                suite_name=f"Suite {self.unit}" if self.unit else c.get("suite_name", "")))
+                suite_name=f"Suite {self.unit}" if self.unit else c.get("suite_name", ""),
+                **({"source_read": source_read} if source_read is not None else {})))
 
     def collect_phone(self, cache, stopped, *, allow_paid=False):
         """在本次核查内收齐电话。已取得邮箱不表示有电话，不跨人拼接。"""

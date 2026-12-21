@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import quote_plus
 
 from .. import browser, config
+from ..addrutil import without_unit
 
 _STRIP_RE = re.compile(r"\b(suite|ste|room|rm|unit|#)\s*[\w-]+", re.I)
 
@@ -157,7 +158,9 @@ def _throttle() -> None:
 
 
 def _strip_unit(address: str) -> str:
-    return _STRIP_RE.sub(" ", address).strip(" ,")
+    street = without_unit(address)
+    street = re.sub(r"\s*,\s*,\s*", ", ", street)
+    return re.sub(r"(\b\d{5})-\d{4}$", r"\1", street).strip(" ,")
 
 
 def _wait_human_gate(page, timeout_ms: int = 30000) -> None:
@@ -559,7 +562,7 @@ def check_duplicates(address: str, tag: str = "oc", force: bool = False) -> dict
             _throttle()
             n, got_shot, msg = browser.read_with_recovery(
                 lambda: _query_once(q, tag if attempt == 1 else f"{tag}b"))
-            shot = got_shot or shot
+            shot = (got_shot or "") if n is not None else (got_shot or shot)
             if n is not None:
                 break
             if attempt == 1:

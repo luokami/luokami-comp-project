@@ -19,7 +19,7 @@
     --border-strong: #cfd4e0;
     --ok: #0f7a4a;  --ok-soft: #e8f6ee;     /* 通过 */
     --bad: #c0281d; --bad-soft: #fdecea;    /* 不通过 */
-    --warn: #a35c07; --warn-soft: #fef3c7;  /* 待人工 / 警告 */
+    --warn: #a35c07; --warn-soft: #fef3c7;  /* 警告 */
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: "Segoe UI", "Microsoft YaHei", Arial, sans-serif; background: var(--bg); color: var(--ink); }
@@ -65,6 +65,22 @@
   .btn.red { background: var(--bad); } .btn.red:hover { background: #9c2017; }
   .btn.sm { padding: 6px 14px; font-size: 13px; }
   .note { margin-top: 16px; font-size: 13px; color: var(--muted); line-height: 1.7; }
+
+  /* 单地址取证 */
+  #addressForm { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; }
+  #addressForm .field { flex: 1 1 360px; min-width: 0; }
+  #addressForm .refresh-option { display: flex; align-items: center; gap: 6px; min-height: 40px; font-size: 14px; }
+  #addressNotice { color: var(--bad); }
+  #addressNotice:empty, #addressSummary:empty { display: none; }
+  #addressSummary { white-space: pre-line; overflow-wrap: anywhere; }
+  #addressCards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 14px; }
+  #addressCards article { min-width: 0; overflow-wrap: anywhere; }
+  #addressCards header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  #addressCards h3 { font-size: 15px; }
+  #addressCards .note { margin-top: 8px; }
+  #addressCards .origin { color: var(--brand-dark); }
+  #addressCards img { display: block; margin-top: 12px; width: 100%; aspect-ratio: 16/10; object-fit: contain;
+                      background: var(--bg); border-radius: 8px; cursor: zoom-in; }
 
   /* 超级轮次城市选择 */
   .city-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px;
@@ -195,8 +211,14 @@
   .quality div { overflow-wrap:anywhere; min-width:215px; }
   .record-details summary::marker { color: #64748b; }
   .record-details div { margin: 6px 0 8px; white-space: pre-wrap; line-height: 1.45; max-width: 520px; }
-  .review-tag { display:inline-block; margin-top:5px; padding:2px 8px; border-radius:10px;
-                background:#fef3c7; color:#92400e; font-size:12px; font-weight:600; }
+  .badge-history { color:var(--muted); font-size:12px; }
+  #retryDialog { width:min(470px,94vw); max-height:90dvh; margin:auto; color:var(--ink); }
+  #retryDialog::backdrop { background:#0f172a70; }
+  #retryDialog p { margin-bottom:12px; font-size:14px; line-height:1.6; overflow-wrap:anywhere; }
+  #retryDialog [hidden] { display:none; }
+  #retryDialog footer { display:flex; justify-content:flex-end; gap:10px; margin-top:18px; }
+  #retryError { color:var(--bad); }
+  #retryError:empty { display:none; }
 
   /* ---------- 任务进度总览 ---------- */
   .proxy-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px;
@@ -313,8 +335,8 @@
   <div class="tabs">
     <button class="tab active" data-page="new">新建核查任务</button>
     <button class="tab" data-page="records">核查记录 <span class="badge" id="recBadge">0</span></button>
-    <button class="tab" data-page="review">待人工复核 <span class="badge" id="reviewBadge">0</span></button>
     <button class="tab" data-page="known">收录地址表</button>
+    <button class="tab" data-page="address">地址取证</button>
   </div>
 
   <!-- 新建任务 -->
@@ -394,8 +416,8 @@
         <button class="btn red" id="stopBtn" style="display:none">终止任务</button>
         <span class="hint" id="taskMeta"></span>
       </div>
-      <p class="note">通过条件：挂牌为独立办公室且无明显商铺特征、地址真实、月费不超预算、Google Maps 基本对应。明确楼下有营业铺面则排除。同址注册公司数量须≤5；邮政投递标记仅作提示；缺证据或网络故障继续补查。<br>
-        Crexi 未登录时详情页电话/邮箱被打码，这两项会留空（价格/面积/套间/经纪公司照常抓取），需要联系方式时用 LoopNet 跑或人工补。</p>
+      <p class="note">通过条件：独立办公室、地址核实、费用符合预算，同址注册公司不超过 5 家。明确的街景、地址或报价冲突仍会拦截。其他条件满足时，仅街景 AI 证据不足可通过。网络或接口故障可在核查记录中重试。<br>
+        Crexi 未登录时详情页电话、邮箱可能被打码，未取得的联系方式会留空。</p>
 
       <!-- 任务进度总览：时间 + 通过数 + 预计剩余 -->
       <div class="panel" id="progressCard" style="display:none">
@@ -428,7 +450,7 @@
           <div class="source-scroll">
             <table aria-label="各数据源核查进度">
               <thead><tr><th>数据源</th><th>列表页</th><th>详情页</th><th>当前核查</th>
-                <th class="qty">候选</th><th class="qty">开始核查</th><th class="qty">待重试</th>
+                <th class="qty">候选</th><th class="qty">开始核查</th><th class="qty">重试</th>
                 <th class="qty">通过</th><th class="qty">通过率</th><th>本市最近异常</th><th>最近动态</th></tr></thead>
               <tbody id="sourceRows"></tbody>
             </table>
@@ -449,7 +471,7 @@
         <div class="evidence-head">
           <h3 id="evidenceTitle">本次任务 · 房源原图</h3>
           <span id="evidenceCounts" aria-live="polite"></span>
-          <button type="button" class="btn sm gray" id="photoToggle" hidden aria-expanded="true" aria-controls="photoBody">收起原图</button>
+          <button type="button" class="btn sm gray" id="photoToggle" aria-expanded="true" aria-controls="photoBody">收起原图</button>
         </div>
         <div id="photoBody">
           <div class="evidence-list" id="evidenceRecords"></div>
@@ -466,6 +488,30 @@
     </div>
   </div>
 
+  <!-- 地址取证 -->
+  <div class="page" id="page-address">
+    <div class="card">
+      <form id="addressForm">
+        <div class="field">
+          <label for="addressInput">美国地址（含门牌号、街道、城市、州和邮编，有套间号请一并填写）</label>
+          <input id="addressInput" required maxlength="300" placeholder="例如 123 Main St, Ste 200, Madison, WI 53703">
+        </div>
+        <label class="refresh-option"><input type="checkbox" id="addressRefresh" autocomplete="off" disabled>重新生成截图</label>
+        <button class="btn" id="addressStart" type="submit" disabled>正在同步…</button>
+      </form>
+      <p class="note">优先复用核查记录和历史取证中的 Smarty、Google 街景、OpenCorporates 截图，只补缺图。复用的历史结果未经本次重新核验。<br>
+        勾选“重新生成截图”会忽略已有图片，仍会使用有效的 Smarty 和查重数据缓存。补图或重新生成可能消耗 Smarty 查询额度。<br>
+        不调用付费 AI，结果不会自动进入通过池。提交后可关闭页面，返回此页查看最近一次取证。</p>
+      <p class="note" role="alert" id="addressNotice"></p>
+      <div class="pg-dispatch" role="status" id="addressSummary"></div>
+    </div>
+    <div id="addressCards">
+      <article class="panel" id="address-smarty"></article>
+      <article class="panel" id="address-streetview"></article>
+      <article class="panel" id="address-opencorporates"></article>
+    </div>
+  </div>
+
   <!-- 核查记录 -->
   <div class="page" id="page-records">
     <div class="card">
@@ -477,9 +523,7 @@
             <option value="通过" selected>通过（成功档案）</option>
             <option value="">全部结论</option>
             <option value="不通过">不通过</option>
-            <option value="待重试">待重试（核查未完成）</option>
-            <option value="待核查">待核查（报价信息不足）</option>
-            <option value="待人工">待人工</option>
+            <option value="待重试">重试（核查未完成）</option>
             <option value="核查中">核查中（任务正在处理）</option>
           </select>
           <select id="recSource" style="padding:6px 8px;font-size:13px;border:1px solid var(--border-strong);border-radius:8px">
@@ -501,7 +545,6 @@
           </label>
           <button class="btn sm gray" id="recSearch">搜索</button>
           <button class="btn sm gray" id="recReset">重置</button>
-          <button class="btn sm" id="addRecBtn">新增记录</button>
           <button class="btn sm" id="pickTodayBtn" title="勾选该日期已展开的记录">选中该日期（已展开）</button>
           <input id="recIdRange" type="text" placeholder="ID范围 如 1-100 或 1,3,5-8" style="padding:6px 8px;font-size:13px;border:1px solid var(--border-strong);border-radius:8px;width:210px" title="支持范围 1-100、逗号分隔 1,3,5-8">
           <button class="btn sm" id="pickByIdBtn">按ID选中</button>
@@ -553,10 +596,31 @@
     </footer>
   </dialog>
 
-  <!-- 记录新增/编辑弹窗 -->
+  <dialog id="retryDialog" class="card" aria-labelledby="retryTitle">
+    <form id="retryForm">
+      <h3 class="sec" id="retryTitle">重试此房源</h3>
+      <p id="retryAddress"></p>
+      <p id="retryPhase"></p>
+      <p id="retrySaved"></p>
+      <div id="retryBudget" class="grid" hidden>
+        <div class="field"><label for="retryMin">最低月租（美元）</label>
+          <input id="retryMin" type="number" min="0" step="any" required autocomplete="off"></div>
+        <div class="field"><label for="retryMax">最高月租（美元）</label>
+          <input id="retryMax" type="number" min="0" step="any" required autocomplete="off"></div>
+      </div>
+      <p class="note">只重试这一条记录。重试可能消耗 Smarty、街景 AI 等服务额度。</p>
+      <p id="retryError" role="alert"></p>
+      <footer>
+        <button type="button" class="btn gray" id="retryCancel">取消</button>
+        <button type="submit" class="btn" id="retrySubmit">确认重试</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- 记录编辑弹窗 -->
   <div id="recModal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:98; align-items:center; justify-content:center">
     <div class="card" style="width:560px; max-height:88vh; overflow-y:auto">
-      <h3 class="sec" id="recModalTitle">新增记录</h3>
+      <h3 class="sec" id="recModalTitle">编辑记录</h3>
       <div class="grid">
         <div class="field" style="grid-column:1/-1"><label>地址 *</label><input id="mAddress" placeholder="6795 E Tennessee Ave Ste 331, Denver CO 80224"></div>
         <div class="field"><label>价格（$/月）</label><input id="mPrice"></div>
@@ -565,14 +629,6 @@
         <div class="field"><label>电话</label><input id="mPhone"></div>
         <div class="field" style="grid-column:1/-1"><label>邮箱</label><input id="mEmail"></div>
         <div class="field" style="grid-column:1/-1"><label>网址（房源链接 LoopNet / Crexi）</label><input id="mUrl"></div>
-        <div class="field"><label>结论</label>
-          <select id="mConclusion" style="width:100%;padding:10px 12px;font-size:14px;border:1px solid var(--border-strong);border-radius:8px">
-            <option>待人工</option><option>通过</option><option>不通过</option><option>待核查</option><option>待重试</option><option>核查中</option>
-          </select></div>
-        <div class="field"><label>已复核</label>
-          <select id="mReviewed" style="width:100%;padding:10px 12px;font-size:14px;border:1px solid var(--border-strong);border-radius:8px">
-            <option value="0">否</option><option value="1">是</option>
-          </select></div>
         <div class="field" style="grid-column:1/-1"><label>备注</label><textarea id="mNotes" rows="3"></textarea></div>
       </div>
       <div style="margin-top:16px; display:flex; gap:10px; justify-content:flex-end">
@@ -582,11 +638,11 @@
     </div>
   </div>
 
-  <!-- 人工复核弹窗 -->
+  <!-- 房源图片与导出选图 -->
   <div id="reviewModal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,.55); z-index:99; align-items:center; justify-content:center">
     <div class="card" style="width:min(1100px,94vw); max-height:92vh; overflow-y:auto">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:12px">
-        <h3 class="sec" id="reviewTitle">人工复核</h3>
+        <h3 class="sec" id="reviewTitle">房源图片</h3>
         <button class="btn gray" id="reviewClose">关闭</button>
       </div>
       <div id="reviewSummary" class="steps" style="margin-bottom:12px"></div>
@@ -595,23 +651,6 @@
         <span class="steps">勾选要导出的街景，重复图自动保留较清晰的一张。仅保存选图不会改变核查结论。</span>
       </div>
       <div id="reviewShots" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px"></div>
-      <div style="margin-top:16px; display:flex; gap:10px; justify-content:flex-end; flex-wrap:wrap">
-        <button class="btn gray" id="reviewKeep">保持待人工</button>
-        <button class="btn red" id="reviewReject">人工判定不通过</button>
-        <button class="btn" id="reviewPass">人工判定通过</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- 待人工复核专页 -->
-  <div class="page" id="page-review">
-    <div class="card">
-      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px">
-        <h3 class="sec">待人工复核</h3>
-        <button class="btn sm" onclick="openRecModal(null)">新增人工核查</button>
-      </div>
-      <div class="steps" style="margin-bottom:12px">这里集中展示自动化证据不足、但没有明确否定证据的记录。请结合房源照片、街景照片、建筑轮廓和入口特征判断。此页面支持新增、查看、修改、删除。</div>
-      <div id="reviewQueue"><div class="empty">加载中...</div></div>
     </div>
   </div>
 
@@ -831,8 +870,9 @@ document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
   t.classList.add("active");
   $("#page-" + t.dataset.page).classList.add("active");
   if (t.dataset.page === "records") loadRecords();
-  if (t.dataset.page === "review") loadReviewQueue();
   if (t.dataset.page === "known") loadKnown();
+  if (t.dataset.page === "address") syncAddressEvidence();
+  else clearTimeout(addressTimer);
 });
 
 /* ---------- 灯箱 ---------- */
@@ -926,10 +966,10 @@ document.addEventListener("error", e => {
         if (more) more.open = true;
       }
     }
-    t.replaceWith(document.createTextNode("图片加载失败，请重新打开复核查看"));
+    t.replaceWith(document.createTextNode("图片加载失败，请重新打开查看"));
     return;
   }
-  if (t.tagName === "IMG" && (t.classList.contains("thumb") || t.closest("#shots"))) {
+  if (t.tagName === "IMG" && (t.classList.contains("thumb") || t.closest("#shots") || t.closest("#addressCards"))) {
     const s = document.createElement("span");
     s.className = "shot-missing";
     s.textContent = "截图缺失";
@@ -946,7 +986,7 @@ function setPhotosOpen(open) {
 }
 $("#photoToggle").onclick = () => setPhotosOpen($("#photoBody").hidden);
 function resetEvidence(taskId, previous = false) {
-  $("#photoToggle").hidden = !previous;
+  $("#photoToggle").hidden = false;
   setPhotosOpen(!previous);
   gallery = {taskId, records: new Map(), screenshots: new Set(), withPhotos: 0, photos: 0};
   $("#taskEvidence").hidden = false;
@@ -1041,7 +1081,7 @@ function showPhotoCount(card) {
   const list = images.size ? $("#evidenceRecords") : $("#noPhotoRecords");
   if (el.parentNode !== list) list.appendChild(el);
   const meta = el.querySelector(".evidence-meta");
-  meta.textContent = ["#" + row.id, row.source, row.conclusion, images.size && images.size + " 张原图"].filter(Boolean).join(" · ");
+  meta.textContent = ["#" + row.id, row.source, conclusionLabel(row.conclusion), images.size && images.size + " 张原图"].filter(Boolean).join(" · ");
   const note = el.querySelector(".evidence-empty");
   note.hidden = images.size > 0;
   if (!images.size) note.textContent = card.failed.size && row.photos?.length
@@ -1337,13 +1377,7 @@ $("#startBtn").onclick = async () => {
                                        body: JSON.stringify(body)});
   if (!r.ok) return alert((await r.json()).detail || "启动失败");
   const {task_id} = await r.json();
-  running = true;
-  $("#startBtn").disabled = true; $("#stopBtn").style.display = "";
-  resetEvidence(task_id);
-  $("#log").textContent = ""; setLogOpen(false);
-  startedAt = Date.now() / 1000;
-  stat = {approved: 0, target: body.target || 0, processed: 0, cityIndex: 0, cityTotal: 0, cityName: ""};
-  $("#taskMeta").textContent = (stateScope
+  const summary = (stateScope
       ? (pickedCities.length
           ? body.state + " · " + pickedCities.length + " 个城市（" + pickedCities.slice(0, 3).join("、")
             + (pickedCities.length > 3 ? " 等" : "") + "）"
@@ -1351,12 +1385,27 @@ $("#startBtn").onclick = async () => {
       : body.city + ", " + body.state)
     + " · " + (body.price_min || 0) + "-" + (body.price_max || 0) + "$/月 · "
     + body.workers + " 个工人 · 目标 " + body.target + " 条通过";
-  resetWorkerPanel(body.workers);
+  followNewTask(task_id, summary, body.workers, body.target);
+};
+function followNewTask(taskId, summary, workers, target) {
+  if (running && es?._taskId === taskId) return;
+  es?.close();
+  running = true;
+  $("#startBtn").disabled = true;
+  $("#stopBtn").style.display = "";
+  $("#stopBtn").disabled = false;
+  $("#stopBtn").textContent = "终止任务";
+  resetEvidence(taskId);
+  $("#log").textContent = ""; setLogOpen(false);
+  startedAt = Date.now() / 1000;
+  stat = {approved: 0, target, processed: 0, cityIndex: 0, cityTotal: 0, cityName: ""};
+  $("#taskMeta").textContent = summary;
+  resetWorkerPanel(workers);
   renderSources(null);
   renderProgress("运行中");
-  listen(task_id);
+  listen(taskId);
   startTimers();
-};
+}
 $("#stopBtn").onclick = () => {
   if (!es || !es._taskId) return;
   $("#stopBtn").disabled = true;
@@ -1625,7 +1674,7 @@ $("#pickTodayBtn").onclick = () => {
   if (!n) return alert(`当前列表里没有 ${date} 的记录（可先把结论筛选切到「全部结论」）`);
 };
 /* 按记录显示 ID 范围勾选，如 1-100 / 1,3,5-8。
-   显示 ID 是当前结论筛选（通过/不通过/待人工）列表内的独立序号，
+   显示 ID 是当前结论筛选列表内的独立序号，
    按当前筛选结果解析，含尚未展开的记录 */
 $("#pickByIdBtn").onclick = () => {
   let ids;
@@ -1678,24 +1727,28 @@ $("#clearHistoryBtn").onclick = async () => {
 };
 
 /* 计数条：各结论条数 + 当前列表条数；点某一条即切换筛选 */
+function isRetry(value) { return value === "待重试" || value === "重试"; }
+function isHistorical(value) { return value === "待人工" || value === "待核查"; }
+function conclusionLabel(value) {
+  return isRetry(value) ? "重试" : isHistorical(value) ? "历史 · " + value : value;
+}
 function renderRecStats(s, matched, shown) {
   const box = $("#recStats");
   if (!box) return;
   s = s || {};
   const cur = $("#recFilter").value;
+  const historical = (s["待人工"] || 0) + (s["待核查"] || 0);
   const items = [["", "全部", s.total || 0, "total"],
                  ["通过", "通过", s["通过"] || 0, "pass"],
                  ["不通过", "不通过", s["不通过"] || 0, "fail"],
-                 ["待人工", "待人工", s["待人工"] || 0, "pend"],
-                 ["待重试", "待重试", s["待重试"] || 0, "pend"],
-                 ["待核查", "待核查", s["待核查"] || 0, "pend"],
+                 ["待重试", "重试", (s["待重试"] || 0) + (s["重试"] || 0), "pend"],
                  ["核查中", "核查中", s["核查中"] || 0, "run"]];
   box.innerHTML = items.map(([v, label, n, cls]) =>
       `<button class="rec-stat ${cls}${cur === v ? " on" : ""}" data-f="${v}">` +
       `<span class="dot"></span>${label} <b>${n}</b></button>`).join("")
     + `<span class="rec-count">当前筛选 ${matched} 条`
     + (shown < matched ? ` · 已显示 ${shown} 条` : "")
-    + (s.reviewed ? ` · 已人工复核 ${s.reviewed} 条` : "") + "</span>";
+    + (historical ? ` · 全部记录含 ${historical} 条历史旧状态` : "") + "</span>";
   box.querySelectorAll(".rec-stat").forEach(btn => {
     btn.onclick = () => { $("#recFilter").value = btn.dataset.f; loadRecords(); };
   });
@@ -1836,7 +1889,7 @@ function renderMailPath(row, count) {
     const meta = [at && Number.isFinite(at.getTime()) ? at.toLocaleString("zh-CN") : "",
                   mailDuration(trace?.ms) && "总耗时 " + mailDuration(trace.ms)].filter(Boolean).join(" · ");
     const summary = '<div class="mail-summary"><b>' + esc(row.address || "未记录地址") + '</b><p>' +
-      [row.source, row.agent, row.conclusion].filter(Boolean).map(esc).join(" · ") + '</p>电话　' +
+      [row.source, row.agent, conclusionLabel(row.conclusion)].filter(Boolean).map(esc).join(" · ") + '</p>电话　' +
       (mailMissing(row.phone) ? '—' : esc(row.phone)) + '<br>当前邮箱　' +
       (mailMissing(row.email) ? '—' : esc(row.email) + '<p>邮箱来源　' + esc(source || "未记录") + proof + '</p>') +
       (row.conclusion === "通过" && row.direct_links?.email && row.direct_links?.phone ?
@@ -2080,8 +2133,9 @@ async function loadRecords(reset = true, signal = undefined) {
       html += `<tr style="background:#eef2ff"><td colspan="13" style="padding:7px 12px;font-weight:700;font-size:13px;color:#3730a3">
         📅 ${rdate}${rdate === today ? "（今天）" : ""} · ${esc(String((recs.filter(x => (x.created_at || "").slice(0, 10) === rdate)).length))} 条</td></tr>`;
     }
-    const badge = r.conclusion === "通过" ? "badge-pass" : r.conclusion === "不通过" ? "badge-fail" : "badge-pending";
-    // 原图和选出的街景分开显示，其他方向留在复核页。
+    const badge = r.conclusion === "通过" ? "badge-pass" : r.conclusion === "不通过" ? "badge-fail"
+      : isHistorical(r.conclusion) ? "badge-history" : "badge-pending";
+    // 原图和选出的街景分开显示，其他方向留在图片弹窗。
     const allShots = r.screenshots || [];
     const low = p => String(p).toLowerCase();
     const pick = pred => allShots.find(p => pred(low(p)));
@@ -2106,14 +2160,15 @@ async function loadRecords(reset = true, signal = undefined) {
       <td class="steps record-details">
         ${qualityDetails(r.quality)}
         ${r.price_history?.length ? `<details><summary>历次核查（${r.price_history.length}）</summary>
-          ${r.price_history.slice().reverse().map(old => `<div>${esc((old.created_at || "").replace("T", " "))}　${esc(old.source)}　${esc(old.conclusion)}
+          ${r.price_history.slice().reverse().map(old => `<div>${esc((old.created_at || "").replace("T", " "))}　${esc(old.source)}　${esc(conclusionLabel(old.conclusion))}
             <br>${esc(old.address)}　${esc(old.price || "")}<br>${esc(old.notes || old.step1 || "")}</div>`).join("")}
         </details>` : ""}
         ${[["步骤1",r.step1],["步骤2",r.step2],["步骤3",r.step3],["步骤4",r.step4]].filter(x => x[1]).map(x => `<details><summary>${x[0]}</summary><div>${esc(x[1])}</div></details>`).join("")}
       </td>
-      <td><span class="${badge}">${esc(r.conclusion)}</span>${r.reviewed ? `<div class="review-tag">已人工复核</div>` : ""}${r.notes ? `<details class="record-details"><summary>查看备注</summary><div>${esc(r.notes)}</div></details>` : ""}</td>
-      <td>${shots}<button class="btn sm gray" style="margin-top:5px" onclick="openReview(${r.id})">查看图片与人工复核</button>${(r.conclusion === "通过" && !(r.step3 && r.step4)) || r.retry34 ? `<button class="btn sm" style="margin-top:5px" onclick="startRecheck34(${r.id})">补充街景核查</button>` : ""}</td>
+      <td><span class="${badge}">${esc(conclusionLabel(r.conclusion))}</span>${r.notes ? `<details class="record-details"><summary>查看备注</summary><div>${esc(r.notes)}</div></details>` : ""}</td>
+      <td>${shots}<button class="btn sm gray" style="margin-top:5px" onclick="openRecordPhotos(${r.id})">查看图片</button></td>
       <td style="white-space:nowrap">
+        ${isRetry(r.conclusion) ? `<button class="btn sm" onclick="openRetry(${r.id},this)" aria-haspopup="dialog">重试</button>` : ""}
         <button class="btn sm gray" onclick="exportOne(${r.id})">导出</button>
         <button class="btn sm gray" style="margin-top:4px" onclick="openRecModal(${r.id})">编辑</button>
         <button class="btn sm red" style="margin-top:4px" onclick="deleteRecord(${r.id}, ${JSON.stringify(r.address).replace(/"/g, "&quot;")})">删除</button>
@@ -2133,12 +2188,11 @@ async function loadRecords(reset = true, signal = undefined) {
   }
 }
 
-/* ---------- 记录增删改（弹窗） ---------- */
-let editingId = null;
-function showRecModal(id, rec) {
-  editingId = id || null;
-  $("#recModalTitle").textContent = id ? `编辑记录 #${id}` : "新增记录";
-  const r = rec || {};
+/* ---------- 编辑记录 ---------- */
+let editingId = null, editRequest = 0;
+function showRecModal(id, r) {
+  editingId = id;
+  $("#recModalTitle").textContent = `编辑记录 #${id}`;
   $("#mAddress").value = r.address || "";
   $("#mPrice").value = r.price || "";
   $("#mArea").value = r.area || "";
@@ -2146,13 +2200,10 @@ function showRecModal(id, rec) {
   $("#mPhone").value = r.phone || "";
   $("#mEmail").value = r.email || "";
   $("#mUrl").value = r.listing_url || "";
-  $("#mConclusion").value = r.conclusion || "待人工";
-  $("#mReviewed").value = r.reviewed ? "1" : "0";
   $("#mNotes").value = r.notes || "";
   $("#recModal").style.display = "flex";
 }
-function closeRecModal() { $("#recModal").style.display = "none"; editingId = null; }
-$("#addRecBtn").onclick = () => openRecModal(null);
+function closeRecModal() { editRequest++; $("#recModal").style.display = "none"; editingId = null; }
 $("#recCancel").onclick = closeRecModal;
 $("#recModal").addEventListener("click", e => { if (e.target.id === "recModal") closeRecModal(); });
 
@@ -2163,30 +2214,38 @@ async function loadOneRecord(id) {
   return response.json();
 }
 window.openRecModal = async id => {
-  if (id == null) return showRecModal(null);
+  if (!Number.isSafeInteger(id) || id <= 0) return;
+  const request = ++editRequest;
   try {
     const row = await loadOneRecord(id);
+    if (request !== editRequest) return;
     if (!row) return alert("记录不存在，请刷新列表");
     showRecModal(id, row);
   } catch {
-    alert("记录读取失败，请重试");
+    if (request === editRequest) alert("记录读取失败，请重试");
   }
 };
 
-/* ---------- 待人工视觉复核 ---------- */
-async function loadReviewQueue() {
-  const recs = await (await fetch("/api/records?conclusion=" + encodeURIComponent("待人工"))).json();
-  $("#reviewBadge").textContent = recs.length;
-  $("#reviewQueue").innerHTML = recs.length ? recs.map(r =>
-    `<div class="known-item" style="align-items:center; gap:12px">
-      <div style="flex:1"><b>${esc(r.address || "")}</b><div class="steps">${esc(r.source || "")}　${esc(r.price || "—")}　${esc(r.area || "—")}<br>${esc(r.notes || r.step3 || "待判断")}</div></div>
-      <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end">
-        <button class="btn sm" onclick="openReview(${r.id})">查看图片并决策</button>
-        <button class="btn sm gray" onclick="openRecModal(${r.id})">编辑</button>
-        <button class="btn sm red" onclick="deleteRecord(${r.id}, ${JSON.stringify(r.address).replace(/"/g, "&quot;")})">删除</button>
-      </div>
-    </div>`).join("") : `<div class="empty">暂无待人工记录</div>`;
-}
+$("#recSave").onclick = async () => {
+  if (!editingId) return;
+  const addr = $("#mAddress").value.trim();
+  if (!addr) return alert("地址必填");
+  const body = {
+    address: addr, price: $("#mPrice").value.trim(), area: $("#mArea").value.trim(),
+    agent: $("#mAgent").value.trim(), phone: $("#mPhone").value.trim(),
+    email: $("#mEmail").value.trim(), listing_url: $("#mUrl").value.trim(),
+    notes: $("#mNotes").value.trim(),
+  };
+  const request = editRequest;
+  const r = await fetch(`/api/records/${editingId}`, {
+    method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  });
+  if (request !== editRequest) return;
+  if (!r.ok) return alert((await r.json()).detail || "保存失败");
+  closeRecModal(); loadRecords();
+};
+
+/* ---------- 查看图片与导出选图 ---------- */
 let reviewingRecord = null;
 function shotName(path) { return String(path).split(/[\\/]/).pop(); }
 async function saveStreetViews(rec) {
@@ -2221,7 +2280,7 @@ function panoramaLink(path) {
 function reviewLabel(path) {
   const p = String(path).toLowerCase();
   if (p.includes("_photo_sv_ok_")) return "Google 街景 · 自动入选";
-  if (p.includes("_maps_review_")) return "Google 街景 · 待人工选图";
+  if (p.includes("_maps_review_")) return "Google 街景 · 候选视角";
   if (p.includes("_photo_sv")) return "Google 街景 · 旧版未复筛";
   if (p.includes("_maps_error")) return "Google Maps 访问异常";
   if (p.includes("photo")) return "数据源房源照片";
@@ -2230,13 +2289,12 @@ function reviewLabel(path) {
   if (p.includes("opencorp")) return "OpenCorporates 查重";
   return "核查截图";
 }
-window.openReview = async id => {
+window.openRecordPhotos = async id => {
   const r = await loadOneRecord(id);
   if (!r) return alert("记录不存在");
   reviewingRecord = r;
-  $("#reviewTitle").textContent = `人工复核 #${r.id}：${r.address || ""}`;
+  $("#reviewTitle").textContent = `房源图片 #${r.id}：${r.address || ""}`;
   $("#reviewSummary").innerHTML = `来源：${esc(r.source || "—")}　价格：${esc(r.price || "—")}　面积：${esc(r.area || "—")}<br>`
-    + (r.conclusion === "核查中" ? "<b>此条正在自动核查。保存后以人工结论为准，其他房源继续采集。</b><br>" : "")
     + `步骤3：${esc(r.step3 || "")}<br>备注：${esc(r.notes || "—")}`;
   const pics = [...new Set((r.screenshots || []).filter(Boolean))];
   const views = r.street_views || {};
@@ -2260,73 +2318,93 @@ window.openReview = async id => {
 };
 $("#reviewClose").onclick = () => { $("#reviewModal").style.display = "none"; reviewingRecord = null; };
 $("#reviewModal").addEventListener("click", e => { if (e.target.id === "reviewModal") $("#reviewClose").click(); });
-async function decideReview(conclusion) {
-  const rec = reviewingRecord;
-  if (!rec) return;
-  const label = conclusion === "通过" ? "通过" : conclusion === "不通过" ? "不通过" : "待人工";
-  if (label !== "待人工" && !confirm(`确认将该地址标记为“${label}”？`)) return;
-  if (!await saveStreetViews(rec) || rec !== reviewingRecord) return;
-  const resp = await fetch(`/api/records/${rec.id}`, {method: "PUT",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({conclusion: label, reviewed: 1, manual_review: true,
-      expected_created_at: rec.created_at, expected_listing_url: rec.listing_url, expected_address: rec.address,
-      ...(label === "待人工" ? {} : {notes: "人工复核" + label})})});
-  if (!resp.ok) return alert((await resp.json()).detail || "保存复核结果失败");
-  const saved = await resp.json();
-  if (reviewingRecord === rec) $("#reviewClose").click();
-  loadRecords();
-  loadReviewQueue();
-  const needsCheck = label === "通过" && !(rec.step3 && rec.step4);
-  if (saved.task_running || saved.recheck_running) {
-    return alert("已保存人工结论“" + label + "”。" +
-      (needsCheck ? "任务结束后可在核查记录里补充街景核查。" : ""));
+/* ---------- 单条重试 ---------- */
+let retryPlan = null, loadingRetry = false, startingRetry = false;
+window.openRetry = async (id, button) => {
+  if (loadingRetry || startingRetry || $("#retryDialog").open) return;
+  const row = mailRows.get(String(id));
+  if (!row || !isRetry(row.conclusion)) return alert("记录已变化，请刷新列表。");
+  loadingRetry = true;
+  button.disabled = true;
+  try {
+    const res = await fetch(`/api/records/${id}/retry`, {cache:"no-store", signal:AbortSignal.timeout(12000)});
+    const plan = await res.json().catch(() => ({}));
+    if (res.status === 404 && plan.detail === "Not Found") {
+      return alert("当前服务尚未加载单条重试功能，请在任务结束并更新服务后重试。");
+    }
+    if (!res.ok || !plan.eligible) return alert(plan.detail || plan.reason || "暂时无法重试，请刷新后再试。");
+    if (row !== mailRows.get(String(id)) || row.created_at !== plan.expected_created_at ||
+        row.address !== plan.address || !plan.expected_revision) {
+      return alert("记录已变化，请刷新列表后重新确认。");
+    }
+    if (!plan.requires_budget && (!Array.isArray(plan.budget) || plan.budget.length !== 2)) {
+      return alert("未取得本次重试预算，请刷新列表。");
+    }
+    retryPlan = {...plan, id};
+    $("#retryAddress").textContent = plan.address;
+    $("#retryPhase").textContent = plan.requires_budget
+      ? "这条历史记录没有保存预算。请填写月租范围，系统将按已保存的核查进度继续。"
+      : "重试内容：" + plan.label;
+    $("#retrySaved").hidden = plan.requires_budget;
+    $("#retrySaved").textContent = plan.requires_budget ? "" : `原月租预算：$${plan.budget[0]} – $${plan.budget[1]}`;
+    $("#retryBudget").hidden = !plan.requires_budget;
+    for (const field of [$("#retryMin"), $("#retryMax")]) {
+      field.value = "";
+      field.disabled = !plan.requires_budget;
+    }
+    $("#retryError").textContent = "";
+    $("#retryDialog").showModal();
+  } catch {
+    alert("无法获取重试信息，请检查服务连接。");
+  } finally {
+    loadingRetry = false;
+    button.disabled = false;
   }
-  if (needsCheck) await startRecheck34(rec.id);
-}
-async function startRecheck34(id) {
-  const st = await (await fetch("/api/status")).json().catch(() => ({}));
-  if (st.task_running || st.recheck_running) return alert("请等当前任务结束后再补充街景核查。");
-  if (!confirm("确认现在补充街景核查吗？")) return;
-  const rr = await fetch(`/api/records/${id}/recheck34`, {method: "POST"});
-  if (rr.ok) pollRecheck(id);
-  else alert((await rr.json().catch(() => ({}))).detail || "补充核查未能开始");
-}
-async function pollRecheck(id) {
-  alert("已开始补充街景核查，完成后会弹窗提示。");
-  const timer = setInterval(async () => {
-    let st;
-    try { st = await (await fetch("/api/status")).json(); } catch { return; }
-    if (st.recheck_running) return;
-    clearInterval(timer);
-    loadRecords();
-    const r = await loadOneRecord(id).catch(() => null);
-    if (!r) return;
-    let msg = `补充核查完成：\n步骤3：${r.step3 || "—"}\n步骤4：${r.step4 || "—"}`;
-    if (r.conclusion === "待人工") msg += "\n\n补充核查发现异常，该记录已退回待人工，请重新复核";
-    if (r.conclusion === "待重试") msg += "\n\n补充核查未完成，可在记录中重试步骤3/4。";
-    alert(msg);
-  }, 5000);
-}
-$("#reviewPass").onclick = () => decideReview("通过");
-$("#reviewReject").onclick = () => decideReview("不通过");
-$("#reviewKeep").onclick = () => decideReview("待人工");
-
-$("#recSave").onclick = async () => {
-  const addr = $("#mAddress").value.trim();
-  if (!addr) return alert("地址必填");
-  const body = {
-    address: addr, price: $("#mPrice").value.trim(), area: $("#mArea").value.trim(),
-    agent: $("#mAgent").value.trim(), phone: $("#mPhone").value.trim(),
-    email: $("#mEmail").value.trim(), listing_url: $("#mUrl").value.trim(),
-    conclusion: $("#mConclusion").value, reviewed: +$("#mReviewed").value,
-    notes: $("#mNotes").value.trim(),
-  };
-  const r = await fetch(editingId ? `/api/records/${editingId}` : "/api/records", {
-    method: editingId ? "PUT" : "POST",
-    headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
-  });
-  if (!r.ok) return alert((await r.json()).detail || "保存失败");
-  closeRecModal(); loadRecords();
+};
+$("#retryCancel").onclick = () => $("#retryDialog").close();
+$("#retryDialog").oncancel = event => { if (startingRetry) event.preventDefault(); };
+$("#retryDialog").onclose = () => { if (!$("#retryDialog").open) retryPlan = null; };
+$("#retryForm").onsubmit = async event => {
+  event.preventDefault();
+  if (!retryPlan || startingRetry || !$("#retryDialog").open) return;
+  const {id, address, expected_created_at, expected_revision, requires_budget} = retryPlan;
+  const payload = {expected_created_at, expected_revision};
+  const error = $("#retryError");
+  error.textContent = "";
+  if (requires_budget) {
+    const low = $("#retryMin").valueAsNumber, high = $("#retryMax").valueAsNumber;
+    if (!Number.isFinite(low) || !Number.isFinite(high) || low < 0 || high <= low) {
+      error.textContent = "请填写有效预算，最低月租不能小于 0，最高月租须高于最低月租。";
+      return;
+    }
+    payload.price_min = low;
+    payload.price_max = high;
+  }
+  startingRetry = true;
+  $("#retrySubmit").disabled = $("#retryCancel").disabled = true;
+  try {
+    const res = await fetch(`/api/records/${id}/retry`, {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload),
+      signal:AbortSignal.timeout(20000)
+    });
+    const started = await res.json().catch(() => ({}));
+    if (res.status >= 500) throw Error("unknown task state");
+    if (!res.ok) {
+      error.textContent = started.detail || started.reason || "重试未开始，请刷新列表后再试。";
+      return;
+    }
+    if (!started.task_id) throw Error("missing task id");
+    $("#retryDialog").close();
+    $('.tab[data-page="new"]').click();
+    followNewTask(started.task_id, "重试 · " + address, 1, 1);
+    $("#progressCard").scrollIntoView({block:"start"});
+  } catch {
+    $("#retryDialog").close();
+    alert("未能确认重试任务状态。请先刷新页面查看进度，避免重复提交。");
+  } finally {
+    startingRetry = false;
+    $("#retrySubmit").disabled = $("#retryCancel").disabled = false;
+  }
 };
 
 window.deleteRecord = async (id, addr) => {
@@ -2454,6 +2532,133 @@ $("#knownExcel").onchange = async () => {
                : (typeof res.detail === "string" ? res.detail : (res.detail && res.detail[0] && res.detail[0].msg) || "导入失败"));
   $("#knownExcel").value = "";
   loadKnown();
+};
+
+/* ---------- 地址取证 ---------- */
+const addressSources = {
+  smarty: "Smarty 地址验证",
+  streetview: "Google Maps 街景 · 建筑正面",
+  opencorporates: "OpenCorporates 同地址公司查重",
+};
+const addressLabels = new Map([
+  ["pending", ["尚未开始", "steps"]], ["running", ["正在获取", "badge-pending"]],
+  ["pass", ["成功", "badge-pass"]], ["fail", ["未通过", "badge-fail"]],
+  ["suspect", ["结果不明", "badge-pending"]], ["quota", ["额度不足", "badge-pending"]],
+  ["error", ["取证异常", "badge-fail"]], ["skipped", ["已跳过", "steps"]],
+]);
+let addressTimer, addressBusy = false, addressRetries = 0;
+function addressOrigin(step) {
+  if (!step.cached) return "本次生成";
+  const source = step.source === "record" ? "核查记录" : step.source === "evidence_cache" ? "历史取证"
+    : step.source === "opencorporates_cache" ? "同址查重缓存" : "历史截图";
+  const id = step.record_seq ? " #" + step.record_seq : step.record_id ? "（库 ID " + step.record_id + "）" : "";
+  const time = step.record_time && "记录时间 " + String(step.record_time).replace("T", " ");
+  return ["复用本地", source + id, time].filter(Boolean).join(" · ");
+}
+function renderAddressEvidence(job) {
+  let images = 0, reused = 0;
+  for (const [key, title] of Object.entries(addressSources)) {
+    const step = job.steps?.[key] || {status:"pending"};
+    const tile = $("#address-" + key);
+    const path = step.screenshot;
+    const [label, badge] = !path && step.status === "pass" ? ["有结果，缺截图", "badge-pending"]
+      : !path && step.status === "error" ? ["未取得截图", "badge-fail"]
+      : addressLabels.get(step.status) || ["状态未知", "steps"];
+    if (path) images++;
+    if (path && step.cached) reused++;
+    const originTitle = step.record_seq && step.record_id ? ` title="库 ID ${esc(step.record_id)}"` : "";
+    const html = `<header><h3>${title}</h3><span class="${badge}">${label}</span></header>`
+      + (path ? `<p class="note origin"${originTitle}>${esc(addressOrigin(step))}</p>` : "")
+      + (step.message ? `<p class="note">${esc(step.message)}</p>` : "")
+      + (path ? `<img alt="${title}截图" loading="lazy" decoding="async" src="${shotUrl(path, "preview")}" data-full="${shotUrl(path)}">` : "");
+    // 保留已加载的预览，避免轮询时反复请求图片。
+    if (tile.dataset.rendered !== html) {
+      tile.innerHTML = html;
+      tile.dataset.rendered = html;
+    }
+  }
+  const stage = job.stage === "local" ? "读取本地图片" : job.stage === "network" ? "检测网络" : addressSources[job.stage] || "准备取证";
+  const phase = job.running ? "正在进行 · " + stage : job.error ? "任务异常" : "取证结束";
+  $("#addressSummary").textContent = job.job_id
+    ? [`${phase} · 已获取 ${images}/3 张截图 · 复用本地 ${reused} 张 · 本次生成 ${images - reused} 张`, "查询地址　" + job.address,
+       job.standard_address && "标准地址　" + job.standard_address, job.error].filter(Boolean).join("\n")
+    : "";
+}
+renderAddressEvidence({});
+const addressRefresh = $("#addressRefresh");
+function addressStartLabel() {
+  $("#addressStart").textContent = addressRefresh.checked ? "重新生成截图" : "查看已有 / 补齐缺图";
+}
+addressRefresh.onchange = addressStartLabel;
+
+// 每次只发一个请求。提交结果不确定时只查询状态，避免再次扣费。
+async function syncAddressEvidence(address) {
+  const button = $("#addressStart"), notice = $("#addressNotice");
+  if (addressBusy || (address && button.disabled)) return;
+  const forceRefresh = !!(address && addressRefresh.checked);
+  if (forceRefresh && !confirm("确认忽略已有图片，重新生成全部截图？\n仍会使用有效的 Smarty 和查重数据缓存，可能额外消耗 Smarty 查询额度。")) return;
+  addressBusy = true;
+  clearTimeout(addressTimer);
+  button.disabled = addressRefresh.disabled = true;
+  if (address) {
+    addressRefresh.checked = false;
+    button.textContent = "正在提交…";
+    notice.textContent = "";
+    $("#addressInput").disabled = true;
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  let delay = 0;
+  try {
+    const response = await fetch("/api/address-evidence/" + (address ? "start" : "status"), {
+      signal: controller.signal, cache: "no-store",
+      ...(address && {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({address, force_refresh:forceRefresh})}),
+    });
+    const job = await response.json();
+    if (!response.ok) {
+      if (!address || response.status >= 500) throw new Error();
+      notice.textContent = typeof job.detail === "string" ? job.detail : "提交失败，请检查地址后重试。";
+      button.textContent = "正在同步…";
+      delay = 500;
+      return;
+    }
+    if (typeof job.running !== "boolean" || !job.steps) throw new Error();
+    // 静态页面可能先于后台更新，旧服务会忽略 force_refresh 并直接联网。
+    if (job.local_first !== true) {
+      button.textContent = "等待服务更新…";
+      notice.textContent = "服务正在加载本地复用功能，请稍后。";
+      addressRetries = 1;
+      delay = 3000;
+      return;
+    }
+    if (addressRetries) notice.textContent = "";
+    addressRetries = 0;
+    renderAddressEvidence(job);
+    button.disabled = $("#addressInput").disabled = addressRefresh.disabled = job.running;
+    if (job.running) {
+      button.textContent = "取证中…";
+      delay = job.stage === "local" ? 100 : 1500;
+    } else addressStartLabel();
+  } catch {
+    delay = Math.min(1500 * 2 ** addressRetries++, 15000);
+    button.textContent = "重新连接中…";
+    notice.textContent = "暂时无法确认后台状态，正在重新连接。请勿重复提交。";
+  } finally {
+    clearTimeout(timeout);
+    addressBusy = false;
+    if (delay && $("#page-address").classList.contains("active")) {
+      addressTimer = setTimeout(() => syncAddressEvidence(), delay);
+    }
+  }
+}
+$("#addressForm").onsubmit = event => {
+  event.preventDefault();
+  const address = $("#addressInput").value.trim();
+  if (!address) {
+    $("#addressNotice").textContent = "请输入美国地址。";
+    return;
+  }
+  return syncAddressEvidence(address);
 };
 
 </script>

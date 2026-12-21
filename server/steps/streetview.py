@@ -134,7 +134,7 @@ def _listing_origin(url: str) -> str:
     return (m.group(1) + "/") if m else "https://www.loopnet.com/"
 
 
-def _grab_listing_photos(listing_url: str, tag: str, limit: int = 3, *, address: str = "") -> list[str]:
+def _grab_listing_photos(listing_url: str, tag: str, limit: int = 3, *, address: str = "", fetch_detail=None) -> list[str]:
     """补抓与主流程使用同一份挂牌相册，不能扫描整页或偷用推荐房源的图片。"""
     from . import cityfeet, commercialcafe, commercialsearch, crexi, loopnet, officespace
     sources = {"loopnet.com": loopnet, "cityfeet.com": cityfeet, "crexi.com": crexi,
@@ -145,7 +145,7 @@ def _grab_listing_photos(listing_url: str, tag: str, limit: int = 3, *, address:
     # CBRE 无主图库时仍按原有规则仅筛选街景。禁止访问未注册来源。
     if not feed or parsed.scheme != "https" or parsed.username is not None or stop_requested():
         return []
-    info = feed.fetch_broker_info(listing_url) or {}
+    info = (fetch_detail or feed.fetch_broker_info)(listing_url) or {}
     if (info.get("status") == "fail" or any(info.get(k) for k in
             ("blocked", "gone", "not_found", "unverified_address", "shared_gallery", "is_campus"))
             or not info.get("address") or (address and not same_building(address, info["address"]))):
@@ -427,7 +427,7 @@ def _camera_fov(camera, pin):
     return round(max(48, min(90, math.degrees(2 * math.atan2(35, distance)))))
 
 
-def _capture_street_views(page, address, tag):
+def _capture_street_views(page, address, tag, *, max_views=3):
     """正视目标建筑，再从左右侧回望。找不到邻近全景时仅在楼面范围内微调。"""
     view = _open_address_view(page, address)
     if not view:
@@ -474,7 +474,7 @@ def _capture_street_views(page, address, tag):
         return ""
 
     shots = []
-    for side in (0, -1, 1):
+    for side in ((0,) if max_views == 1 else (0, -1, 1)):
         if stop_requested():
             return []
         if time.monotonic() >= deadline:
@@ -502,10 +502,27 @@ def _capture_street_views(page, address, tag):
             break
         if path:
             shots.append(path)
+            if len(shots) >= max_views:
+                break
     return [] if stop_requested() else shots
 
 
 grab_listing_photos = _grab_listing_photos
+
+
+def capture_address_main(address: str, tag: str = "address"):
+    """地址取证仅拍首个对准目标的室外街景，不做房源比对或付费 AI。"""
+    from .. import browser
+    page = browser.new_page_in("edge_profile_address_evidence", standard_edge=True)
+    try:
+        photos = _capture_street_views(page, _strip_unit(address), tag, max_views=1)
+        if not photos:
+            return {"status": "suspect", "message": "未取得可用室外街景，可能无覆盖或访问受限",
+                    "screenshot": ""}
+        return {"status": "pass", "message": "已取得面向目标地址的室外街景；拍摄时间以图中标注为准",
+                "screenshot": photos[0]}
+    finally:
+        safe_close(page)
 
 
 def _read_maps(address, tag, photos):

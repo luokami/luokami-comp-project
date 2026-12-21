@@ -49,18 +49,18 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(after["price_history"][-1]["conclusion"], "待重试")
         self.assertEqual(len(after["quality"]["smarty_checks"]), 3)
 
-    def test_pending_second_pass(self):
+    def test_new_missing_quote_is_rejected_and_historical_pending_is_not_reopened(self):
         row = self.run_listing("commercialcafe", {"spaces":[fixtures.suite(101, 800, None)]})
-        self.assertEqual(row["conclusion"], "待核查")
-        check = json.loads(row["price_check"])
-        self.assertGreater(check["review_after"], 1)
-        check["review_after"] = 1
-        store.update_record(row["id"], price_check=check)
+        self.assertEqual(row["conclusion"], "不通过")
+        self.assertNotIn("review_after", json.loads(row["price_check"] or "{}"))
+        store.update_record(row["id"], conclusion="待核查",
+                            price_check={"budget": list(BUDGET), "monthly": [], "review_after": 1})
+        historical = store.get_record(row["id"])
+        self.assertFalse(list(recovery.due("Birmingham", "AL", BUDGET, DOMAIN, DOMAIN)))
         fetch = self.resume({"address":row["address"],"spaces":[fixtures.suite(101, 800, 1250)]})
-        fetch.assert_called_once()
-        after = store.get_record(row["id"])
-        self.assertEqual(after["price_history"][-1]["conclusion"], "待核查")
-        self.assertEqual(after["conclusion"], "通过", after["notes"])
+        fetch.assert_not_called()
+        pipeline.smarty.verify_address.assert_not_called()
+        self.assertEqual(store.get_record(row["id"]), historical)
 
     def test_ambiguous_delivery_never_auto_replays(self):
         for kind in ("quota", "auth"):
@@ -75,7 +75,7 @@ class RecoveryTests(unittest.TestCase):
         pipeline.streetview.check_street_view.return_value = dict(PASS, status="suspect",
             business=dict(status="suspect",reason="首层遮挡"))
         row = self.run_listing("commercialcafe", {"spaces":[fixtures.suite(101, 800, 1250)]})
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertIn("首层遮挡",row["notes"])
         self.assertTrue(pipeline.streetview.check_street_view.call_args.kwargs["check_business"])
 

@@ -24,7 +24,7 @@ from .contact_quality import _phone_key, extract_profile_url
 from .listing_phone import ambiguous_contacts, supplement_phone
 from .broker_directory import extract_brokerage, extract_broker_url
 from .crexi import _plausible_rate
-from .listing_access import check_access
+from . import listing_access
 from .loopnet import monthly_price
 
 _BASE = "https://www.commercialcafe.com"
@@ -47,7 +47,7 @@ _FORM_NOTICE = re.compile(
 def _blocked(text: str) -> bool:
     # 仅忽略 Google 的完整表单声明，页面上的其它验证、限流或拒绝提示照常阻断。
     remaining = _FORM_NOTICE.sub("", " ".join(text.split())).casefold()
-    return any(word in remaining for word in _BLOCK_KEYWORDS)
+    return any(word in remaining for word in _BLOCK_KEYWORDS) or bool(listing_access.verification_fields(remaining))
 
 
 _NO_RESULTS = re.compile(
@@ -62,12 +62,6 @@ def _empty_search_page(site: str, number: int, body: str, shot: str) -> dict:
     return {"status": "warn" if empty else "fail", "message": f"{site} 第 {number} 页{reason}",
             "candidates": [], "screenshot": shot, "total_pages": 0,
             "not_found": empty, "retryable": not empty}
-
-
-def _search_http_error(site: str, response):
-    status = getattr(response, "status", None)
-    if isinstance(status, int) and status >= 400:
-        return check_access(site, status, "", "")
 
 
 _EXPAND_SPACES_JS = r"""
@@ -633,8 +627,8 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     cards: list = []
     pg = browser.new_page_in(_PROFILE)
     try:
-        response = browser.goto_retry(pg, url, timeout=60000, wait=2000, return_response=True)
-        if error := _search_http_error(site, response):
+        response = listing_access.open_page(pg, url, client=browser, wait=2000)
+        if error := listing_access.check_response(site, response):
             return error
         _wait_challenge(pg)
         for _ in range(6):
@@ -651,7 +645,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         except Exception:
             low = ""
         if _blocked(low):
-            return {"status": "fail", "blocked": True,
+            return {"status": "fail", "blocked": True, **listing_access.verification_fields(low),
                     "message": f"{site} 搜索页访问受限",
                     "candidates": [], "screenshot": shot, "total_pages": 0}
         # 城市名拼错/不存在时，站点不报错而是把 URL 重定向到**州级**列表
@@ -682,9 +676,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
                                 f"（站点回落到第 {cur_page} 页），真实末页更靠前"),
                     "candidates": [], "screenshot": shot, "total_pages": 0}
     except Exception as e:
-        return {"status": "fail", "retryable": "timeout" in type(e).__name__.lower(),
-                "message": f"{site} 访问失败: {str(e)[:80]}",
-                "candidates": [], "screenshot": shot, "total_pages": 0}
+        return {**listing_access.navigation_error(site, e), "screenshot": shot}
     finally:
         browser.safe_close(pg)
 
@@ -760,13 +752,10 @@ def fetch_broker_info(listing_url: str, *, parse_detail=None) -> dict:
         return info
     pg = browser.new_page_in(_PROFILE)
     try:
-        response = browser.goto_retry(pg, listing_url, timeout=60000, wait=1500, return_response=True)
-        if response and response.status in (401, 403, 429):
-            return {**info, "blocked": True, "http_status": response.status}
-        if response and response.status in (404, 410):
-            return {**info, "gone": True, "http_status": response.status}
-        if response and isinstance(response.status, int) and response.status >= 400:
-            return {**info, "status": "fail", "http_status": response.status}
+        response = listing_access.open_page(pg, listing_url, client=browser, wait=1500)
+        site = "CommercialSearch" if parse_detail else "CommercialCafe"
+        if error := listing_access.detail_error(site, response):
+            return {**info, **error}
         _wait_challenge(pg)
         if not _same_property(listing_url, pg.url):
             info["gone"] = True
@@ -777,7 +766,7 @@ def fetch_broker_info(listing_url: str, *, parse_detail=None) -> dict:
             body = data.get("body") or ""
             title = pg.title()
             if _blocked(body) or (isinstance(title, str) and _blocked(title)):
-                return {**info, "blocked": True}
+                return {**info, "blocked": True, **listing_access.verification_fields(f"{title}\n{body}")}
             expected = _TABLE.search(body)
             if expected:
                 if len(re.findall(r"(?im)^\s*Total Space(?: Available)?\s*$", body)) >= int(expected[1] or expected[2]):

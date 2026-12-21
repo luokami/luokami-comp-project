@@ -47,20 +47,28 @@ class RecordDetailLoadingTests(unittest.TestCase):
         self.assertNotIn('fetch("/api/records")',body)
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js")
-    def test_add_never_fetches_and_edit_only_fetches_once(self):
+    def test_edit_only_fetches_requested_row_and_never_changes_conclusion(self):
         text=Path('static/index.html').read_text(encoding='utf8')
-        script=text[text.index("let editingId ="):text.index("/* ---------- 待人工视觉复核")]
+        for removed in ('id="addRecBtn"', 'id="mConclusion"', 'id="mReviewed"', 'openRecModal(null)'):
+            self.assertNotIn(removed,text)
+        script=text[text.index("let editingId ="):text.index("/* ---------- 查看图片与导出选图")]
         test=r"""
         const assert=require('node:assert/strict'), vm=require('node:vm');
         const nodes={},calls=[],alerts=[];
+        let release, saved;
         const context={
           $:key=>nodes[key]??={style:{},addEventListener(){}},
           alert:msg=>alerts.push(msg),
-          fetch:async url=>{
+          loadRecords(){},
+          fetch:async (url, options)=>{
             calls.push(url);
-            assert.ok(calls.length<=2,'recursive fetch');
+            if (options.method === 'PUT') {
+              saved = JSON.parse(options.body);
+              return {ok:true};
+            }
+            if (url.endsWith('/1')) await new Promise(resolve=>{release=resolve;});
             return {status:url.endsWith('999')?404:200,ok:true,
-              json:async()=>({id:2,address:'Test office'})};
+              json:async()=>({address:url.endsWith('/1')?'Stale':'Test office', conclusion:'通过',reviewed:1})};
           },
         };
         context.window=context;
@@ -69,10 +77,19 @@ class RecordDetailLoadingTests(unittest.TestCase):
         (async()=>{
           await context.openRecModal(null);
           assert.equal(calls.length,0);
-          assert.equal(nodes['#recModal'].style.display,'flex');
+          assert.notEqual(nodes['#recModal'].style.display,'flex');
+          const stale = context.openRecModal(1);
           await context.openRecModal(2);
-          assert.deepEqual(calls,['/api/records/2']);
+          release();
+          await stale;
+          assert.deepEqual(calls,['/api/records/1','/api/records/2']);
+          assert.equal(nodes['#recModal'].style.display,'flex');
           assert.equal(nodes['#mAddress'].value,'Test office');
+          nodes['#mNotes'].value='updated';
+          await nodes['#recSave'].onclick();
+          assert.equal(calls.at(-1),'/api/records/2');
+          assert.equal(saved.notes,'updated');
+          for (const key of ['conclusion','reviewed','manual_review']) assert.ok(!(key in saved));
           await context.openRecModal(999);
           assert.equal(alerts.length,1);
           assert.equal(nodes['#mAddress'].value,'Test office');

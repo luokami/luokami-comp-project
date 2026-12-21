@@ -10,6 +10,9 @@ from server.steps import cityfeet, loopnet
 
 
 class ListingBrowserTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(browser, "_note_profile"))
+
     def test_worker_reuses_edge_context_and_honors_project_proxy(self):
         state = SimpleNamespace(pw=Mock(), context=None, ns="_w3")
         launch = state.pw.chromium.launch_persistent_context

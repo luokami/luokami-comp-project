@@ -8,6 +8,11 @@ import tests  # Initialize the isolated store also with unittest discover -s tes
 from server import config, pipeline, store
 
 
+class _FastSourceQueue(pipeline.SourceQueue):
+    def get(self, block=True, timeout=None):
+        return super().get(block, 0.05 if timeout == 2 else timeout)
+
+
 def suite(number, size, monthly, **fields):
     return {"name": f"Suite {number}", "size": str(size), "rate": "",
             "monthly": monthly, **fields}
@@ -15,6 +20,7 @@ def suite(number, size, monthly, **fields):
 
 class ListingPipelineTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(pipeline, "SourceQueue", _FastSourceQueue))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.multiple(
             config, DATA_DIR=root, DB_PATH=root / "app.db",
@@ -29,8 +35,10 @@ class ListingPipelineTests(unittest.TestCase):
         pipeline.streetview.grab_listing_photos.return_value = []
         pipeline.streetview.download_photo_urls.return_value = []
         passed = {"status": "pass", "message": "offline", "screenshot": ""}
-        pipeline.streetview.check_street_view.return_value = passed
-        pipeline.opencorporates.check_duplicates.return_value = passed
+        pipeline.streetview.check_street_view.return_value = dict(
+            passed, detail={"conclusion": "pass", "listing_use": "office"})
+        pipeline.opencorporates.check_duplicates.return_value = dict(
+            passed, message="Found 0 companies ≤ 5，查重通过")
         pipeline.smarty.verify_address.return_value = passed
         self.lookup = self.enterContext(patch.object(pipeline.cross_lookup, "lookup_contact", return_value={}))
         self.lookup_suites = self.enterContext(patch.object(

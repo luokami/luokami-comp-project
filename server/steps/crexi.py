@@ -15,6 +15,8 @@
 import math
 import re
 import threading
+import time
+from urllib.parse import urlsplit
 
 from .. import browser, proxy_runtime
 from ..addrutil import CITY_STATE_ZIP, matches_location
@@ -22,7 +24,7 @@ from ..terms_quality import is_fee_label, offer_conditions, raw_quote, rent_part
 from .contact_quality import _phone_key, extract_profile_url
 from .broker_directory import extract_broker_url
 from .listing_phone import supplement_phone
-from .listing_access import check_access
+from .listing_access import check_access, check_response, open_page, response_fields, verification_fields
 from .loopnet import _parse_area, _parse_price
 
 _BASE = "https://www.crexi.com"
@@ -765,13 +767,15 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
     page_no = max(int(page or 1), 1)
     url = _search_url(city, state, page_no)
     shot_path = ""
-    pg = browser.new_page()
+    pg = None
     try:
+        pg = browser.new_page()
         # 卡片渲染时间波动大（实测 5~10s，固定 7s 空等会拿到空页误判"无候选"）：
         # 先短等，再轮询等卡片真的出现（最多 24s），出现即走 —— 比固定空等更稳也更快
-        response = browser.goto_retry(pg, url, timeout=60000, wait=2000, return_response=True)
-        if response and isinstance(response.status, int) and response.status >= 400:
-            return check_access("Crexi", response.status, "", "")
+        response = open_page(pg, url, client=browser, wait=2000)
+        error = check_response("Crexi", response)
+        if error:
+            return error
         cards: list = []
         for _ in range(12):
             cards = pg.evaluate(_CARDS_JS) or []
@@ -782,7 +786,7 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
         body = pg.evaluate("() => document.body.innerText")
         low = (body or "").lower()
         if any(k in low for k in _BLOCK_KEYWORDS):
-            return {"status": "fail", "blocked": True,
+            return {"status": "fail", "blocked": True, **verification_fields(low),
                     "message": "Crexi 搜索页访问受限",
                     "candidates": [], "screenshot": shot_path or "", "total_pages": 0}
         not_found = ("/404" in (pg.url or "")) or any(k in low for k in _NOT_FOUND_KEYWORDS)
@@ -800,11 +804,13 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
         cards = pg.evaluate(_CARDS_JS) or []
         total_pages = _parse_total_pages(pg) if cards else 0
     except Exception as e:
+        browser.note_navigation_error(e)
         return {"status": "fail", "retryable": "timeout" in type(e).__name__.lower(),
-                "message": f"Crexi 访问失败: {e}", "candidates": [],
+                "message": "Crexi 搜索页读取失败", "candidates": [],
                 "screenshot": shot_path or "", "total_pages": 0}
     finally:
-        browser.safe_close(pg)
+        if pg is not None:
+            browser.safe_close(pg)
 
     candidates, seen = [], set()
     outside = 0
@@ -860,17 +866,98 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
 # ---------------------------------------------------------------------------
 _SEARCH_API = "https://api.crexi.com/universal-search/v2/search"
 _API_PAGE_SIZE = 60
+_API_FETCH_SECONDS = 25.0
 
 _API_FETCH_JS = r"""
-async ([url, payload]) => {
-    const r = await fetch(url, {method: "POST",
-        headers: {"content-type": "application/json", "accept": "application/json"},
-        body: JSON.stringify(payload)});
-    return {status: r.status, text: await r.text()};
+async ([url, payload, timeoutMs]) => {
+    const controller = new AbortController();
+    let timer;
+    const expired = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            reject(new Error("Crexi API timeout"));
+            controller.abort();
+        }, timeoutMs);
+    });
+    try {
+        const request = async () => {
+            const r = await fetch(url, {method: "POST", signal: controller.signal,
+                headers: {"content-type": "application/json", "accept": "application/json"},
+                body: JSON.stringify(payload)});
+            // 已明确拒绝时无需等待正文，避免正文超时掩盖状态码。
+            const login = r.url && /\/(?:login|log-in|sign-in|signin)(?:\/|$)/i.test(new URL(r.url).pathname);
+            if ([401, 403, 429].includes(r.status) || login) {
+                const denied = {status: r.status, text: ""};
+                if (login) denied.auth_required = true;
+                const retryAfter = r.headers?.get("retry-after");
+                if (retryAfter) denied.retry_after = retryAfter;
+                if (r.headers?.get("cf-mitigated") === "challenge") denied.requires_verification = true;
+                controller.abort();
+                return denied;
+            }
+            return {status: r.status, text: await r.text()};
+        };
+        return await Promise.race([request(), expired]);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 """
 
 _api_tls = threading.local()
+
+
+class _ApiBlocked(RuntimeError):
+    def __init__(self, http_status=None, retry_after=None, *, auth_required=False, requires_verification=False):
+        super().__init__()
+        self.http_status = http_status
+        self.retry_after = retry_after
+        self.auth_required = auth_required or http_status == 401
+        self.requires_verification = requires_verification
+
+
+def _api_remaining_ms(deadline):
+    if browser.stop_requested():
+        raise RuntimeError("任务已停止")
+    remaining = deadline - time.monotonic()
+    outer = browser._read_remaining()
+    if outer is not None:
+        remaining = min(remaining, outer)
+    if remaining < 0.001:
+        raise browser.ReadDeadlineExceeded("Crexi 接口读取超时")
+    return int(remaining * 1000)
+
+
+def _api_ready(pg):
+    url = urlsplit(pg.url or "")
+    host = url.hostname or ""
+    if url.scheme != "https" or not (host == "crexi.com" or host.endswith(".crexi.com")):
+        raise RuntimeError("Crexi 页面跳转至非预期域名")
+    title = (pg.title() or "").lower()
+    return not any(keyword in title for keyword in _BLOCK_KEYWORDS)
+
+
+def _open_api_page(pg, deadline, settle_ms):
+    response = browser.goto_retry(pg, _BASE, timeout=min(60000, _api_remaining_ms(deadline)),
+                                  wait=0, retries=0, return_response=True, wait_until="commit")
+    fields = response_fields(response)
+    if fields.get("http_status") in (401, 403, 429) or fields.get("auth_required"):
+        raise _ApiBlocked(**fields)
+    if not response or not 200 <= response.status < 300:
+        raise RuntimeError("Crexi 主页未成功响应")
+    pg.wait_for_load_state("domcontentloaded", timeout=_api_remaining_ms(deadline))
+    for wait in [settle_ms] + [1500] * 8:
+        pg.wait_for_timeout(min(wait, _api_remaining_ms(deadline)))
+        _api_remaining_ms(deadline)
+        if _api_ready(pg):
+            return
+    raise _ApiBlocked(requires_verification=True)
+
+
+def _discard_api_page(pg):
+    cache = getattr(_api_tls, "cache", None)
+    if cache and cache.get("pg") is pg:
+        cache["pg"] = None
+    browser.safe_close(pg)
 
 
 def _api_page():
@@ -879,33 +966,26 @@ def _api_page():
     Playwright Sync API 的 Page 不能跨线程共享；模块级缓存会把旧任务线程的
     Page 带到新任务，或把对象带入 Uvicorn 的 asyncio 线程，触发 Sync API 报错。
     """
-    cache = getattr(_api_tls, "cache", None)
+    cache = getattr(_api_tls, "cache", None) or {}
     version = proxy_runtime.generation()
-    if cache is None or cache.get("version") != version:
-        cache = _api_tls.cache = {"pg": None, "version": version}
     pg = cache.get("pg")
     # 复用同一个 tab 发接口请求；必须停在 crexi.com 域名并通过挑战。
     if pg is not None:
         try:
-            if not pg.is_closed() and "crexi.com" in (pg.url or ""):
-                if "just a moment" not in (pg.title() or "").lower():
-                    return pg
-        except Exception:
-            cache["pg"] = None
-    pg = browser.new_page()
-    try:
-        browser.goto_retry(pg, _BASE, timeout=60000, wait=2500)
-    except Exception:
-        browser.safe_close(pg)
-        raise
-    for _ in range(8):
-        try:
-            if "just a moment" not in (pg.title() or "").lower():
-                break
+            if cache.get("version") == version and not pg.is_closed() and _api_ready(pg):
+                return pg
         except Exception:
             pass
-        pg.wait_for_timeout(1500)
-    cache["pg"] = pg
+        _discard_api_page(pg)
+    deadline = time.monotonic() + 75  # 原导航 60 秒 + 首次渲染和页面验证等待
+    _api_remaining_ms(deadline)
+    pg = browser.new_page()
+    try:
+        _open_api_page(pg, deadline, 2500)
+    except Exception:
+        _discard_api_page(pg)
+        raise
+    _api_tls.cache = {"pg": pg, "version": version}
     return pg
 
 
@@ -1034,23 +1114,71 @@ def _candidate_from_item(item: dict) -> dict:
 
 
 def _api_fetch(pg, payload: dict) -> dict:
+    # 页内请求、正文读取和最多一次重载共用截止时刻。外层若有更短的预算，始终优先。
+    deadline = time.monotonic() + _API_FETCH_SECONDS
     last: dict = {}
     for attempt in range(2):
+        timeout_ms = _api_remaining_ms(deadline)
         try:
-            last = pg.evaluate(_API_FETCH_JS, [_SEARCH_API, payload]) or {}
+            last = pg.evaluate(_API_FETCH_JS, [_SEARCH_API, payload, timeout_ms]) or {}
         except Exception as e:
-            last = {"status": 0, "text": str(e)[:120]}
-        if last.get("status") in (401, 403, 429) or (last.get("status") == 200 and last.get("text")):
+            if "Crexi API timeout" in str(e):
+                raise browser.ReadDeadlineExceeded("Crexi 接口读取超时") from e
+            if browser.note_navigation_error(e):
+                raise
+            last = {"status": 0, "text": ""}
+        if last.get("auth_required"):
+            raise _ApiBlocked(last.get("status"), last.get("retry_after"), auth_required=True)
+        if last.get("status") in (401, 403, 429):
             return last
+        if last.get("status") == 200 and last.get("text"):
+            # 只检查 HTML 文档开头；JSON 房源描述中的同名词句不是验证证据。
+            prefix = last["text"][:4096]
+            if re.match(r"^[\s\ufeff]*(?:<!doctype\s+html|<html)(?:\s|>)", prefix, re.I):
+                flags = verification_fields(prefix)
+                if flags:
+                    raise _ApiBlocked(200, **flags)
+            _api_remaining_ms(deadline)
+            return last
+        _api_remaining_ms(deadline)
         if attempt:
             break
         # 页内 fetch 失败多半是页面被挑战页顶掉/跨域 → 重建一次页面上下文再试
         try:
-            browser.goto_retry(pg, _BASE, timeout=60000, wait=3000)
-            pg.wait_for_timeout(2000)
+            _open_api_page(pg, deadline, 5000)
         except Exception:
-            pass
+            _discard_api_page(pg)
+            raise
+    if not last.get("status") or last.get("status") == 200:
+        raise RuntimeError("Crexi 接口未读取到完整响应")
     return last
+
+
+def _api_failure(exc):
+    blocked = isinstance(exc, _ApiBlocked)
+    fields = {}
+    if blocked:
+        message = "Crexi 接口页面验证未通过"
+        if exc.auth_required:
+            fields["auth_required"] = True
+            message = "Crexi 接口需要登录"
+        if exc.requires_verification:
+            fields["requires_verification"] = True
+        if exc.http_status == 200:
+            fields["http_status"] = 200
+        if isinstance(exc.http_status, int) and exc.http_status in (401, 403, 429):
+            fields["http_status"] = exc.http_status
+            message = f"Crexi 接口访问受限，HTTP {exc.http_status}"
+            if isinstance(exc.retry_after, str) and exc.retry_after:
+                fields["retry_after"] = exc.retry_after
+    elif browser.note_navigation_error(exc):
+        message = "Crexi 网络连接失败"
+    elif isinstance(exc, (browser.ReadDeadlineExceeded, TimeoutError)):
+        message = "Crexi 接口读取超时，待重试"
+    else:
+        message = "Crexi 接口读取失败，待重试"
+    return {"status": "fail", "blocked": blocked, "retryable": not blocked, "message": message,
+            "candidates": [], "screenshot": "", "total_pages": 0, **fields}
 
 
 def _api_search(pg, city: str, state: str, page_no: int, size: int) -> dict:
@@ -1080,19 +1208,17 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     try:
         pg = _api_page()
         res = _api_search(pg, city, state, page_no, size)
-        if res.get("status") in (401, 403, 429):
-            return {"status": "fail", "blocked": True, "candidates": [], "screenshot": "",
-                    "total_pages": 0, "message": f"Crexi 接口访问受限，HTTP {res['status']}"}
-        if res.get("status") != 200:
-            raise RuntimeError(f"接口返回 {res.get('status')}")
     except Exception as e:
-        if proxy_runtime.network_error(e):
-            browser.note_navigation_error(e)
-            return {"status": "fail", "message": "Crexi 网络连接失败", "candidates": [],
-                    "screenshot": "", "total_pages": 0}
+        return _api_failure(e)
+    if res.get("status") in (401, 403, 429):
+        return _api_failure(_ApiBlocked(res["status"], res.get("retry_after"),
+                                        requires_verification=res.get("requires_verification")))
+    if not res.get("status"):
+        return _api_failure(RuntimeError("接口无响应"))
+    if res.get("status") != 200:
         fb = _search_candidates_html(city, state, price_min, price_max,
                                      limit=limit, tag=tag, page=page_no)
-        fb["message"] = f"（接口不可用：{e}，已回退搜索页解析）" + fb.get("message", "")
+        fb["message"] = f"（接口返回 {res['status']}，已回退搜索页解析）" + fb.get("message", "")
         return fb
 
     def incomplete(reason):
@@ -1236,18 +1362,17 @@ def fetch_broker_info(listing_url: str) -> dict:
         # 无法核实挂牌 ID，不能把取详情失败当成房东未公开报价。
         return {**info, "status": "fail"}
     empty = info.copy()
-    pg = browser.new_page()
+    pg = None
     try:
+        pg = browser.new_page()
         # 不再固定空等：实测价格/套间表约 2.4s 就绪，改为"等元素出现即走"。
         # 慢代理/慢网络下页面渲染和 Cloudflare 过渡页都要更久：最多等 ~22s，
         # 期间若卡在 "just a moment" 过渡页，等待它自己放行后再继续等元素。
-        response = browser.goto_retry(pg, listing_url, timeout=60000, wait=800, return_response=True)
-        status = getattr(response, "status", None)
-        if isinstance(status, int):
-            error = check_access("Crexi", status, "", "")
-            if error:
-                return {**info, "status": "fail", "http_status": status,
-                        "blocked": bool(error.get("blocked")), "gone": bool(error.get("not_found"))}
+        response = open_page(pg, listing_url, client=browser, wait=800)
+        error = check_response("Crexi", response)
+        if error:
+            return {**info, "status": "fail", **response_fields(response),
+                    "blocked": bool(error.get("blocked")), "gone": bool(error.get("not_found"))}
         # 只等「套间表」元素：价格元素先出现时套间/经纪人还没渲染完（实测会解析出空中介、
         # 价格里混进 "| 507 days on market"），所以以 space 为准，等到就走
         for attempt in range(22):
@@ -1263,7 +1388,8 @@ def fetch_broker_info(listing_url: str) -> dict:
                     if transition and attempt < 21 and "access denied" not in body.lower():
                         pg.wait_for_timeout(1000)
                         continue
-                    return {**info, "blocked": bool(error.get("blocked")), "gone": bool(error.get("not_found"))}
+                    return {**info, "blocked": bool(error.get("blocked")), "gone": bool(error.get("not_found")),
+                            **verification_fields(title + "\n" + body[:600])}
                 if re.search(r"\b(?:this (?:listing|property|space) (?:has been removed|is no longer "
                              r"(?:available|for lease|on the market|listed))|listing (?:not found|removed|expired)|"
                              r"property (?:not found|no longer available)|error 404)\b",
@@ -1301,10 +1427,12 @@ def fetch_broker_info(listing_url: str) -> dict:
         # 懒加载和滚动可能使整页换成别的挂牌，此时不能沿用已解析的任何字段。
         if _listing_id(pg.url) != expected:
             return {**empty, "gone": True}
-    except Exception:
+    except Exception as exc:
+        browser.note_navigation_error(exc)
         return {**empty, "status": "fail"}
     finally:
-        browser.safe_close(pg)
+        if pg is not None:
+            browser.safe_close(pg)
     return info
 
 
@@ -1348,8 +1476,8 @@ def lookup_suites_by_address(address: str) -> dict:
         return {}
     try:
         pg = _api_page()
-    except Exception:
-        return {}
+    except Exception as e:
+        return _api_failure(e)
     parts = [p.strip() for p in q.split(",") if p.strip()]
     query = f"{parts[0]}, {parts[-2]}"  # 街址+城市，跳过中间可选的街区名
     payload = {
@@ -1363,11 +1491,16 @@ def lookup_suites_by_address(address: str) -> dict:
     }
     try:
         res = _api_fetch(pg, payload)
+        if res.get("status") in (401, 403, 429):
+            return _api_failure(_ApiBlocked(res["status"], res.get("retry_after"),
+                                            requires_verification=res.get("requires_verification")))
         if res.get("status") != 200:
-            return {}
+            return _api_failure(RuntimeError(f"接口返回 {res.get('status')}"))
         data = _json.loads(res.get("text") or "{}")
-    except Exception:
-        return {}
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            raise ValueError("接口缺少有效挂牌列表")
+    except Exception as e:
+        return _api_failure(e)
     best = None
     for it in data.get("items") or []:
         if not isinstance(it, dict):

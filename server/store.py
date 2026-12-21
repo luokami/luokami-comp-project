@@ -14,6 +14,7 @@ from pathlib import Path
 from . import addrutil, config
 from .shot_paths import local_shots, repair_renamed_views
 from .steps.contact_quality import has_direct_contact
+from .record_retry import valid_budget
 
 _lock = threading.Lock()
 _automatic = threading.local()
@@ -355,34 +356,12 @@ def _migrate(con: sqlite3.Connection) -> None:
     for col in _SEQ_COL.values():
         if col not in cols:
             con.execute(f"ALTER TABLE records ADD COLUMN {col} INTEGER")
-    # normalize 规则升级后把存量 address_norm 重新归一（以旧 norm 为源，
-    # 不用展示地址，保住 Smarty 缓存 key 的原始挂牌地址语义）。
-    # 2026-12-03：裸房号（"Ave 102" / "Highway 1st"）不再残留。
-    for row in con.execute("SELECT id, address_norm FROM records").fetchall():
-        new_norm = normalize(row["address_norm"] or "")
-        if new_norm and new_norm != row["address_norm"]:
-            con.execute("UPDATE records SET address_norm=? WHERE id=?",
-                        (new_norm, row["id"]))
+    # 新记录在写入时归一。禁止每次启动再次处理旧键：复合公路号等旧键
+    # 再次归一会丢掉剩余路号，也违背历史记录不迁移的约束。
     repair_renamed_views(con, config.SHOTS_DIR)
-    # 清理历史残留：结论是"待人工"但没有任何证据（无备注、无截图、非流水线记录）
-    # 的行——多为任务中断/异常时留下的半成品，人工无从看起，统一改为不通过。
-    # 流水线记录有 source 标记且转人工时必带 notes，不会被误伤。
-    con.execute(
-        """UPDATE records SET conclusion='不通过',
-               notes='历史残留：核查未完成，无人工可看的信息，自动清理'
-           WHERE conclusion='待人工' AND notes='' AND screenshots='[]'
-             AND IFNULL(source,'')=''"""
-    )
+    # 历史待人工/待核查保留原结论，不在启动时批量改判。
     # 仅恢复未结束的流水线记录，不从历史结论或备注推断重试资格。
     _finish_interrupted(con)
-    # 流水线半成品：任务中断时还没跑到判定步骤（无备注/无截图/步骤2都没到），
-    # 挂着"待人工"却没有任何可看的信息，同样自动清理。
-    con.execute(
-        """UPDATE records SET conclusion='不通过',
-               notes='历史残留：核查未完成（任务中断），自动清理'
-           WHERE conclusion='待人工' AND notes='' AND screenshots='[]'
-             AND step2='' AND IFNULL(source,'')!=''"""
-    )
     # 启动时不要按物理 ID 重新洗牌。只有旧库缺号、重号或断号才需要补排。
     for conclusion, col in _SEQ_COL.items():
         n, distinct, first, last = con.execute(
@@ -539,6 +518,8 @@ def _legacy_policy_retry(row, budget, check) -> bool:
 def _can_retry_price(row, budget) -> bool:
     if not budget or not row["source"] or row["reviewed"]:
         return False
+    if row["conclusion"] in ("待人工", "待核查"):
+        return False  # 历史旧状态只读保留，不因新规则自动重新判定。
     check = json.loads(row["price_check"] or "{}")
     if check.get("manual"):
         return False
@@ -608,7 +589,20 @@ def _can_claim_price(con, rid, address, listing_url, budget) -> bool:
     return True
 
 
-def _claim_price_retry(con, rid: int, d: dict) -> int:
+def _retry_quality(quality, budget=None):
+    result = dict(quality or {})
+    context = dict(result["retry_context"]) if isinstance(result.get("retry_context"), dict) else {}
+    checks = result.get("smarty_checks") or []
+    if isinstance(checks, list) and checks and isinstance(checks[-1], dict) and checks[-1].get("kind") == "uncertain_delivery":
+        context["smarty_delivery_uncertain"] = True
+    if valid_budget(budget):
+        context["budget"] = list(budget)
+    if context:
+        result["retry_context"] = context
+    return result
+
+
+def _claim_price_retry(con, rid: int, d: dict, budget=None) -> int:
     """在同一个写事务内保存完整旧快照并复用 ID。其他工人只会看到核查中。"""
     old = dict(con.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone())
     old["quality"] = _quality_dict(old["quality"])
@@ -622,7 +616,7 @@ def _claim_price_retry(con, rid: int, d: dict) -> int:
         (datetime.now().isoformat(timespec="seconds"), d["address"], _record_norm(d["address"]),
          d.get("listing_url", ""), d.get("source", ""), d.get("price", ""), d.get("area", ""),
          d.get("agent", ""), d.get("phone", ""), d.get("email", ""), d.get("step1", ""),
-         json.dumps(history, ensure_ascii=False), _quality_json(d.get("quality")), rid))
+         json.dumps(history, ensure_ascii=False), _quality_json(_retry_quality(d.get("quality"), budget)), rid))
     _renumber_list(con, old["conclusion"])
     return rid
 
@@ -640,7 +634,7 @@ def recovery_rows(city, sources):
         con.close()
 
 
-def claim_recovery(original, attempted_ids, budget):
+def claim_recovery(original, attempted_ids, budget, *, explicit=False):
     """原记录未发生变化才能领取。复用原 ID 并保留领取前的完整快照。"""
     rid = original["id"]
     with _lock:
@@ -649,12 +643,17 @@ def claim_recovery(original, attempted_ids, budget):
             con.execute("BEGIN IMMEDIATE")
             raw = con.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
             if (not raw or rid in attempted_ids or raw["reviewed"]
-                    or raw["conclusion"] not in ("待核查", "待重试")
+                    or raw["conclusion"] != "待重试"
                     or _row_to_dict(raw) != original):
                 return False
-            check = json.loads(raw["price_check"] or "{}")
+            check = _quality_dict(raw["price_check"])
             now = time.time()
-            if raw["conclusion"] == "待重试":
+            if explicit:
+                from .record_retry import plan
+                retry = plan(original, budget)
+                if not retry["eligible"] or retry["requires_budget"]:
+                    return False
+            elif raw["conclusion"] == "待重试":
                 resume = check.get("smarty_resume")
                 if not resume or resume["budget"] != list(budget) or not resume["after"] <= now < resume["expires"]:
                     return False
@@ -662,7 +661,7 @@ def claim_recovery(original, attempted_ids, budget):
                 return False
             if _find_existing_record_id(con, raw["address"], raw["listing_url"], exclude_id=rid):
                 return False
-            _claim_price_retry(con, rid, original)
+            _claim_price_retry(con, rid, original, budget)
             con.commit()
             attempted_ids.add(rid)
             return True
@@ -732,7 +731,7 @@ def insert_record(d: dict, *, budget=None, previous_address="", attempted_ids=No
                 for key in {addr, old_addr}:
                     if is_known_address(key) or is_failed_address(key)[0]:
                         return 0
-                _claim_price_retry(con, rid, d)
+                _claim_price_retry(con, rid, d, budget)
                 con.commit()
                 if attempted_ids is not None:
                     attempted_ids.add(rid)
@@ -747,7 +746,7 @@ def insert_record(d: dict, *, budget=None, previous_address="", attempted_ids=No
                     d.get("price", ""), d.get("agent", ""), d.get("phone", ""),
                     d.get("email", ""), d.get("listing_url", ""),
                     d.get("step1", ""), json.dumps(d.get("screenshots") or [], ensure_ascii=False),
-                    d.get("area", ""), d.get("source", ""), conclusion, _quality_json(d.get("quality")),
+                    d.get("area", ""), d.get("source", ""), conclusion, _quality_json(_retry_quality(d.get("quality"), budget)),
                 ),
             )
             new_id = int(cur.lastrowid)
@@ -907,12 +906,33 @@ def update_record(record_id: int, *, price_check=None, expected_record=None, **f
     """指定快照时仅在记录仍一致时写入并返回成功标志。无快照时保留原有返回值。"""
     old = expected_record if expected_record is not None else get_record(record_id)
     old_conclusion = (old or {}).get("conclusion") or ""
+    cleared_quality = "quality" in fields and fields["quality"] == {}
     if (old and fields.get("quality") == {} and "street_export" in old["quality"]
             and all(k not in fields or fields[k] == old[k] for k in ("address", "listing_url", "screenshots"))):
         # 人工修正面积或联系方式时保留独立的选图结果，不继承旧核价证据。
         fields["quality"] = {"street_export": old["quality"]["street_export"]}
     if old and "quality" in fields and old["quality"].get("archived_shots"):
         fields["quality"] = {**(fields["quality"] or {}), "archived_shots": old["quality"]["archived_shots"]}
+    if old and "quality" in fields:
+        previous = _retry_quality(old["quality"]).get("retry_context") or {}
+        old_check = _quality_dict(old.get("price_check"))
+        old_resume = old_check.get("smarty_resume") or {}
+        if isinstance(old_resume, dict) and isinstance(old_resume.get("after"), (int, float)):
+            previous["smarty_retry_after"] = old_resume["after"]
+        fields["quality"] = _retry_quality(fields["quality"])
+        if previous:
+            context = {**fields["quality"].get("retry_context", {}), **previous}
+            fields["quality"]["retry_context"] = context
+    elif old and ("notes" in fields or "conclusion" in fields):
+        old_check = _quality_dict(old.get("price_check"))
+        old_resume = old_check.get("smarty_resume") or {}
+        if isinstance(old_resume, dict) and isinstance(old_resume.get("after"), (int, float)):
+            quality = _retry_quality(old["quality"])
+            quality.setdefault("retry_context", {})["smarty_retry_after"] = old_resume["after"]
+            fields["quality"] = quality
+    if (old and not cleared_quality and fields.get("quality") and "verification" not in fields["quality"]
+            and old["quality"].get("verification")):
+        fields["quality"] = {**fields["quality"], "verification": old["quality"]["verification"]}
     cols, vals = [], []
     if (price_check is None and old_conclusion in ("不通过", "待核查", "待重试")
             and (old.get("price_check") or old["notes"])
@@ -987,7 +1007,7 @@ def _row_to_dict(row: sqlite3.Row, *, include_trace=False) -> dict:
         d["quality"]["email_trace"] = _quality_dict(raw_trace)
     d["price_history"] = json.loads(d.get("price_history") or "[]")
     d["retry34"] = bool(d.get("conclusion") == "待重试" and d.get("reviewed")
-                        and json.loads(d.get("price_check") or "{}").get("retry34"))
+                        and _quality_dict(d.get("price_check")).get("retry34"))
     try:
         d["screenshots"] = local_shots(d["id"], json.loads(d.get("screenshots") or "[]"), config.SHOTS_DIR,
                                        d["quality"].get("archived_shots"))

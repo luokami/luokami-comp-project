@@ -26,6 +26,8 @@ class FutureChecks(unittest.TestCase):
         self.assertEqual(store.count_known(), 0)
         self.assertEqual(store.records_stats()["待重试"], 1)
         service.return_value = result()
+        if service is pipeline.streetview.check_street_view:
+            service.return_value["detail"] = {"listing_use": "office"}
         final = self.case.rerun(high=4000)
         self.assertEqual(final["id"], row["id"])
         self.assertEqual(final["conclusion"], "通过")
@@ -63,10 +65,16 @@ class FutureChecks(unittest.TestCase):
         self.assertEqual(self.case.rerun(high=5000), row)
         pipeline.smarty.verify_address.assert_called_once()
 
-    def test_completed_visual_comparison_still_goes_to_review(self):
-        pipeline.streetview.check_street_view.return_value = result("suspect", "AI 判定=suspect 证据不足")
+    def test_only_visual_uncertainty_passes_and_preserves_original_ai_result(self):
+        visual = result("suspect", "AI 判定=suspect 证据不足")
+        visual["detail"] = {"listing_use": "office", "conclusion": "suspect"}
+        pipeline.streetview.check_street_view.return_value = visual
+        pipeline.opencorporates.check_duplicates.return_value = result("pass", "Found 5 companies")
         row = self.case.initial(budget=4000)
-        self.assertEqual(row["conclusion"], "待人工")
+        self.assertEqual(row["conclusion"], "通过")
+        self.assertIn("suspect", row["step3"])
+        self.assertIn("证据不足", row["quality"]["visual_acceptance"])
+        self.assertEqual(store.count_known(), 1)
         self.assertEqual(self.case.rerun(high=4000), row)
 
     def test_manual_override_prevents_reclaim(self):
@@ -114,7 +122,7 @@ class FutureChecks(unittest.TestCase):
         self.case.lookup_suites.return_value = {"spaces": [suite(300, 1055, 1100)]}
         row = self.run_card(source, "$54.00 - $63.00 USD/SF/YR", "1055",
                             {"price": "$54.00 USD/SF/YR", "area": "1055"})
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertIn("$63.00", row["price"])
         self.case.lookup_suites.assert_not_called()
         pipeline.smarty.verify_address.assert_not_called()
@@ -133,7 +141,7 @@ class FutureChecks(unittest.TestCase):
 
     def test_cityfeet_detail_cannot_borrow_card_area(self):
         row = self.run_card("cityfeet", "", "1055", {"price": "$54 USD/SF/YR"})
-        self.assertEqual(row["conclusion"], "待核查")
+        self.assertEqual(row["conclusion"], "不通过")
         pipeline.smarty.verify_address.assert_not_called()
 
     def test_repeated_urls_one_attempt_per_task(self):

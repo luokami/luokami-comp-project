@@ -1,7 +1,5 @@
-"""运行中人工判定、暂停补跑及浏览器提交行为。只使用临时数据库。"""
+"""移除人工判定后保护旧记录及自动任务。只使用临时数据库。"""
 from pathlib import Path
-import shutil
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -28,38 +26,42 @@ class ManualReviewTests(unittest.TestCase):
                     conclusion=label, reviewed=0)
         return run.api_record_update(self.rid, {**body, **changes})
 
-    def test_all_user_choices_survive_background_writes(self):
+    def test_removed_manual_choices_do_not_change_a_running_record(self):
         for label in ("通过", "不通过", "待人工"):
             with self.subTest(label=label):
-                self.assertTrue(self.decision(label)["task_running"])
-                with store.automatic_record_updates(), self.assertRaises(store.ManualReviewPreserved):
-                    store.update_record(self.rid, notes="机器结果", conclusion="核查中")
-                row = store.get_record(self.rid)
-                self.assertEqual((row["reviewed"], row["conclusion"]), (1, label))
-                self.assertEqual(store.is_known_address(self.addr), label == "通过")
+                with self.assertRaises(run.HTTPException) as raised:
+                    self.decision(label)
+                self.assertEqual(raised.exception.status_code, 410)
+                self.assertEqual(store.get_record(self.rid), self.row)
+                self.assertFalse(store.is_known_address(self.addr))
 
     def test_busy_task_still_blocks_recheck_and_id_renumbering(self):
         with patch.object(run.proxy_runtime, "check_once") as probe:
-            for fn in (run.api_record_recheck34, run.api_record_delete):
+            for fn, code in ((run.api_record_recheck34, 410), (run.api_record_delete, 409)):
                 with self.assertRaises(run.HTTPException) as e:
                     fn(self.rid)
-                self.assertEqual(e.exception.status_code, 409)
+                self.assertEqual(e.exception.status_code, code)
             probe.assert_not_called()
         self.assertEqual(store.get_record(self.rid), self.row)
 
     def test_stale_identity_cannot_be_approved(self):
         with self.assertRaises(run.HTTPException) as e:
             self.decision("通过", expected_listing_url="https://example.org/changed")
-        self.assertEqual(e.exception.status_code, 409)
+        self.assertEqual(e.exception.status_code, 410)
         self.assertFalse(store.is_known_address(self.addr))
 
-    def test_manual_rejection_after_auto_pass_preserves_independent_import(self):
-        store.finalize_automatic_pass(self.rid, self.addr)
-        self.decision("不通过")
-        self.assertFalse(store.is_known_address(self.addr))
+    def test_historical_manual_decision_and_independent_import_stay_protected(self):
+        self.assertTrue(store.apply_manual_review(self.rid, "通过", "历史人工决定", dict(
+            expected_created_at=self.row["created_at"], expected_listing_url=self.row["listing_url"],
+            expected_address=self.addr)))
+        historical = store.get_record(self.rid)
         store.import_known_addresses([self.addr])
-        store.finalize_automatic_pass(self.rid, self.addr)
-        self.decision("待人工")
+        with self.assertRaises(run.HTTPException) as raised:
+            self.decision("待人工")
+        self.assertEqual(raised.exception.status_code, 410)
+        with store.automatic_record_updates(), self.assertRaises(store.ManualReviewPreserved):
+            store.update_record(self.rid, conclusion="不通过")
+        self.assertEqual(store.get_record(self.rid), historical)
         self.assertTrue(store.is_known_address(self.addr))
 
     def test_legacy_recheck_respects_manual_policy_and_budget(self):
@@ -73,31 +75,8 @@ class ManualReviewTests(unittest.TestCase):
             entries = store.city_listing_addresses("Birmingham", (0, 6000))
             self.assertEqual(entries[0][2], expected)
 
-    @unittest.skipUnless(shutil.which("node"), "需要 Node.js")
-    def test_browser_saves_first_without_recheck_prompt(self):
-        page = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text("utf8")
-        start = page.index("async function decideReview(")
-        end = page.index("async function startRecheck34(", start)
-        code = page[start:end] + """
-        const assert = require('node:assert/strict');
-        let reviewingRecord = {id: 42, created_at: 'now', listing_url: 'link', address: '123 Main St'};
-        let calls = 0, prompts = 0, messages = [];
-        const $ = () => ({click: () => {}});
-        const confirm = () => {prompts++;return true};
-        const alert = text => messages.push(text);
-        const saveStreetViews = async () => true;
-        const loadRecords = () => {}, loadReviewQueue = () => {};
-        const fetch = async (url, options) => {
-          calls++;
-          assert.equal(url,'/api/records/42');
-          assert.equal(options.method,'PUT');
-          assert.equal(JSON.parse(options.body).manual_review,true);
-          return {ok:true, json: async () => ({ok:true,task_running:true})};
-        };
-        decideReview('通过').then(() => {
-          assert.equal(calls, 1);
-          assert.equal(prompts, 1);
-          assert.match(messages[0], /已保存/);
-        }).catch(e => {console.error(e);process.exitCode=1;});
-        """
-        subprocess.run(["node", "-"], input=code, text=True, encoding="utf-8", check=True, timeout=10)
+    def test_legacy_pending_manual_is_not_automatically_claimed(self):
+        store.update_record(self.rid, conclusion="待人工", notes="历史待人工", price_check={})
+        old = store.get_record(self.rid)
+        self.assertFalse(store.claim_recovery(old, set(), (0, 5000), explicit=True))
+        self.assertEqual(store.get_record(self.rid), old)

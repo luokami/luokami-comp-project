@@ -1,5 +1,6 @@
-"""LoopNet / CityFeet 的导航结果与页面内容分开判断。"""
+"""各房源站的导航结果与页面内容分开判断。"""
 import re
+import time
 from urllib.parse import urlsplit
 
 from .. import browser
@@ -17,16 +18,83 @@ def navigation_error(site, exc):
                    retryable=type(exc).__name__ == "TimeoutError" or bool(reason and reason[0] == "net::ERR_TIMED_OUT"))
 
 
+def response_fields(response):
+    """只从浏览器的实际响应取得状态和等待提示，不根据异常文本猜测。"""
+    status = getattr(response, "status", None)
+    if type(status) is not int:
+        return {}
+    fields = {"http_status": status}
+    url = getattr(response, "url", "")
+    if status == 401 or (isinstance(url, str) and re.search(
+            r"/(?:login|log-in|sign-in|signin)(?:/|$)", urlsplit(url).path, re.I)):
+        fields["auth_required"] = True
+    if status not in (401, 403, 429):
+        return fields
+    try:
+        headers = response.headers
+    except Exception:
+        return fields  # 响应头不可用也保留已确认的状态码
+    if isinstance(headers, dict):
+        headers = {k.lower(): v for k, v in headers.items()}
+        retry = headers.get("retry-after")
+        if isinstance(retry, str) and retry.strip():
+            fields["retry_after"] = retry
+        if str(headers.get("cf-mitigated", "")).lower() == "challenge":
+            fields["requires_verification"] = True
+    return fields
+
+
+def check_response(site, response):
+    fields = response_fields(response)
+    if fields.get("auth_required"):
+        code = fields["http_status"]
+        return failure(f"{site}（HTTP {code}）需要登录", blocked=True, **fields)
+    error = check_access(site, fields.get("http_status"), "", "")
+    if error:
+        return {**error, **fields}
+
+
+def detail_error(site, response):
+    error = check_response(site, response)
+    if error and error.get("not_found"):
+        return {"gone": True, "http_status": error["http_status"]}
+    return error
+
+
+def open_page(page, url, *, client, wait):
+    """收到拒绝响应头就返回，成功才等待正文和原有渲染时间。"""
+    start = time.monotonic()
+    response = client.goto_retry(page, url, timeout=60000, wait=0, return_response=True,
+                                 wait_until="commit")
+    status = getattr(response, "status", None)
+    if isinstance(status, int) and status >= 400:
+        return response
+    if response is not None:
+        remaining = max(1, 60000 - int(1000 * (time.monotonic() - start)))
+        page.wait_for_load_state("domcontentloaded", timeout=client.navigation_timeout(remaining))
+    page.wait_for_timeout(wait)
+    return response
+
+
+def verification_fields(text):
+    low = text.lower()
+    if re.search(r"\b(?:sign in|log in|login) (?:is required|to (?:continue|access this page))\b", low):
+        return {"auth_required": True}
+    if any(word in low for word in (
+            "are you a robot", "verify you are human", "security verification",
+            "checking your browser", "just a moment")) or re.search(r"\bcaptcha\b", low):
+        return {"requires_verification": True}
+    return {}
+
+
 def check_access(site, status, title, body):
     prefix = f"{site}（HTTP {status}）" if status else site
     text = (title + "\n" + body[:600]).lower()
+    flags = verification_fields(text)
     if status == 429 or "too many requests" in text:
-        return failure(f"{prefix} 请求受限，请稍后再试", blocked=True)
-    if status in (401, 403) or any(word in text for word in (
-        "access denied", "are you a robot", "unusual traffic", "verify you are human",
-        "security verification", "checking your browser", "just a moment",
-    )) or re.search(r"\bcaptcha\b", text):
-        return failure(f"{prefix} 访问被拒或需要验证，请在浏览器中核对该页", blocked=True)
+        return failure(f"{prefix} 请求受限，请稍后再试", blocked=True, **flags)
+    if status in (401, 403) or flags or "access denied" in text or "unusual traffic" in text:
+        return failure(f"{prefix} 访问被拒或需要验证，请在浏览器中核对该页", blocked=True, **flags)
     if status in (404, 410) or any(word in text for word in (
         "page not found", "we can't find what you're looking for", "might have been moved",
     )):
@@ -51,7 +119,7 @@ def detail_page(page, site, url, script, parse, *, client):
     response = client.goto_retry(page, url, timeout=25000, wait=0, retries=0,
                                  return_response=True, wait_until="commit")
     status = response.status if response else None
-    error = check_access(site, status, "", "")
+    error = check_response(site, response)
     if error:
         return {**error, "http_status": status}, ""
 
@@ -112,7 +180,7 @@ def search_page(page, site, url, cards_js, tag):
     response = browser.goto_retry(page, url, timeout=25000, wait=0, retries=0,
                                   return_response=True, wait_until="commit")
     status = response.status if response else None
-    error = check_access(site, status, "", "")
+    error = check_response(site, response)
     cards, previous, body = [], [], ""
     if not error:
         for attempt in range(46):

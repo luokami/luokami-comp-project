@@ -18,6 +18,7 @@ from .contact_quality import (_phone_key, extract_profile_url, has_direct_contac
 from . import commercialcafe, paginate
 from .cbre import _has_contact_form, _lease_metadata, _USE_LINE, _area_terms, _AREA_LINE
 from .loopnet import monthly_price
+from . import listing_access
 
 _BASE = "https://www.officespace.com"
 DETAIL_IS_PRICE_SOURCE = True
@@ -26,9 +27,6 @@ SEQUENTIAL_PAGES = True
 _PROFILE = "chrome_profile_feeds"
 # 兼容旧记录。新采集的空字段保持为空。
 OFFICIAL_CONTACT = "请联系该官网工作人员"
-
-_BLOCK_KEYWORDS = ("access denied", "are you a robot", "captcha", "verify you are human",
-                   "unusual traffic", "too many requests", "security verification")
 
 _CARDS_JS = r"""
 () => {
@@ -258,8 +256,8 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     cards: list = []
     pg = browser.new_page_in(_PROFILE)
     try:
-        response = browser.goto_retry(pg, url, timeout=60000, wait=2500, return_response=True)
-        if error := commercialcafe._search_http_error("OfficeSpace", response):
+        response = listing_access.open_page(pg, url, client=browser, wait=2500)
+        if error := listing_access.check_response("OfficeSpace", response):
             return error
         found = _collect_cards(pg, limit)
         cards = list(found.values())
@@ -269,7 +267,8 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         except Exception:
             low = ""
         if commercialcafe._blocked(low):
-            return {"status": "fail", "blocked": True, "message": "OfficeSpace 被拦截（验证码/限流）",
+            return {"status": "fail", "blocked": True, **listing_access.verification_fields(low),
+                    "message": "OfficeSpace 被拦截（验证码/限流）",
                     "candidates": [], "screenshot": shot, "total_pages": 0}
         if not cards:
             if "page not found" in low:
@@ -288,9 +287,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             r["screenshot"] = shot
             return r
     except Exception as e:
-        return {"status": "fail", "retryable": "timeout" in type(e).__name__.lower(),
-                "message": f"OfficeSpace 访问失败: {str(e)[:80]}",
-                "candidates": [], "screenshot": shot, "total_pages": 0}
+        return {**listing_access.navigation_error("OfficeSpace", e), "screenshot": shot}
     finally:
         browser.safe_close(pg)
 
@@ -689,11 +686,15 @@ def fetch_broker_info(listing_url: str) -> dict:
     empty = info.copy()
     pg = browser.new_page_in(_PROFILE)
     try:
-        browser.goto_retry(pg, listing_url, timeout=60000, wait=2000)
+        response = listing_access.open_page(pg, listing_url, client=browser, wait=2000)
+        if error := listing_access.detail_error("OfficeSpace", response):
+            return {**info, **error}
         data, text = {}, ""
         for _ in range(6):
             data = pg.evaluate(_DETAIL_JS) or {}
             text = data.get("text") or ""
+            if commercialcafe._blocked(text):
+                return {**info, "blocked": True, **listing_access.verification_fields(text)}
             if re.search(r"(?im)^\s*price\s*\n\s*\$", text) or (
                     "$" in text and not re.search(r"\d+ spaces? available", text, re.I)
                     and re.search(r"\b(?:size|sf|sqft|ppl)\b", text, re.I)):
@@ -705,7 +706,7 @@ def fetch_broker_info(listing_url: str) -> dict:
                 or any(k in low for k in ("start a new search below", "no longer available", "listing not found"))):
             info["gone"] = True
             return info
-        if not low.strip() or any(k in low for k in _BLOCK_KEYWORDS):
+        if not low.strip():
             info["blocked"] = True
             return info
         info.update(_detail_fields(data))

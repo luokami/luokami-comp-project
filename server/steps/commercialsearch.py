@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from .. import browser, store
 from ..addrutil import matches_location
 from . import commercialcafe as _cc
+from . import listing_access
 
 _BASE = "https://www.commercialsearch.com"
 DETAIL_IS_PRICE_SOURCE = True
@@ -85,16 +86,29 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
                  limit: int | None = None, tag: str = "search"):
     """在同一标签页读取新挂牌。未证实后续页可用时，只结束本来源。"""
     pg = None
+    denied = None
+
+    def on_response(response):
+        # 点击翻页的导航没有 goto 返回值。只认本站主文档，忽略广告、子框架和资源请求。
+        nonlocal denied
+        if (response.status in (401, 403, 429) and response.request.is_navigation_request()
+                and _on_site(response.url) and response.frame == pg.main_frame):
+            denied = listing_access.check_response("CommercialSearch", response)
+
     try:
         pg = browser.new_page_in(_cc._PROFILE)
         url = _cc._list_url(city, state, 1, _BASE, price_max=price_max)
-        response = browser.goto_retry(pg, url, timeout=60000, wait=2000, return_response=True)
-        if error := _cc._search_http_error("CommercialSearch", response):
+        response = listing_access.open_page(pg, url, client=browser, wait=2000)
+        if error := listing_access.check_response("CommercialSearch", response):
             yield error
             return
+        pg.on("response", on_response)
         seen, addresses = set(), set()
         mode, number = "", 1
         while True:
+            if denied:
+                yield denied
+                return
             _cc._wait_challenge(pg)
             cards = _read_cards(pg, seen)
             body = (pg.evaluate("() => document.body.innerText") or "").lower()
@@ -103,13 +117,16 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
                 cards = _read_cards(pg, seen)
                 body = (pg.evaluate("() => document.body.innerText") or "").lower()
             shot = browser.shot(pg, f"{tag}_commercialsearch", pending_fonts=True)
+            if denied:
+                yield denied
+                return
             if not _on_site(pg.url) or re.fullmatch(
                 r"/(?:commercial-real-estate|office)/us/[a-z]{2}/?", urlsplit(pg.url).path, re.I
             ):
                 yield _stop("搜索未停留在指定城市，忽略该页", shot)
                 return
             if _cc._blocked(body):
-                yield _stop("页面被拦截", shot, blocked=True)
+                yield {**_stop("页面被拦截", shot, blocked=True), **listing_access.verification_fields(body)}
                 return
             if not cards:
                 yield {**_cc._empty_search_page("CommercialSearch", number, body, shot),
@@ -162,15 +179,15 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
                 if linked <= number and (not total or len(seen) >= total or estimate <= number):
                     return
                 url = _cc._list_url(city, state, number + 1, _BASE, price_max=price_max)
-                response = browser.goto_retry(pg, url, timeout=60000, wait=2000, return_response=True)
-                if error := _cc._search_http_error("CommercialSearch", response):
+                response = listing_access.open_page(pg, url, client=browser, wait=2000)
+                if error := listing_access.check_response("CommercialSearch", response):
                     yield error
                     return
             else:
                 pg.wait_for_timeout(700)
             number += 1
     except Exception as exc:
-        yield _stop(f"读取失败，{type(exc).__name__} {str(exc)[:100]}")
+        yield denied or {**listing_access.navigation_error("CommercialSearch", exc), "retryable": False}
     finally:
         if pg is not None:
             browser.safe_close(pg)
