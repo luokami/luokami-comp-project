@@ -1151,11 +1151,11 @@ def records_by_ids(ids):
         con.close()
 
 
-def get_record(record_id: int):
+def get_record(record_id: int, *, include_trace=False):
     con = _con()
     try:
         row = con.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
-        return _row_to_dict(row) if row else None
+        return _row_to_dict(row, include_trace=include_trace) if row else None
     finally:
         con.close()
 

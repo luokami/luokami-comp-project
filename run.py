@@ -21,14 +21,16 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Annotated, Literal
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, Header, HTTPException, UploadFile, File
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from server import store
 from server import excel_export
+from server.image_cache import screenshot_response
 from server import proxy_runtime
 from server.steps import smarty
 from server.steps.contact_quality import direct_links
@@ -57,17 +59,20 @@ _EDITABLE_FIELDS = ("address", "price", "area", "agent", "phone", "email",
 _CONCLUSIONS = ("通过", "不通过", "待人工", "待核查", "待重试", "核查中")
 
 
+def _record_presentation(row):
+    row["direct_links"] = direct_links(row.get("agent"), row.get("phone"), row.get("email"))
+    saved = (row.get("quality") or {}).get("street_export") or {}
+    row["street_views"] = {Path(p).name: saved.get(Path(p).name, "_maps_review_" not in Path(p).name.lower())
+                           for p in row.get("screenshots") or [] if p and excel_export.is_street_photo(Path(p).name)}
+    return row
+
+
 @app.get("/api/records")
 def api_records(conclusion: str = "", keyword: str = "", source: str = "",
                 date: str = "", direct_only: bool = False):
     rows = store.list_records(conclusion=conclusion.strip(), keyword=keyword.strip(),
                               source=source.strip().lower(), date=date.strip(), direct_only=direct_only, include_trace=True)
-    for row in rows:
-        row["direct_links"] = direct_links(row.get("agent"), row.get("phone"), row.get("email"))
-        saved = (row.get("quality") or {}).get("street_export") or {}
-        row["street_views"] = {Path(p).name: saved.get(Path(p).name, "_maps_review_" not in Path(p).name.lower())
-                               for p in row.get("screenshots") or [] if p and excel_export.is_street_photo(Path(p).name)}
-    return rows
+    return [_record_presentation(row) for row in rows]
 
 
 @app.get("/api/records/dates")
@@ -379,6 +384,14 @@ def api_record_create(body: dict):
     if conclusion == "通过":
         store.import_known_addresses([addr], source="manual")
     return {"ok": True, "id": rid}
+
+
+@app.get("/api/records/{record_id}")
+def api_record_get(record_id: int):
+    row = store.get_record(record_id, include_trace=True)
+    if row is None:
+        raise HTTPException(404, "记录不存在")
+    return _record_presentation(row)
 
 
 @app.put("/api/records/{record_id}")
@@ -943,12 +956,11 @@ def api_task_stop(task_id: str):
 
 # ---------- 截图 ----------
 
+@app.head("/api/screenshot", include_in_schema=False)
 @app.get("/api/screenshot")
-def api_screenshot(path: str):
-    p = Path(path).resolve()
-    if not p.is_relative_to(SHOTS) or not p.is_file():
-        raise HTTPException(404, "截图不存在")
-    return FileResponse(p)
+def api_screenshot(path: str, variant: Literal["original", "thumb", "preview"] = "original",
+                   if_none_match: Annotated[str, Header()] = ""):
+    return screenshot_response(path, SHOTS, store.config.DATA_DIR / "image_cache", variant, if_none_match)
 
 
 # ---------- Excel 导出（SOP 输出物） ----------

@@ -92,7 +92,7 @@
          line-height: 1.75; white-space: pre-wrap; word-break: break-all; display: none; }
   .log .pass { color: #6ee7b7; } .log .warn { color: #fcd34d; } .log .error { color: #fca5a5; }
   .shots { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 10px; }
-  .shots img { width: 180px; border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in; }
+  .shots img { width: 180px; aspect-ratio: 16/9; object-fit: contain; border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in; }
   #mailActivity { padding:10px 14px; border-left:3px solid var(--brand); background:var(--brand-soft); color:var(--brand-dark); font-size:13px; margin-bottom:12px; }
   #mailActivity progress { accent-color:var(--brand); width:100%; height:7px; display:block; margin-top:6px; }
   #photoToggle[hidden], #photoBody[hidden] { display:none; }
@@ -186,7 +186,11 @@
   /* 灯箱 */
   #lightbox { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.75); z-index: 99;
               align-items: center; justify-content: center; cursor: zoom-out; }
-  #lightbox img { max-width: 92vw; max-height: 92vh; border-radius: 8px; }
+  #lightbox img { max-width: 92vw; max-height: calc(100vh - 110px); border-radius: 8px; cursor: default; }
+  #lightbox img.is-thumb { width: min(92vw, 1024px); object-fit: contain; }
+  .lightbox-tools { position: absolute; top: 12px; right: 4vw; display: flex; align-items: center; gap: 10px; color: white; cursor: default; }
+  .lightbox-tools a { text-decoration: none; }
+  #reviewShots img { width: 100%; aspect-ratio: 16/9; max-height: 360px; object-fit: contain; background: #111; border-radius: 6px; cursor: zoom-in; }
   .record-details summary { cursor: pointer; color: #2563eb; font-weight: 600; }
   .quality div { overflow-wrap:anywhere; min-width:215px; }
   .record-details summary::marker { color: #64748b; }
@@ -642,7 +646,14 @@
   </div>
 </div>
 
-<div id="lightbox"><img id="lightboxImg" alt=""></div>
+<div id="lightbox">
+  <div class="lightbox-tools">
+    <span id="lightboxStatus" role="status"></span>
+    <a id="lightboxOriginal" class="btn sm" target="_blank" rel="noopener">查看原图 ↗</a>
+    <button type="button" class="btn sm gray" id="lightboxClose">关闭</button>
+  </div>
+  <img id="lightboxImg" decoding="async" alt="">
+</div>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -825,17 +836,66 @@ document.querySelectorAll(".tab").forEach(t => t.onclick = () => {
 });
 
 /* ---------- 灯箱 ---------- */
+const shotUrl = (p, variant) => "/api/screenshot?path=" + encodeURIComponent(p)
+  + (variant ? "&variant=" + variant : "");
+let pendingShot = null;
+function closeLightbox() {
+  if (pendingShot) {
+    pendingShot.onload = pendingShot.onerror = null;
+    pendingShot.removeAttribute("src");
+    pendingShot = null;
+  }
+  $("#lightbox").style.display = "none";
+  $("#lightboxImg").removeAttribute("src");
+}
+function openLightbox(source) {
+  closeLightbox();
+  const full = source.dataset.full;
+  const current = source.getAttribute("src");
+  const ready = source.complete && source.naturalWidth > 0;
+  const displayed = $("#lightboxImg");
+  const status = $("#lightboxStatus");
+  $("#lightboxOriginal").href = full;
+  displayed.hidden = !ready;
+  displayed.classList.toggle("is-thumb", source.classList.contains("thumb") && current !== full);
+  if (ready) displayed.src = current;
+  $("#lightbox").style.display = "flex";
+  status.textContent = "";
+  if (ready && !displayed.classList.contains("is-thumb")) return;
+
+  // 保留已显示的缩略图，等当前请求成功后再替换。忽略切图或关闭后的旧事件。
+  const next = pendingShot = new Image();
+  next.decoding = "async";
+  next.fetchPriority = "high";
+  next.onload = () => {
+    if (pendingShot !== next) return;
+    pendingShot = null;
+    next.onload = next.onerror = null;
+    next.id = "lightboxImg";
+    displayed.replaceWith(next);
+    status.textContent = "";
+  };
+  next.onerror = () => {
+    if (pendingShot !== next) return;
+    if (next.getAttribute("src") !== full) {
+      status.textContent = "正在加载原图…";
+      next.src = full;
+      return;
+    }
+    pendingShot = null;
+    status.textContent = "图片加载失败";
+  };
+  status.textContent = "正在加载…";
+  next.src = current === full ? full : full + "&variant=preview";
+}
+$("#lightboxClose").onclick = closeLightbox;
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape") $("#lightbox").style.display = "none";
+  if (event.key === "Escape") closeLightbox();
 });
 document.addEventListener("click", e => {
-  if (e.target.id === "lightbox") { $("#lightbox").style.display = "none"; return; }
-  if (e.target.tagName === "IMG" && e.target.dataset.full) {
-    $("#lightboxImg").src = e.target.dataset.full;
-    $("#lightbox").style.display = "flex";
-  }
+  if (e.target.id === "lightbox") closeLightbox();
+  if (e.target.tagName === "IMG" && e.target.dataset.full) openLightbox(e.target);
 });
-const shotUrl = p => "/api/screenshot?path=" + encodeURIComponent(p);
 /* 数据源标签：LoopNet / Crexi 两条线互不替代，列表里直接标出来 */
 const srcChip = s => s === "crexi" ? '<span class="src crexi">Crexi</span>'
                    : s === "cityfeet" ? '<span class="src cityfeet">CityFeet</span>'
@@ -848,6 +908,12 @@ const srcChip = s => s === "crexi" ? '<span class="src crexi">Crexi</span>'
 /* 截图加载失败（文件缺失）→ 优雅降级为占位块，不显示破图图标 */
 document.addEventListener("error", e => {
   const t = e.target;
+  if (t.tagName === "IMG" && t.dataset.full && t.getAttribute("src") !== t.dataset.full) {
+    // 原图也失败时再执行下方缺图处理，避免提前取消街景勾选或移除图册图片。
+    e.stopImmediatePropagation();
+    t.src = t.dataset.full;
+    return;
+  }
   if (t.tagName === "IMG" && t.closest("#reviewShots")) {
     const tile = t.parentElement;
     // 缺图也保留本格的文件标识，以便同一记录内的其他图片仍能保存。
@@ -909,8 +975,10 @@ function addPlatformScreen(item) {
   gallery.screenshots.add(path);
   const img = new Image();
   img.loading = "lazy";
+  img.decoding = "async";
   img.alt = "平台列表截图";
-  img.src = img.dataset.full = shotUrl(path);
+  img.dataset.full = shotUrl(path);
+  img.src = shotUrl(path, "preview");
   $("#shots").appendChild(img);
   $("#platformCount").textContent = gallery.screenshots.size;
   $("#platformScreens").hidden = false;
@@ -958,7 +1026,8 @@ function updateEvidenceRecord(row) {
       showPhotoCount(card);
     };
     images.set(path, img);
-    img.src = img.dataset.full = shotUrl(path);
+    img.dataset.full = shotUrl(path);
+    img.src = shotUrl(path, "preview");
     el.querySelector(".evidence-photos").appendChild(img);
   }
   showPhotoCount(card);
@@ -2021,7 +2090,7 @@ async function loadRecords(reset = true, signal = undefined) {
                    ...allShots.filter(p => r.street_views?.[shotName(p)]),
                    pick(p => p.includes("opencorp"))]                  // 查重截图
                   .filter(Boolean)
-                  .map(p => `<img class="thumb" title="${esc(reviewLabel(p))}" src="${shotUrl(p)}" data-full="${shotUrl(p)}" loading="lazy">`)
+                  .map(p => `<img class="thumb" width="74" height="48" title="${esc(reviewLabel(p))}" loading="lazy" decoding="async" src="${shotUrl(p, "thumb")}" data-full="${shotUrl(p)}">`)
                   .join("");
     html += `<tr data-date="${rdate}">
       <td><input type="checkbox" class="recPick" value="${r.id}"></td>
@@ -2066,7 +2135,7 @@ async function loadRecords(reset = true, signal = undefined) {
 
 /* ---------- 记录增删改（弹窗） ---------- */
 let editingId = null;
-function openRecModal(id, rec) {
+function showRecModal(id, rec) {
   editingId = id || null;
   $("#recModalTitle").textContent = id ? `编辑记录 #${id}` : "新增记录";
   const r = rec || {};
@@ -2088,10 +2157,21 @@ $("#recCancel").onclick = closeRecModal;
 $("#recModal").addEventListener("click", e => { if (e.target.id === "recModal") closeRecModal(); });
 
 async function loadOneRecord(id) {
-  const recs = await (await fetch("/api/records")).json();
-  return recs.find(r => r.id === id);
+  const response = await fetch("/api/records/" + encodeURIComponent(id), {cache:"no-store"});
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error("记录读取失败，请重试");
+  return response.json();
 }
-window.openRecModal = async id => openRecModal(id, await loadOneRecord(id));
+window.openRecModal = async id => {
+  if (id == null) return showRecModal(null);
+  try {
+    const row = await loadOneRecord(id);
+    if (!row) return alert("记录不存在，请刷新列表");
+    showRecModal(id, row);
+  } catch {
+    alert("记录读取失败，请重试");
+  }
+};
 
 /* ---------- 待人工视觉复核 ---------- */
 async function loadReviewQueue() {
@@ -2167,7 +2247,7 @@ window.openReview = async id => {
   const main = pics.filter(p => !otherViews.includes(p));
   const tiles = items => items.map(p =>
     `<div>${checkbox(p)}<div class="steps" style="margin-bottom:4px">${esc(reviewLabel(p))}${panoramaLink(p)}</div>`
-    + `<img src="${shotUrl(p)}" data-full="${shotUrl(p)}" style="width:100%; max-height:360px; object-fit:contain; background:#111; border-radius:6px"></div>`
+    + `<img loading="lazy" decoding="async" src="${shotUrl(p, "preview")}" data-full="${shotUrl(p)}"></div>`
   ).join("");
   $("#reviewShots").innerHTML = pics.length ? tiles(main) : `<div class="empty">没有可展示的截图</div>`;
   if (otherViews.length) {
