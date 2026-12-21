@@ -131,7 +131,7 @@ class DevicePhotoTests(unittest.TestCase):
 
     def test_unicode_windows_profile_inspection(self):
         d = str(self.root / "中文 测试")
-        proc = Mock(stdout=f'78|chrome "--user-data-dir={d}" --no-first-run\n')
+        proc = Mock(stdout=f'78|chrome "--user-data-dir={d}" --no-first-run {browser._BACKGROUND_WINDOW_ARGUMENT}\n')
         with patch.object(browser, "_profile_registry", {d}), \
                 patch.object(browser.subprocess, "CREATE_NO_WINDOW", 0, create=True), \
                 patch.object(browser.subprocess, "run", return_value=proc) as call:

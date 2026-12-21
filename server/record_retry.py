@@ -112,6 +112,9 @@ def plan(row, budget=None):
     if (_positive(retry_at) and retry_at > time.time()
             and not _passed(row.get("step2"))):
         return dict(out, reason="Smarty仍在规定冷却期内，请到期后重试")
+    if (terms.get("conflicts") or terms.get("term_conflicts")
+            or terms.get("availability") == "unavailable" or terms.get("office_status") == "exclude"):
+        return dict(out, reason="保存的挂牌报价、可租状态或用途存在明确问题，不能续查放行")
     saved = _object(quality.get("retry_context")).get("budget")
     if not valid_budget(saved):
         saved = price_check.get("budget")
@@ -125,9 +128,6 @@ def plan(row, budget=None):
     if selected is None:
         return out
     listing = _object(quality.get("listing"))
-    if (terms.get("conflicts") or terms.get("term_conflicts")
-            or terms.get("availability") == "unavailable" or terms.get("office_status") == "exclude"):
-        return dict(out, eligible=False, reason="保存的挂牌报价、可租状态或用途存在明确问题，不能续查放行")
     base, area = terms.get("base_monthly"), terms.get("area_sf")
     totals = [v for v in (base, terms.get("known_monthly"), terms.get("quoted_total_monthly")) if _positive(v)]
     proven_terms = (listing.get("source") == source and listing.get("url") == row.get("listing_url")

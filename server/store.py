@@ -691,7 +691,7 @@ def recovery_rows(city, sources):
         con.close()
 
 
-def claim_recovery(original, attempted_ids, budget, *, explicit=False):
+def claim_recovery(original, attempted_ids, budget, *, explicit=False, cancelled=None):
     """原记录未发生变化才能领取。复用原 ID 并保留领取前的完整快照。"""
     rid = original["id"]
     with _lock:
@@ -717,6 +717,9 @@ def claim_recovery(original, attempted_ids, budget, *, explicit=False):
             elif check.get("budget") != list(budget) or not 0 < check.get("review_after", 0) <= now:
                 return False
             if _find_existing_record_id(con, raw["address"], raw["listing_url"], exclude_id=rid):
+                return False
+            # 工人等待写锁期间可能收到停止指令，在事务内首次写入之前再确认。
+            if cancelled is not None and cancelled():
                 return False
             _claim_price_retry(con, rid, original, budget)
             con.commit()

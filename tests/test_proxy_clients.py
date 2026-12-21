@@ -16,6 +16,9 @@ class ProxyClientTests(unittest.TestCase):
         self.version = self.enterContext(patch.object(proxy_runtime, "generation", return_value=5))
         self.recover = self.enterContext(patch.object(proxy_runtime, "recover", return_value=True))
         self.enterContext(patch.multiple(smarty, _smarty_client=None, _smarty_route=None))
+        self.enterContext(patch.object(deepseek_client.config, "DEEPSEEK_BASE_URL", "https://model.invalid/v1"))
+        deepseek_client.provider_http.clear()
+        self.addCleanup(deepseek_client.provider_http.clear)
 
     def test_tun_ignores_environment_proxy_for_all_clients(self):
         with patch.object(httpx, "Client") as client, patch.object(httpx, "stream") as stream:
@@ -77,16 +80,18 @@ class ProxyClientTests(unittest.TestCase):
 
     def test_curl_retries_before_connect_only_and_reloads_route(self):
         self.url.side_effect = ["http://127.0.0.1:8010", ""]
-        with patch.object(smarty, "_CURL", "curl"), patch.object(subprocess, "run") as run:
-            run.side_effect = [Mock(returncode=7), Mock(returncode=0, stdout=b'[{"ok":true}]\n200')]
+        with patch.object(smarty, "_CURL", "curl"), patch.object(subprocess, "run") as run, \
+                patch.object(smarty, "_smarty_warm_query", return_value={"ok": True}) as warm:
+            run.return_value = Mock(returncode=7)
             self.assertEqual(smarty._smarty_query("Example"), {"ok": True})
-            self.assertEqual(run.call_count, 2)
-            for call, expected in zip(run.call_args_list, ["http://127.0.0.1:8010", ""]):
+            self.assertEqual(run.call_count, 1)
+            warm.assert_called_once()
+            for call, expected in zip(run.call_args_list, ["http://127.0.0.1:8010"]):
                 cmd = call.args[0]
                 self.assertEqual(cmd[1], "-q")
                 self.assertEqual(cmd[cmd.index("--proxy") + 1], expected)
                 self.assertEqual(cmd[cmd.index("--noproxy") + 1], "")
-            self.recover.assert_called_once()
+            self.recover.assert_not_called()
 
     def test_curl_never_replays_ambiguous_failure_or_logs_secrets(self):
         with patch.object(smarty, "_CURL", "curl"), patch.object(subprocess, "run") as run:
@@ -102,15 +107,14 @@ class ProxyClientTests(unittest.TestCase):
             self.recover.assert_not_called()
 
     def test_post_only_retried_when_connection_not_established(self):
-        with patch.object(httpx, "Client") as client:
+        with patch.object(deepseek_client.provider_http, "connection") as client:
             post = client.return_value.__enter__.return_value.post
             self.url.side_effect = ["http://127.0.0.1:8010", "http://127.0.0.1:8011"]
             post.side_effect = [httpx.ConnectError("offline"), httpx.ReadTimeout("uncertain")]
             with self.assertRaises(httpx.ReadTimeout):
                 deepseek_client._post_chat({}, {})
-            self.assertEqual(client.call_args.kwargs["proxy"], "http://127.0.0.1:8011")
             self.assertEqual(post.call_count, 2)
-            self.recover.assert_called_once()
+            self.recover.assert_not_called()
 
     def test_cancelled_requests_do_not_reach_api(self):
         self.ready.return_value = False

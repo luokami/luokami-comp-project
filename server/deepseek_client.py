@@ -15,7 +15,7 @@ from pathlib import Path
 
 import httpx
 
-from . import config, proxy_runtime
+from . import config, provider_http, proxy_runtime
 
 
 class VisionError(RuntimeError):
@@ -413,9 +413,9 @@ def _post_chat(payload: dict, headers: dict):
     delay = 0.0
     for attempt in range(3):
         try:
-            # 仅实际请求占用并发名额。每次重新读取恢复后的网络路径。
-            with _chat_slot(delay) as version, httpx.Client(
-                timeout=httpx.Timeout(150, connect=15), proxy=proxy_runtime.url() or None, trust_env=False
+            # 暖连接按工人复用；API 单点故障不让整批采集重新检测网络。
+            with _chat_slot(delay), provider_http.connection(
+                config.DEEPSEEK_BASE_URL, timeout=httpx.Timeout(150, connect=10)
             ) as client:
                 # 初始化客户端期间也可能收到停止信号，提交前做最后一次非阻塞检查。
                 if not proxy_runtime.wait_ready(timeout=0):
@@ -425,15 +425,10 @@ def _post_chat(payload: dict, headers: dict):
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
             if attempt == 2:
                 raise
-            if isinstance(exc, httpx.ProxyError) and re.match(r"^[45]\d\d\b", str(exc)):
+            if not provider_http.retryable_connect(exc):
                 raise
-            if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+            if not proxy_runtime.wait_ready(timeout=0):
                 raise
-            if not proxy_runtime.recover(exc, version):
-                # 独立补图没有主任务的恢复循环，只允许原路径再连一次。
-                # 主任务取消或恢复超时后不得再次等待完整的网络预算。
-                if attempt or isinstance(exc, httpx.ProxyError) or not proxy_runtime.wait_ready(timeout=0):
-                    raise
             delay = 0.5 * (attempt + 1)
             continue
         if r.status_code == 429 and attempt < 2:

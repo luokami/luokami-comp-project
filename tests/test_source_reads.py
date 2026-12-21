@@ -34,11 +34,24 @@ class ScheduledTests(unittest.TestCase):
         self.result(self.read(fetch, key))["spaces"].clear()
         self.assertEqual(len(self.result(self.read(fetch, key))["spaces"]), 1)
         fetch.assert_called_once()
-        self.now += 1
+        self.now += 2
         self.result(self.read(fetch, detail_key("https://crexi.com/a?unit=2")))
         self.now += 301
         self.result(self.read(fetch, key))
         self.assertEqual(fetch.call_count, 3)
+
+    def test_list_and_detail_obey_same_site_minimum_start_gap(self):
+        for site, gap in (("crexi", 2), ("commercialcafe", 2.5), ("commercialsearch", 2.5),
+                          ("cityfeet", 3), ("cbre", 2), ("officespace", 1), ("loopnet", 12)):
+            with self.subTest(site=site):
+                self.result(self.read(lambda: {"status": "pass"}, site=site))
+                fetch = Mock(return_value={"address": "A"})
+                reader = self.read(fetch, detail_key("a"), site=site)
+                self.assertEqual(next(reader).resume_at, self.now + gap)
+                fetch.assert_not_called()
+                self.now += gap
+                self.assertEqual(self.result(reader)["address"], "A")
+                fetch.assert_called_once()
 
     def test_only_successful_pages_cached(self):
         key = ("page", "city", 1)

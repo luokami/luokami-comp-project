@@ -104,6 +104,24 @@ class SearchPageIntegrity(unittest.TestCase):
         self.assertEqual(result["status"], "pass")
         self.navigate.assert_called_once()
 
+    def test_empty_notice_cannot_override_cards_or_script_errors(self):
+        self.body = "No matching results"
+        url = "https://www.commercialsearch.com/commercial-property/us/az/mesa/ex/"
+        for text in ("Loading...", "123 Example St, Mesa, AZ 85201"):
+            self.cards = [{"url": url, "text": text}]
+            self.assert_incomplete(search.search_candidates("Mesa", "AZ", 0, 9000))
+
+        def read(script):
+            if script == cafe._CARDS_JS:
+                raise RuntimeError("private data")
+            return self.read(script)
+
+        self.pg.evaluate.side_effect = read
+        result = search.search_candidates("Mesa", "AZ", 0, 9000)
+        self.assert_incomplete(result)
+        self.assertIn("脚本读取失败", result["message"])
+        self.assertNotIn("private data", result["message"])
+
 
 class CrexiIntegrity(unittest.TestCase):
     def test_same_state_neighbor_does_not_consume_limit(self):

@@ -64,6 +64,26 @@ class SmartyRetryTests(unittest.TestCase):
         self.charged.assert_not_called()
         self.put.assert_not_called()
 
+    def test_target_failure_stays_within_budget_without_global_recovery(self):
+        self.query.side_effect = smarty._CurlConnectError("connection failed")
+        self.enterContext(patch.object(smarty, "_smarty_warm_query",
+            side_effect=smarty.provider_http.TargetConnectError("connection failed")))
+        info = self.check()["smarty_retry"]
+        self.assertEqual(info["attempts"], 3)
+        self.assertTrue(info["retryable"])
+        self.recover.assert_not_called()
+
+    def test_certificate_and_proxy_denial_are_not_resumed_next_round(self):
+        for error in (httpx.ConnectError("CERTIFICATE_VERIFY_FAILED sample-secret"),
+                      httpx.ProxyError("401 sample-secret"), httpx.ProxyError("407 sample-secret")):
+            with self.subTest(error=error):
+                self.query.reset_mock()
+                self.query.side_effect = error
+                info = self.check()["smarty_retry"]
+                self.assertFalse(info["retryable"])
+                self.query.assert_called_once()
+                self.recover.assert_not_called()
+
     def test_rejected_requests_obey_retry_after(self):
         self.query.side_effect = [http_error(429, "6"), http_error(429, "120")]
         info = self.check()["smarty_retry"]

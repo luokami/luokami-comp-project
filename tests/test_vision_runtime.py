@@ -80,8 +80,8 @@ class VisionRuntimeTests(unittest.TestCase):
                 self.assertNotIn("sample-secret", str(caught.exception))
                 call.assert_called_once()
 
-    def test_one_off_handshake_failure_only_reconnects_once(self):
-        with patch.object(ai.httpx, "Client") as client, patch.object(ai.time, "sleep"), \
+    def test_one_off_handshake_failures_share_three_attempt_budget(self):
+        with patch.object(ai.provider_http, "connection") as client, patch.object(ai.time, "sleep"), \
                 patch.object(ai.proxy_runtime, "wait_ready", return_value=True), \
                 patch.object(ai.proxy_runtime, "url", return_value=""), \
                 patch.object(ai.proxy_runtime, "recover", return_value=False):
@@ -89,7 +89,7 @@ class VisionRuntimeTests(unittest.TestCase):
             post.side_effect = httpx.ConnectError("tls")
             with self.assertRaisesRegex(ai.VisionError, "握手"):
                 self.pick()
-            self.assertEqual(post.call_count, 2)
+            self.assertEqual(post.call_count, 3)
 
     def test_backfill_keeps_review_after_timeout_without_billing_on_next_export(self):
         row = dict(id=8, address="1900 Example Street", screenshots=[])

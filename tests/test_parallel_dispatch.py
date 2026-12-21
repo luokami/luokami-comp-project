@@ -176,6 +176,36 @@ class ParallelDispatchTests(unittest.TestCase):
         row, = store.list_records()
         self.assertEqual(row["quality"]["comparisons"][0]["monthly"], 1800)
 
+    def test_historical_only_source_yields_before_searching_next_page(self):
+        runner = self.runner("crexi,cbre")
+        processed = threading.Event()
+        checks = []
+        known = store.is_known_address
+        save = store.update_record
+        historical = _page("cbre", 501, last=False)
+        historical_address = historical["candidates"][0]["address"]
+
+        def search(*args, page, **kwargs):
+            if page == 1:
+                return historical
+            checks.append(processed.wait(4))
+            return _result("warn", "empty", empty=True)
+
+        def update(*args, **kwargs):
+            if kwargs.get("conclusion"):
+                processed.set()
+            return save(*args, **kwargs)
+
+        with patch.object(crexi, "search_candidates", return_value=_page("crexi", 123)), \
+                patch.object(cbre, "search_candidates", side_effect=search), \
+                patch.object(crexi, "fetch_broker_info", return_value={"gone": True}), \
+                patch.object(store, "is_known_address",
+                             side_effect=lambda a: a == historical_address or known(a)), \
+                patch.object(store, "update_record", side_effect=update):
+            runner.run()
+        self.check_finished(runner)
+        self.assertEqual(checks, [True])
+
     def test_cafe_first_page_dispatched_before_last_page_probe_finishes(self):
         runner = self.runner("commercialcafe")
         detail_started = threading.Event()

@@ -11,6 +11,7 @@ from tests import test_listing_access as access
 from tests.test_backup_pipeline import _OfflineQueue
 from tests.test_denied_pipeline import _result, _success
 from server import pipeline, store
+from server.shared_pacing import SharedPacing
 from server.steps import cbre, cityfeet, commercialcafe, crexi, loopnet, officespace
 
 
@@ -31,6 +32,8 @@ class SourceOutcomeTests(unittest.TestCase):
     def run_sources(self, **results):
         calls = {}
         with ExitStack() as stack:
+            # 每组模拟响应对应独立任务，不继承上一组 403 的跨进程冷却。保留真实调度间隔。
+            stack.enter_context(patch("server.source_reads.SharedPacing", side_effect=lambda: SharedPacing(False)))
             for source, pages in results.items():
                 feed = pipeline.feed_of(source)[0]
                 stack.enter_context(patch.object(feed, "fetch_broker_info", return_value={}))
@@ -176,7 +179,7 @@ class SourceOutcomeTests(unittest.TestCase):
             "source": "cbre", "workers": 1, "target": 5,
         })
         with patch.object(cbre, "search_candidates", side_effect=[
-            _result("fail", "HTTP 403", blocked=True),
+            _result("fail", "Navigation timeout"),
             _result("warn", "No matching results", not_found=True),
         ]) as search:
             runner.run()
@@ -184,6 +187,21 @@ class SourceOutcomeTests(unittest.TestCase):
         final = [e["message"] for e in runner.history if e.get("message")][-1]
         self.assertIn("未完成", final)
         self.assertIn("Birmingham", final)
+        self.assertNotIn("已遍历", final)
+
+    def test_state_run_keeps_terminal_denial_across_cities(self):
+        runner = pipeline.TaskRunner("offline-state-denied", {
+            "scope": "state", "cities": ["Birmingham", "Mobile"], "state": "AL",
+            "source": "cbre", "workers": 1, "target": 5,
+        })
+        with patch.object(cbre, "search_candidates",
+                          return_value=_result("fail", "HTTP 403", blocked=True)) as search:
+            runner.run()
+        self.assertEqual([c.args[0] for c in search.call_args_list], ["Birmingham"])
+        final = [e["message"] for e in runner.history if e.get("message")][-1]
+        self.assertIn("未完成", final)
+        for city in ("Birmingham", "Mobile"):
+            self.assertIn(city, final)
         self.assertNotIn("已遍历", final)
 
     def test_loading_with_zero_results_is_not_a_confirmed_end(self):

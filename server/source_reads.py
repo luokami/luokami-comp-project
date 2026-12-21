@@ -9,8 +9,8 @@ from .shared_pacing import SharedPacing
 from .source_recovery import Cooling, _retry_after
 
 # 限制开始频率。页面本身的加载耗时计入间隔，LoopNet 内部的慢速策略继续生效。
-_GAPS = {"loopnet": 12.0, "cityfeet": 2.0, "crexi": 1.0, "commercialcafe": 1.5,
-         "commercialsearch": 1.5, "officespace": 1.0, "cbre": 1.0}
+_GAPS = {"loopnet": 12.0, "cityfeet": 3.0, "crexi": 2.0, "commercialcafe": 2.5,
+         "commercialsearch": 2.5, "officespace": 1.0, "cbre": 2.0}
 
 
 def detail_key(url):

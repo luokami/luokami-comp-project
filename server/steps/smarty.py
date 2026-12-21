@@ -19,17 +19,13 @@ from pathlib import Path
 
 import httpx
 
-from .. import browser, config, proxy_runtime, store
+from .. import browser, config, provider_http, proxy_runtime, store
 from ..smarty_retry import current_policy, retry_after
 
 
-# Smarty 请求走独立子进程 curl（勿改回主进程 httpx）：
-# 任务主进程里 4 个 Chrome 会把 CPU/GIL 吃满，主进程内的 TLS 握手经常在代理
-# 超时窗口内完不成，被代理断开 → 成批 "SSL: UNEXPECTED_EOF_WHILE_READING"。
-# 实测：任务运行中另开进程单条 httpx 请求恒为 200（状态 200 长度 907），
-# 说明代理、密钥都正常，失败只发生在主进程内。curl 是独立的 C 程序，
-# 每次新建连接、不抢 GIL，握手瞬间完成，与独立测试走完全相同的路径。
-# curl 不可用时才退回主进程 httpx（串行锁 + 复用长连接）。
+# 保留独立子进程 curl 主通道，避免把原有的 TLS 隔离整体撤销。
+# 仅严格确认请求未发送的建连失败，才在下一次已有预算中启用暖连接。
+# 后续记录可复用该工人同代次的暖连接；未知传输状态绝不自动重放。
 _SMARTY_URL = "https://us-street.api.smartystreets.com/street-address"
 _CURL = shutil.which("curl") or shutil.which("curl.exe")
 
@@ -97,7 +93,7 @@ def _smarty_client_reset():
     _smarty_route = None
 
 
-class _CurlConnectError(httpx.ConnectError):
+class _CurlConnectError(provider_http.TargetConnectError):
     """消息仅含本地固定分类和进程退出码。"""
 
 
@@ -187,6 +183,26 @@ def _smarty_query_via_httpx(params: dict) -> dict:
     return _candidate(r.json())
 
 
+def _smarty_warm_query(params):
+    policy = current_policy.get()
+    if policy:
+        policy.check_stop()
+    with provider_http.connection(_SMARTY_URL, timeout=httpx.Timeout(30, connect=10)) as client:
+        # 暖连接准备期间可能收到取消信号；真正消耗额度前再检查一次。
+        if not proxy_runtime.wait_ready(timeout=0):
+            raise provider_http.TargetConnectError("Smarty 查询已停止，未发送请求")
+        if policy:
+            policy.check_stop()
+        r = client.get(_SMARTY_URL, params=params)
+    if r.status_code != 200:
+        # HTTPX 默认异常会显示完整带密钥 URL，统一按 curl 通道脱敏。
+        req = httpx.Request("GET", _SMARTY_URL)
+        resp = httpx.Response(r.status_code, request=req,
+                              headers={"Retry-After": r.headers.get("Retry-After", "")})
+        raise httpx.HTTPStatusError(f"HTTP {r.status_code}", request=req, response=resp)
+    return _candidate(r.json())
+
+
 def _smarty_query(address: str) -> dict:
     # 注意（401 根因，勿改回）：
     # 1. auth-token 是 website secret key，只能以 query 参数传递，不支持 HTTP Basic 认证；
@@ -199,16 +215,35 @@ def _smarty_query(address: str) -> dict:
         "auth-token": config.SMARTY_AUTH_TOKEN,
     }
     # 仅对 429 按 Retry-After 退避。网络恢复只重试未建连请求，避免重复消耗额度。
-    query = _smarty_query_via_curl if _CURL else _smarty_query_via_httpx
+    warm = not _CURL or provider_http.warm_available(_SMARTY_URL)
+
+    def query(params):
+        nonlocal warm
+        if warm:
+            return _smarty_warm_query(params)
+        try:
+            return _smarty_query_via_curl(params)
+        except _CurlConnectError:
+            # 只切换下一次已有预算的尝试，禁止在一次 request() 内叠加计费请求。
+            warm = True
+            raise
     policy = current_policy.get()
     if policy is not None:
         # 流水线统一控制计费请求的次数，禁止再叠加底层自动重放。
         return policy.execute(lambda: query(params))
-    for attempt in range(4):
+    for attempt in range(3):
         try:
-            return proxy_runtime.run_connected(lambda: query(params))
+            if not proxy_runtime.wait_ready():
+                raise provider_http.TargetConnectError("Smarty 网络未就绪，未发送请求")
+            return query(params)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as e:
+            if attempt == 2 or not provider_http.retryable_connect(e):
+                raise
+            if not proxy_runtime.wait_ready(timeout=0):
+                raise
+            time.sleep(0.5 * (attempt + 1))
         except httpx.HTTPStatusError as e:
-            if e.response.status_code == 429 and attempt < 3:
+            if e.response.status_code == 429 and attempt < 2:
                 wait = retry_after(e.response)
                 if wait is None or wait > 15:
                     raise
@@ -217,35 +252,40 @@ def _smarty_query(address: str) -> dict:
             raise
 
 
-def _result_card(tag: str, address: str, ok: bool, lines: list) -> str:
-    """把 API 结果渲染成结果卡并截图（绿勾=通过项，红叉=未过项，即“双绿”凭证）。"""
+def _result_card_html(address: str, ok: bool, lines: list) -> str:
+    """仅渲染实际查询地址和结果行，来源与状态仍由记录和文件名保存。"""
     rows = ""
     for label, good, detail in lines:
         icon = "⚠️" if good is None else "✅" if good else "❌"
         rows += (f"<tr><td style='padding:10px 18px;font-size:20px'>{icon}</td>"
                  f"<td style='padding:10px 6px;font-weight:600'>{html.escape(label)}</td>"
                  f"<td style='padding:10px;color:#555'>{html.escape(detail)}</td></tr>")
-    color = "#0a7a4d" if ok else "#b3261e"
-    title = "Smarty 地址验证 · 通过" if ok else "Smarty 地址验证 · 未通过"
+    status = "通过" if ok else "未通过"
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+      <style>
+        html, body {{ margin:0; padding:0; background:#fff; }}
+        body {{ font-family:'Segoe UI',Arial,sans-serif; font-size:16px; line-height:1.4; }}
+        #smarty-result {{ width:680px; color:#333; background:#fff; }}
+        .query {{ padding:12px 20px; font-size:15px; overflow-wrap:anywhere; }}
+        table {{ border-collapse:collapse; width:100%; table-layout:fixed; }}
+        td {{ vertical-align:middle; overflow-wrap:anywhere; }}
+      </style></head><body>
+      <main id="smarty-result" aria-label="Smarty 地址验证{status}">
+        <div class="query">查询地址：<b>{html.escape(address)}</b></div>
+        <table><colgroup><col style="width:64px"><col style="width:152px"><col></colgroup>{rows}</table>
+      </main></body></html>"""
+
+
+def _result_card(tag: str, address: str, ok: bool, lines: list) -> str:
+    """正文紧凑截图；不包含标题、外框、页脚或整屏空白。"""
     page = browser.new_page()
     try:
-        page.set_content(f"""
-        <div style="font-family:Segoe UI,Arial,sans-serif;padding:28px">
-          <div style="border:2px solid {color};border-radius:12px;max-width:680px;overflow:hidden">
-            <div style="background:{color};color:#fff;padding:14px 20px;font-size:20px;font-weight:700">
-              {title}
-            </div>
-            <div style="padding:12px 20px;color:#333;font-size:15px">
-              查询地址：<b>{html.escape(address)}</b>
-            </div>
-            <table style="border-collapse:collapse;width:100%">{rows}</table>
-            <div style="padding:10px 20px;color:#888;font-size:12px">
-              Smarty US Street Address API · {tag}
-            </div>
-          </div>
-        </div>""", wait_until="networkidle")
-        return browser.shot(page, f"{tag}_smarty")
-    except Exception:
+        page.set_content(_result_card_html(address, ok, lines), wait_until="load")
+        path = Path(config.SHOTS_DIR) / f"{tag}_smarty_{time.time_ns()}.png"
+        page.locator("#smarty-result").screenshot(path=str(path), timeout=20000)
+        return str(path)
+    except Exception as exc:
+        print(f"[Smarty截图失败] {tag}: {type(exc).__name__}", flush=True)
         return ""
     finally:
         browser.safe_close(page)

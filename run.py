@@ -25,13 +25,13 @@ from typing import Annotated, Literal
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, UploadFile, File
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from server import store
 from server import excel_export
 from server.image_cache import screenshot_response
-from server import address_evidence, proxy_runtime, record_retry
+from server import address_evidence, batch_retry, proxy_runtime, record_retry
 from server.steps import smarty
 from server.steps.contact_quality import direct_links
 from server.steps import opencorporates
@@ -153,7 +153,10 @@ def _claim_email():
     if address_evidence.running():
         return "地址取证正在运行，请完成后再补查邮箱"
     _, current = active_task()
-    if current and getattr(current, "params", {}).get("_retry_ticket"):
+    params = getattr(current, "params", {}) or {}
+    if params.get("_retry_items"):
+        return "批量重试正在运行，请结束后再补查邮箱"
+    if params.get("_retry_ticket"):
         return "单条重试正在运行，请结束后再补查邮箱"
     if not _email_record_lock.acquire(blocking=False):
         return "已有邮箱正在补查，请稍后再试"
@@ -416,12 +419,41 @@ def api_record_retry_plan(record_id: int):
             "expected_revision": record_retry.revision(row), "address": row["address"]}
 
 
+def _check_retry_available():
+    if (task_running() or recheck_status().get("running") or address_evidence.running()
+            or _email_record_lock.locked()):
+        raise HTTPException(409, "已有核查、地址取证或邮箱任务在运行，请结束后再重试")
+
+
+@app.post("/api/retries/plan")
+def api_retries_plan(body: dict):
+    try:
+        return batch_retry.plan(body.get("ids"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/retries")
+def api_retries(body: dict):
+    with _task_start_lock:
+        _check_retry_available()
+        try:
+            params, accepted, skipped = batch_retry.prepare(body.get("items"))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not accepted:
+            return JSONResponse(status_code=409, content=dict(
+                ok=False, detail="没有可重试的记录", accepted=[], skipped=skipped))
+        tid = uuid.uuid4().hex[:8]
+        start_task(tid, params)
+        return dict(ok=True, task_id=tid, accepted=accepted, skipped=skipped,
+                    workers=params["workers"], target=params["target"])
+
+
 @app.post("/api/records/{record_id}/retry")
 def api_record_retry(record_id: int, body: dict):
     with _task_start_lock:
-        if (task_running() or recheck_status().get("running") or address_evidence.running()
-                or _email_record_lock.locked()):
-            raise HTTPException(409, "已有核查、地址取证或邮箱任务在运行，请结束后再重试")
+        _check_retry_available()
         row = store.get_record(record_id)
         if row is None:
             raise HTTPException(404, "记录不存在")
@@ -597,6 +629,7 @@ def _task_snapshot(tid, runner):
             "approved": getattr(runner, "approved", 0) or 0,
             "processed": getattr(runner, "processed", 0) or 0,
             "target": int(p.get("target") or 0),
+            "retry_batch": bool(p.get("_retry_items")),
             "workers_n": int(p.get("workers") or 0),
             "city": p.get("city") or "", "state": p.get("state") or "",
             "price_min": p.get("price_min") or 0, "price_max": p.get("price_max") or 0,

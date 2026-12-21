@@ -81,6 +81,8 @@ _CARDS_JS = r"""
 () => {
     const out = [];
     const seen = new Set();
+    // 同一挂牌的图片和标题可能分别带锚点或尾斜杠。仅比较边界，不改写实际链接。
+    const cardKey = href => href.split(/[?#]/)[0].replace(/\/+$/, "");
     for (const a of document.querySelectorAll("a[href*='/commercial-property/']")) {
         const href = a.href.split("?")[0];
         if (seen.has(href)) continue;
@@ -89,7 +91,7 @@ _CARDS_JS = r"""
         for (let i = 0; i < 6 && el; i++) {
             el = el.parentElement;
             if (!el || [...el.querySelectorAll("a[href*='/commercial-property/']")]
-                    .some(other => other.href.split("?")[0] !== href)) break;
+                    .some(other => cardKey(other.href) !== cardKey(href))) break;
             const t = el ? (el.innerText || "") : "";
             if (t.length > best.length && t.length < 700) best = t;
         }

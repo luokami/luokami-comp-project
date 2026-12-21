@@ -22,22 +22,27 @@ class SmartyTransportTests(unittest.TestCase):
         self.enterContext(patch.object(proxy_runtime, "url", return_value=""))
         self.recover = self.enterContext(patch.object(proxy_runtime, "recover", return_value=True))
         self.run = self.enterContext(patch.object(subprocess, "run"))
+        self.warm = self.enterContext(patch.object(smarty, "_smarty_warm_query",
+                                    side_effect=smarty.provider_http.TargetConnectError("连接未建立")))
+        self.enterContext(patch.object(smarty.time, "sleep"))
 
     def test_tls_reset_before_send_recovers_once(self):
-        self.run.side_effect = [response(35, b"\n000|0|0.000000"),
-                                response(0, b'[{"ok":true}]\n200|132|0.250000')]
+        self.run.return_value = response(35, b"\n000|0|0.000000")
+        self.warm.side_effect = None
+        self.warm.return_value = {"ok": True}
         self.assertEqual(smarty._smarty_query("Example"), {"ok": True})
-        self.assertEqual(self.run.call_count, 2)
-        self.recover.assert_called_once()
-        self.assertIsInstance(self.recover.call_args.args[0], httpx.ConnectError)
+        self.run.assert_called_once()
+        self.warm.assert_called_once()
+        self.recover.assert_not_called()
         self.assertIn("\n%{http_code}|%{size_request}|%{time_appconnect}", self.run.call_args.args[0])
 
     def test_repeated_tls_failure_does_not_loop(self):
         self.run.return_value = response(35, b"\r\n000|0|0")
-        with self.assertRaisesRegex(httpx.ConnectError, "curl 35.*TLS"):
+        with self.assertRaisesRegex(httpx.ConnectError, "连接未建立"):
             smarty._smarty_query("Example")
-        self.assertEqual(self.run.call_count, 2)
-        self.recover.assert_called_once()
+        self.run.assert_called_once()
+        self.assertEqual(self.warm.call_count, 2)
+        self.recover.assert_not_called()
 
     def test_ambiguous_or_other_errors_never_replay(self):
         for code, output in (
@@ -62,12 +67,13 @@ class SmartyTransportTests(unittest.TestCase):
                 patch.object(smarty.store, "quota_incr") as charged, \
                 patch.object(smarty.store, "smarty_cache_put") as cached:
             for fn in (smarty.verify_address, smarty.standardize_address):
-                for code, text, expected in ((35, b"\n000|0|0.000000", "TLS"),
+                for code, text, expected in ((35, b"\n000|0|0.000000", "TargetConnectError"),
                                              (56, b"\n000|99|1", "状态未确认")):
                     self.run.return_value = response(code, text)
                     result = fn("Example")
                     self.assertEqual(result["status"], "suspect")
-                    self.assertIn(f"curl {code}", result["message"])
+                    if code != 35:
+                        self.assertIn(f"curl {code}", result["message"])
                     self.assertIn(expected, result["message"])
                     for private in ("sample-id", "sample-token", "private-stderr", "https://", "Example"):
                         self.assertNotIn(private, result["message"])

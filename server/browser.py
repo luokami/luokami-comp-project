@@ -7,9 +7,11 @@ import ctypes
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
@@ -26,6 +28,46 @@ _lock = threading.Lock()
 _aux = {"lanes": {}}    # 工人池：每个工人命名空间一条独立辅助线程（lane → (thread, queue)）
 
 VIEWPORT = {"width": 1440, "height": 900}
+_driver_lock = threading.Lock()
+
+
+def _start_background_playwright():
+    """Windows 只给当前工人的 Playwright 驱动分配私有桌面，保留真实有头渲染。"""
+    if sys.platform != "win32":
+        return sync_playwright().start()
+    try:
+        from playwright._impl import transport
+    except ImportError:  # Playwright 旧版的管道模块名
+        from playwright._impl import _transport as transport
+
+    # Playwright 没有公开的 lpDesktop 参数。只在启动驱动的短窗口替换其路径解析器，
+    # 其他线程（人工登录等）仍走原实现。锁不覆盖浏览器启动或页面导航。
+    owner = threading.current_thread()
+    selected = False
+    with _driver_lock:
+        original = transport.compute_driver_executable
+
+        def command():
+            nonlocal selected
+            if threading.current_thread() is owner:
+                selected = True
+                return sys.executable, str(Path(__file__).with_name("browser_driver.py"))
+            return original()
+
+        transport.compute_driver_executable = command
+        try:
+            pw = sync_playwright().start()
+        finally:
+            transport.compute_driver_executable = original
+    if not selected:
+        pw.stop()
+        raise RuntimeError("当前 Playwright 未使用独立桌面启动器，已停止以免弹出浏览器")
+    pw._private_desktop = True
+    return pw
+
+
+def _private_desktop():
+    return getattr(getattr(_tls, "pw", None), "_private_desktop", False) is True
 
 
 def _minimize_chrome_window(pids):
@@ -45,7 +87,10 @@ def _minimize_chrome_window(pids):
         found_pid = ctypes.c_ulong()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(found_pid))
         if found_pid.value in pids:
-            hwnds.append(hwnd)
+            cls = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, cls, 64)
+            if cls.value == "Chrome_WidgetWin_1":
+                hwnds.append(hwnd)
         return True
 
     user32.EnumWindows(callback, 0)
@@ -60,6 +105,9 @@ _GWL_EXSTYLE = -20
 _WS_EX_TOOLWINDOW = 0x00000080    # 工具窗口：不出现在任务栏
 _WS_EX_APPWINDOW = 0x00040000    # 应用窗口：强制显示任务栏按钮
 _WS_EX_NOACTIVATE = 0x08000000    # 不接收键盘焦点（点它也不抢）
+_BACKGROUND_WINDOW_ARGUMENT = "--window-position=-32000,-32000"
+_BACKGROUND_WINDOW_PATTERN = (r'(?:^|\s)(?:"' + _BACKGROUND_WINDOW_ARGUMENT
+                              + r'"|' + _BACKGROUND_WINDOW_ARGUMENT + r')(?=\s|$)')
 
 
 def _suppress_windows(hwnds) -> None:
@@ -75,6 +123,16 @@ def _suppress_windows(hwnds) -> None:
         return
     user32 = ctypes.windll.user32
     for hwnd in hwnds:
+        # Shell 必须在原来的 APPWINDOW 样式下收到隐藏通知，否则旧按钮可能残留。
+        try:
+            user32.ShowWindow(hwnd, 0)
+        except Exception:
+            pass
+        try:
+            info = _FlashWindowInfo(ctypes.sizeof(_FlashWindowInfo), hwnd, 0, 0, 0)
+            user32.FlashWindowEx(ctypes.byref(info))  # FLASHW_STOP：清除红色闪烁请求。
+        except Exception:
+            pass
         try:
             ex = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
             user32.SetWindowLongW(
@@ -92,6 +150,12 @@ def _suppress_windows(hwnds) -> None:
             user32.ShowWindow(hwnd, 0)
         except Exception:
             pass
+
+
+class _FlashWindowInfo(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("hwnd", ctypes.c_void_p),
+                ("dwFlags", ctypes.c_uint), ("uCount", ctypes.c_uint),
+                ("dwTimeout", ctypes.c_uint)]
 
 
 def _chrome_windows() -> list:
@@ -161,7 +225,8 @@ def _kill_stale_profile_chrome(profile_dir: str) -> None:
         return
     d = _profile_pattern(profile_dir).replace("'", "''")
     ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
-          f"Where-Object {{ $_.CommandLine -match '{d}' }} | "
+          f"Where-Object {{ $_.CommandLine -match '{d}' -and "
+          f"$_.CommandLine -match '{_BACKGROUND_WINDOW_PATTERN}' }} | "
           "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
     try:
         subprocess.run(["powershell", "-NoProfile", "-Command", ps],
@@ -186,13 +251,17 @@ def _profile_pids(profile_dir: str) -> set:
     每个 context 只查一次（结果缓存在 context._our_pids 上）。
     """
     d = _profile_pattern(profile_dir).replace("'", "''")
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | "
-          f"Where-Object {{ $_.CommandLine -match '{d}' }} | "
+    ps = ("Get-CimInstance Win32_Process -ErrorAction Stop -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | "
+          f"Where-Object {{ $_.CommandLine -match '{d}' -and "
+          f"$_.CommandLine -match '{_BACKGROUND_WINDOW_PATTERN}' }} | "
           "Select-Object -ExpandProperty ProcessId")
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+        result = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                              capture_output=True, encoding="utf-8", errors="replace", timeout=30,
-                             creationflags=subprocess.CREATE_NO_WINDOW).stdout
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+        if isinstance(getattr(result, "returncode", None), int) and result.returncode:
+            return set()
+        out = result.stdout
         return {int(x) for x in out.split() if x.strip().isdigit()}
     except Exception:
         return set()
@@ -206,21 +275,28 @@ def _all_profile_pids() -> dict:
     窗口期就是这么来的。改成一次查全部、按命令行里的 user-data-dir 完整参数归组，
     3s 一轮，任何新窗口最多 3s 内被压住。查询失败抛异常、由调用方保留旧缓存。
     """
-    dirs = [str(d) for d in _profile_registry]
+    with _watchdog_lock:
+        dirs = [str(d) for d in _profile_registry]
     if not dirs:
         return {}
     # Windows PowerShell 默认输出编码随系统语言变化。两端约定 UTF-8，保留中文路径。
     ps = ("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-          "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | "
+          "Get-CimInstance Win32_Process -ErrorAction Stop -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | "
           "ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }")
-    out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+    result = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                          capture_output=True, encoding="utf-8", errors="replace", timeout=30,
-                         creationflags=subprocess.CREATE_NO_WINDOW).stdout
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+    if isinstance(getattr(result, "returncode", None), int) and result.returncode:
+        raise RuntimeError("browser process scan failed")
+    out = result.stdout
     mapping: dict = {}
     for line in out.splitlines():
         if "|" not in line:
             continue
         pid_s, cmd = line.split("|", 1)
+        # 人工登录工具也会使用同一 profile，只有后台窗口参数才加入隐藏看护。
+        if not re.search(_BACKGROUND_WINDOW_PATTERN, cmd):
+            continue
         try:
             pid = int(pid_s.strip())
         except ValueError:
@@ -235,8 +311,8 @@ def _all_profile_pids() -> dict:
 # ---------- 全局常驻看护 ----------
 # 单次 context 只看护 ~20s：Aux 道浏览器可能在任务开始几分钟后才首次启动、
 # Chrome 崩溃后自愈重启、页内弹窗晚出现——这些"晚到的窗口"没人压，实测
-# 仍会抢焦点。改为：登记所有我们用过的配置目录，常驻线程 2s 巡检一次，
-# 窗口出现最多 2 秒内必被压住（工具窗口 + 不激活 + 屏幕外最小化）。
+# 仍会抢焦点。改为：登记配置目录，已识别窗口由常驻线程每 0.4s 巡检，
+# 新进程号另行查询，工具窗口 + 不激活 + 隐藏。
 _profile_registry: set = set()
 _active_edge: set = set()
 _watchdog_lock = threading.Lock()
@@ -265,7 +341,7 @@ def _watchdog_loop():
     旧版把 PowerShell 进程号刷新和压制串在一个循环里：6 个浏览器实例时
     光刷新就要 5~10s，新窗口长时间没人压——实测这正是任务栏图标反复出现、
     焦点被反复抢走的元凶。现在压制用缓存进程号（毫秒级），进程号由
-    _pid_refresh_loop 每 10s 单独刷新。
+    _pid_refresh_loop 每 3s 单独刷新。
     """
     while True:
         with _watchdog_lock:
@@ -286,63 +362,30 @@ def _pid_refresh_loop():
     """
     while True:
         try:
-            mapping = _all_profile_pids()
-            with _watchdog_lock:
-                _pid_cache.clear()
-                _pid_cache.update(mapping)
+            _refresh_profile_pids()
         except Exception:
             pass
         time.sleep(3)
 
 
+def _refresh_profile_pids():
+    # 查询期间可能启动了新 context。只替换未被启动线程更新过的旧缓存。
+    with _watchdog_lock:
+        before = {d: _pid_cache.get(d) for d in _profile_registry}
+    mapping = _all_profile_pids()
+    with _watchdog_lock:
+        for d, previous in before.items():
+            if _pid_cache.get(d) is previous:
+                _pid_cache[d] = mapping.get(d, set())
+
+
 def _minimize_context(context, profile_dir=None):
-    """在启动、开页和导航后持续压制 Chrome 抢前台。
-
-    Chrome 新开窗口/弹窗时会把自己提到最前并抢走键盘焦点；启动后前 20 秒
-    最容易反复发生（步骤切换、辅助浏览器弹出）。这里用看护线程在窗口出现
-    的第一时间无激活移出屏幕并最小化 + 设为工具窗口，全程不碰用户的鼠标、
-    焦点和任务栏。同时把配置目录登记进全局常驻看护（_watchdog_loop），
-    20 秒之外的任何新窗口（Aux 道晚启动、Chrome 崩溃重启、歇了的弹窗）
-    也会被 2 秒一次的巡检压住——实测只靠单次 20s 看护仍会漏抢焦点。
-    """
-    def burst_suppress():
-        """launch 后 15s 内 50ms 轮询压制「本次新启动 Chrome」的可见窗口。
-
-        PowerShell 查 pid 要 ~1s，这段空窗期窗口可见、任务栏图标成堆闪现
-        （8 个工人同时启动时任务栏全是 Chrome 图标，正是这批）。改用 Win32
-        直查进程创建时间过滤：只压「启动时间晚于本 context 启动前 10s」的
-        chrome 窗口——毫秒级、不误伤用户自己开着的浏览器（那些进程是几天
-        前启动的）。窗口一冒头 50ms 内即被压回，任务栏图标不再成堆。
-        15s 后全局看护（pid 缓存路径）接管，本线程退出。
-        """
-        born = time.time()
-        deadline = born + 15
-        if not hasattr(ctypes, "windll"):
-            return
-        u32 = ctypes.windll.user32
-        while time.time() < deadline:
-            try:
-                fresh = []
-                for h in _chrome_windows():
-                    if not u32.IsWindowVisible(h):
-                        continue
-                    pid = ctypes.c_ulong()
-                    u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
-                    t = _proc_create_time(pid.value)
-                    if t and t >= born - 10.0:
-                        fresh.append(h)
-                if fresh:
-                    _suppress_windows(fresh)
-            except Exception:
-                pass
-            time.sleep(0.05)
-
-    # burst 实时压制必须最先启动：它不依赖 pids（纯 Win32 按进程创建时间
-    # 过滤），若放在 _profile_pids 之后，那 ~1s 的 PowerShell 查询就是
-    # 窗口裸奔在任务栏的空窗期（8 个工人同时启动时图标成堆，用户已截图）。
-    threading.Thread(target=burst_suppress, daemon=True).start()
-
+    """只看护该 context 的完整配置目录，不按启动时间推断窗口归属。"""
+    if _private_desktop():
+        return
     pids = getattr(context, "_our_pids", None)
+    with _watchdog_lock:
+        previous = _pid_cache.get(str(profile_dir)) if profile_dir else None
     if not pids and profile_dir:
         pids = _profile_pids(str(profile_dir))
         try:
@@ -351,25 +394,22 @@ def _minimize_context(context, profile_dir=None):
             pass
     if profile_dir:
         _note_profile(profile_dir)
+        with _watchdog_lock:
+            if pids and (not _pid_cache.get(str(profile_dir)) or _pid_cache.get(str(profile_dir)) is previous):
+                _pid_cache[str(profile_dir)] = pids
+            pids = _pid_cache.get(str(profile_dir), pids)
+    _minimize_chrome_window(pids)
 
-    def minimize_later():
-        # 指数退避看护 ~20s：前 1 秒内 0.05/0.15/0.4 三连压（Chrome 首帧和
-        # 各类气泡都在这窗口里冒头），再 0.1/0.3/0.6/1/1.5/2/3/4/6/8/10
-        for delay in (0.05, 0.15, 0.4, 0.1, 0.3, 0.6, 1.0, 1.5, 2.0, 3.0,
-                      4.0, 6.0, 8.0, 10.0):
-            time.sleep(delay)
-            try:
-                _minimize_chrome_window(pids)
-            except Exception:
-                pass
-
-    threading.Thread(target=minimize_later, daemon=True).start()
     # 弹出的新标签/新窗口也立即压住（popup 会开新 OS 窗口并抢前台）。
     # 每个 context 只注册一次，避免 new_page 反复叠加监听。
     if not getattr(context, "_popup_hook", False):
         try:
             context._popup_hook = True
-            context.on("page", lambda _p: _minimize_chrome_window(pids))
+            def hide_page(_page):
+                with _watchdog_lock:
+                    current = _pid_cache.get(str(profile_dir), pids)
+                _minimize_chrome_window(current)
+            context.on("page", hide_page)
         except Exception:
             pass
 
@@ -432,40 +472,36 @@ def _launch(profile_dir, **extra):
         raise
 
 
-def _launch_watching_new_windows(launch):
-    """执行浏览器 launch，期间实时压制新出现的 Chromium 窗口（Chrome / Edge）。
-
-    launch_persistent_context 阻塞约 1~2s，主窗口在 launch 内部就已显示——
-    等 launch 返回再压（旧路径），窗口已在任务栏裸奔约 1s，8 个工人同时启动
-    时图标成堆（用户截图实证）。这里在 launch 前启动预压制线程：50ms 轮询，
-    把「launch 前不存在、且进程创建时间晚于 launch 开始」的可见窗口立即压下
-    （毫秒级，绝不误伤用户自己的浏览器——那些进程是几小时/天前启动的）。
-    launch 返回后停掉预线程，由后续看护接力处理后续重新拉起的窗口。
-    """
-    born = time.time()
-    before = set(_chrome_windows())
+def _launch_watching_new_windows(launch, profile_dir):
+    """启动阶段也只压制完整配置目录匹配的项目进程，禁止按出生时间猜测。"""
+    if _private_desktop():
+        # 任务中断时仍需要按目录定位并清理；不用在当前桌面轮询其他窗口。
+        with _watchdog_lock:
+            _profile_registry.add(str(profile_dir))
+        return launch()
+    _note_profile(profile_dir)
     stop = threading.Event()
 
     def pre():
         if not hasattr(ctypes, "windll"):
             return
-        u32 = ctypes.windll.user32
         while not stop.is_set():
             try:
-                fresh = []
-                for h in _chrome_windows():
-                    if h in before or not u32.IsWindowVisible(h):
-                        continue
-                    pid = ctypes.c_ulong()
-                    u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
-                    t = _proc_create_time(pid.value)
-                    if t and t >= born - 2.0:
-                        fresh.append(h)
-                if fresh:
-                    _suppress_windows(fresh)
+                with _watchdog_lock:
+                    previous = _pid_cache.get(str(profile_dir))
+                pids = _profile_pids(profile_dir)
+                if pids:
+                    with _watchdog_lock:
+                        if stop.is_set():
+                            return
+                        if not _pid_cache.get(str(profile_dir)) or _pid_cache.get(str(profile_dir)) is previous:
+                            _pid_cache[str(profile_dir)] = pids
+                        else:
+                            pids = _pid_cache.get(str(profile_dir), set())
+                    _minimize_chrome_window(pids)
             except Exception:
                 pass
-            time.sleep(0.05)
+            stop.wait(0.15)
 
     threading.Thread(target=pre, daemon=True).start()
     try:
@@ -475,8 +511,8 @@ def _launch_watching_new_windows(launch):
 
 
 def _launch_hidden(profile_dir, **extra):
-    """launch + 全程实时压制：Chrome 窗口在 launch 阻塞期间一出现即被压。"""
-    return _launch_watching_new_windows(lambda: _launch(profile_dir, **extra))
+    """后台启动，并按已验证的项目配置目录看护窗口。"""
+    return _launch_watching_new_windows(lambda: _launch(profile_dir, **extra), profile_dir)
 
 
 def _harden_context(ctx):
@@ -547,8 +583,8 @@ def _reset():
 def _launch_kw(background=False, **extra):
     """统一的启动参数（有头 + 关自动翻译 + 关自动化标记）。
 
-    采集任务默认把 Chrome 以最小化窗口启动：保留真实浏览器、Cookie、截图和
-    登录能力，但不会反复弹窗遮挡用户。人工登录工具不传 background，仍会正常显示窗口。
+    Windows 采集任务运行在独立桌面，保留真实浏览器、Cookie 和截图。
+    人工登录工具不传 background，仍会正常显示窗口。
 
     Translate* 必须关掉：Crexi / CityFeet 等站会被 Chrome 自动翻译成中文，
     页面文案变成「每平方英尺/月 x 美元」，所有英文标签/价格正则都会失效。
@@ -571,11 +607,8 @@ def _launch_kw(background=False, **extra):
             "--disable-session-crashed-bubble",
             "--disable-crash-reporter"]
     if background:
-        # 保留有头渲染以支持 Google Maps/WebGL；窗口彻底隐藏（SW_HIDE），
-        # 不创建无头窗口，避免街景画布在 headless 下出现黑屏。
-        # 不用 --start-minimized：它是"启动即最小化"，窗口以最小化状态挂在
-        # 任务栏（图标成堆的元凶）。彻底隐藏交给看护线程的 SW_HIDE。
-        args.extend(["--window-position=-32000,-32000",
+        # 保留有头渲染以支持 Google Maps/WebGL。后台参数也用于区分人工登录窗口。
+        args.extend([_BACKGROUND_WINDOW_ARGUMENT,
                      # 窗口隐藏/移出屏幕后 Chrome 会判定"被遮挡/后台"而暂停
                      # 渲染与定时器（街景 WebGL 会停 → 截图黑屏）。禁用这些
                      # 节流/遮挡检测，让隐藏窗口照常渲染，彻底隐藏也不黑屏。
@@ -765,19 +798,25 @@ def new_listing_page():
 
 def _hide_edge_context(context, profile_dir):
     """按项目完整配置路径定位 Edge，不按窗口标题或启动时间隐藏个人浏览器。"""
-    if not profile_dir:
+    if _private_desktop() or not profile_dir:
         return
     if getattr(context, "_hidden_profile", None) == str(profile_dir):
-        _minimize_chrome_window(getattr(context, "_hidden_pids", set()))
+        with _watchdog_lock:
+            context._hidden_pids = _pid_cache.get(str(profile_dir), context._hidden_pids)
+        _minimize_chrome_window(context._hidden_pids)
         return
     context._hidden_profile = str(profile_dir)
     _note_profile(profile_dir)
-    pids = _profile_pids(profile_dir)
-    context._hidden_pids = pids
     with _watchdog_lock:
-        _pid_cache[str(profile_dir)] = pids
+        previous = _pid_cache.get(str(profile_dir))
+    pids = _profile_pids(profile_dir)
+    with _watchdog_lock:
+        if pids and (not _pid_cache.get(str(profile_dir)) or _pid_cache.get(str(profile_dir)) is previous):
+            _pid_cache[str(profile_dir)] = pids
+        context._hidden_pids = _pid_cache.get(str(profile_dir), pids)
+    pids = context._hidden_pids
     _minimize_chrome_window(pids)
-    context.on("page", lambda page: _minimize_chrome_window(context._hidden_pids))
+    context.on("page", lambda page: _hide_edge_context(context, profile_dir))
 
 
 def new_page_in(profile_name: str, *, standard_edge: bool = False):
@@ -789,7 +828,7 @@ def new_page_in(profile_name: str, *, standard_edge: bool = False):
     _sync_route()
     st = _state()
     if st.pw is None:
-        st.pw = sync_playwright().start()
+        st.pw = _start_background_playwright()
     extra = getattr(st, "extra", None)
     if extra is None:
         extra = st.extra = {}
@@ -818,14 +857,14 @@ def new_page_in(profile_name: str, *, standard_edge: bool = False):
     if standard_edge:
         # 使用浏览器默认页面行为。只设置语言、后台窗口位置和项目显式配置的代理。
         kw = dict(channel="msedge", headless=False, viewport=VIEWPORT, locale="en-US", timeout=20000,
-                  args=["--window-position=-32000,-32000",
+                  args=[_BACKGROUND_WINDOW_ARGUMENT,
                         "--disable-background-timer-throttling",
                         "--disable-backgrounding-occluded-windows",
                         "--disable-renderer-backgrounding",
                         "--disable-features=CalculateNativeWinOcclusion"])
         proxy_runtime.configure_browser(kw)
         ctx = _launch_watching_new_windows(
-            lambda: st.pw.chromium.launch_persistent_context(str(d), **kw))
+            lambda: st.pw.chromium.launch_persistent_context(str(d), **kw), d)
         with _watchdog_lock:
             _active_edge.add(str(d))
         st.edge_dirs = getattr(st, "edge_dirs", set()) | {str(d)}
@@ -837,7 +876,7 @@ def new_page_in(profile_name: str, *, standard_edge: bool = False):
     last = None
     for attempt in range(2):
         if st.pw is None:
-            st.pw = sync_playwright().start()
+            st.pw = _start_background_playwright()
         try:
             try:
                 ctx = _launch_hidden(d, channel="chrome", **_launch_kw(background=True))
@@ -873,7 +912,7 @@ def _ensure_context():
         _reset()
     profile_dir = _profile_dir()
     if st.pw is None:
-        st.pw = sync_playwright().start()
+        st.pw = _start_background_playwright()
     launch_kw = _launch_kw(background=True)
     try:
         try:
@@ -882,7 +921,7 @@ def _ensure_context():
         except Exception:
             # 未装 Chrome 时退回 Playwright 自带 Chromium
             _stop_pw()
-            st.pw = sync_playwright().start()
+            st.pw = _start_background_playwright()
             st.context = _launch_hidden(profile_dir, **launch_kw)
         _minimize_context(st.context, profile_dir)
     except Exception:
@@ -906,6 +945,7 @@ def force_kill_all():
     pattern = "|".join(_profile_pattern(d) for d in dirs).replace("'", "''")
     ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" | "
           "Where-Object { $_.CommandLine -match '--remote-debugging-pipe' -and "
+          f"$_.CommandLine -match '{_BACKGROUND_WINDOW_PATTERN}' -and "
           f"$_.CommandLine -match '{pattern}' }} | "
           "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
     try:

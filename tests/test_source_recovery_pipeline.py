@@ -254,6 +254,7 @@ class SourceRecoveryPipelineTests(unittest.TestCase):
         runner = self.runner("crexi,cbre", 2)
         runner._source_recovery = SourceRecovery(delays=(600,))
         deferred = threading.Event()
+        release_read = threading.Event()
         checked = []
         original_has_record = store.has_record_for_address
         original_defer = SourceQueue.defer
@@ -267,11 +268,13 @@ class SourceRecoveryPipelineTests(unittest.TestCase):
         def check(address, *args, **kwargs):
             if threading.current_thread().name == "producer" and address.startswith("502 "):
                 checked.append(deferred.wait(2))
+                release_read.set()
                 raise RuntimeError("offline producer failure")
             return original_has_record(address, *args, **kwargs)
 
         with patch.object(pipeline.crexi, "search_candidates", return_value=_page("crexi", 501, 502)), \
-                patch.object(pipeline.cbre, "search_candidates", return_value=_denied()), \
+                patch.object(pipeline.cbre, "search_candidates",
+                             side_effect=lambda *a, **kw: (release_read.wait(4), _denied())[1]), \
                 patch.object(pipeline.crexi, "fetch_broker_info", return_value={"gone": True}) as detail, \
                 patch.object(store, "has_record_for_address", side_effect=check), \
                 patch.object(SourceQueue, "defer", defer):

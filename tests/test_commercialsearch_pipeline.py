@@ -37,12 +37,14 @@ class CommercialSearchPipelineTests(unittest.TestCase):
         self.enterContext(patch.object(cafe, "browser", pipeline.browser))
         self.enterContext(patch.object(search, "browser", pipeline.browser, create=True))
         self.enterContext(patch.object(cafe, "_wait_challenge"))
+        pipeline.browser.stop_requested.return_value = False
         pipeline.browser.new_page_in.side_effect = lambda *args, **kwargs: Mock()
         pipeline.browser.goto_retry.side_effect = self.goto
         pipeline.browser.shot.return_value = ""
         self.screens = [[_A]]
         self.blank_first_card = False
         self.card_price = ""
+        self.missing_cards = set()
         self.detail_addresses = _ADDRESSES.copy()
         self.mode = "next"
         self.silent_fallback = False
@@ -65,7 +67,8 @@ class CommercialSearchPipelineTests(unittest.TestCase):
                 if self.blank_first_card:
                     self.blank_first_card = False
                     return [{"url": _A, "text": "Office\nFor Lease\n800 SF"}]
-                return [{"url": link, "text": f"{_ADDRESSES[link]}\nOffice\nFor Lease\n{self.card_price}\n800 SF"}
+                return [{"url": link, "text": ("Office Space" if link in self.missing_cards or (index, link) in self.missing_cards else
+                        f"{_ADDRESSES[link]}\nOffice\nFor Lease\n{self.card_price}\n800 SF")}
                         for link in self.screens[index]]
             if script == cafe._PAGES_JS:
                 return {"current": 1 if self.silent_fallback or self.mode == "more" else index + 1,
@@ -98,6 +101,7 @@ class CommercialSearchPipelineTests(unittest.TestCase):
         runner.run()
         logs = "\n".join(event.get("message", "") for event in runner.history)
         self.assertNotIn("Traceback", logs)
+        self.last_runner = runner
         self.assertEqual(runner.approved, store.count_known(), logs)
         for record_id, original in previous.items():
             self.assertEqual(store.get_record(record_id), original)
@@ -118,6 +122,37 @@ class CommercialSearchPipelineTests(unittest.TestCase):
         self.assertIn("1250", row["price"].replace(",", ""))
         self.assertEqual((row["agent"], row["phone"], row["email"]),
                          ("Avery Reed", "205-555-0189", "avery@example.org"))
+
+    def test_missing_address_skips_one_listing_and_continues_next_page(self):
+        self.screens = [[_A, _B], [_C]]
+        self.missing_cards = {_B}
+        rows = self.run_city()
+        self.assertEqual(set(rows), {_A, _C})
+        self.assertCountEqual(self.details, [_A, _C])
+        key = store.page_key("Birmingham", "AL", 500, 2000, source="commercialsearch")
+        self.assertEqual(store.page_seen_set(key), {2})
+        self.assert_pagination_in_same_tab(2)
+
+    def test_all_missing_page_does_not_prevent_next_page(self):
+        self.screens = [[_A, _B], [_C]]
+        self.missing_cards = {_A, _B}
+        rows = self.run_city()
+        self.assertEqual(set(rows), {_C})
+        self.assertEqual(self.details, [_C])
+        key = store.page_key("Birmingham", "AL", 500, 2000, source="commercialsearch")
+        self.assertEqual(store.page_seen_set(key), {2})
+        self.assert_pagination_in_same_tab(2)
+        status = self.last_runner.source_progress.snapshot()["rows"]["commercialsearch"]
+        self.assertEqual(status["listing"], "未完成")
+        self.assertIn("待补查", status["issue"])
+
+    def test_missing_address_filled_on_later_page_is_collected(self):
+        self.screens = [[_A, _B], [_A, _B]]
+        self.missing_cards = {(0, _B)}
+        rows = self.run_city()
+        self.assertEqual(set(rows), {_A, _B})
+        self.assertCountEqual(self.details, [_A, _B])
+        self.assert_pagination_in_same_tab(2)
 
     def test_all_historical_first_page_still_reaches_new_second_page(self):
         store.insert_record({"source": "commercialsearch", "address": _ADDRESSES[_A],

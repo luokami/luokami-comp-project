@@ -41,6 +41,35 @@ class CampusAddressTests(unittest.TestCase):
 
 
 class CommercialSearchAccuracyTests(unittest.TestCase):
+    def test_duplicate_link_variants_do_not_invalidate_a_complete_page(self):
+        pg = Mock()
+        pg.evaluate.return_value = [CARD, {**CARD, "url": URL.rstrip("/") + "#map"}]
+        self.assertEqual(list(search._read_cards(pg, set()).values()), [CARD])
+        pg.wait_for_timeout.assert_called_once_with(900)
+
+    def test_conflicting_cards_keep_page_pending(self):
+        for bad, reason in (({"url": URL.rstrip("/"), "text": OTHER}, "地址冲突"),):
+            with self.subTest(reason=reason):
+                pg = Mock(url=LIST)
+                pg.evaluate.side_effect = lambda script: [CARD, bad] if script == cafe._CARDS_JS else "Office"
+                with patch.object(search.browser, "new_page_in", return_value=pg), \
+                        patch.object(search.browser, "goto_retry", return_value=None) as navigate, \
+                        patch.object(cafe, "_wait_challenge"), patch.object(search.browser, "shot", return_value=""), \
+                        patch.object(search.browser, "safe_close"):
+                    result = search.search_candidates("Birmingham", "AL", 0, 2000)
+                self.assertEqual(result["status"], "fail")
+                self.assertFalse(result.get("not_found") or result.get("blocked") or result["candidates"])
+                self.assertIn(reason, result["message"])
+                self.assertNotIn(URL, result["message"])
+                navigate.assert_called_once()
+
+    def test_partial_frame_cannot_confirm_a_complete_frame(self):
+        pg = Mock()
+        partial = [CARD, {"url": URL + "second", "text": ""}]
+        pg.evaluate.side_effect = [partial, [CARD], [CARD]]
+        self.assertEqual(list(search._read_cards(pg, set()).values()), [CARD])
+        self.assertEqual(pg.evaluate.call_count, 3)
+
     def test_waits_for_address_and_delayed_cards(self):
         pg = Mock()
         full = [CARD, {"url": URL.replace("123-example", "200-main"), "text": OTHER}]
@@ -51,7 +80,9 @@ class CommercialSearchAccuracyTests(unittest.TestCase):
     def test_unloaded_cards_are_not_seen_and_tracking_is_not_fresh(self):
         pg = Mock()
         pg.evaluate.return_value = [{"url": URL, "text": "Loading..."}]
-        self.assertFalse(search._read_cards(pg, set()))
+        diagnostics = {}
+        self.assertTrue(search._read_cards(pg, set(), diagnostics))
+        self.assertEqual(diagnostics["skipped"], [store.canonical_listing_url(URL)])
         pg.evaluate.return_value = [{**CARD, "url": URL + "?utm_source=map#results"}]
         keys = search._read_cards(pg, {store.canonical_listing_url(URL)})
         self.assertEqual(list(keys), [store.canonical_listing_url(URL)])

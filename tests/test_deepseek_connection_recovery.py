@@ -1,6 +1,6 @@
 """离线模拟 DeepSeek 建连、限流及不确定的传输故障。"""
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import patch
 
 import tests  # 隔离本地配置和业务库
 import httpx
@@ -17,7 +17,7 @@ def response(code=200, **headers):
 
 class DeepSeekRecoveryTests(unittest.TestCase):
     def setUp(self):
-        self.client = self.enterContext(patch.object(ai.httpx, "Client"))
+        self.client = self.enterContext(patch.object(ai.provider_http, "connection"))
         self.post = self.client.return_value.__enter__.return_value.post
         self.sleep = self.enterContext(patch.object(ai.time, "sleep"))
         self.ready = self.enterContext(patch.object(ai.proxy_runtime, "wait_ready", return_value=True))
@@ -32,10 +32,9 @@ class DeepSeekRecoveryTests(unittest.TestCase):
         self.version.side_effect = [4, 5, 6]
         self.url.side_effect = ["http://localhost:8010", "http://localhost:8011", ""]
         self.assertEqual(ai._chat_content([], 100), "ok")
-        self.assertEqual(self.recover.call_args_list, [call(first, 4), call(second, 5)])
+        self.recover.assert_not_called()
         self.assertEqual(self.post.call_args_list, [self.post.call_args] * 3)
-        self.assertEqual([c.kwargs["proxy"] for c in self.client.call_args_list],
-                         ["http://localhost:8010", "http://localhost:8011", None])
+        self.assertEqual(self.client.call_count, 3)
         self.assertEqual(sum(c.args[0] for c in self.sleep.call_args_list), 1.5)
 
     def test_persistent_handshake_failures_are_bounded_and_redacted(self):
@@ -44,7 +43,7 @@ class DeepSeekRecoveryTests(unittest.TestCase):
             ai._chat_content([], 100)
         self.assertNotIn("sample-secret", str(caught.exception))
         self.assertEqual(self.post.call_count, 3)
-        self.assertEqual(self.recover.call_count, 2)
+        self.recover.assert_not_called()
 
     def test_no_replay_after_uncertain_transfer_even_after_recovery(self):
         for error in (httpx.ReadTimeout, httpx.ReadError, httpx.WriteTimeout,
@@ -77,7 +76,7 @@ class DeepSeekRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ai.VisionError, "HTTP 429"):
             ai._chat_content([], 100)
         self.assertEqual(self.post.call_count, 3)
-        self.recover.assert_called_once()
+        self.recover.assert_not_called()
         self.assertEqual(sum(c.args[0] for c in self.sleep.call_args_list), 8)
 
     def test_cancel_during_backoff_stops_before_new_post(self):

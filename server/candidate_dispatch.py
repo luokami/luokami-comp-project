@@ -26,7 +26,7 @@ def serial_batches(sources, stream, sessions, cancelled, activity, failure,
     try:
         while live and not cancelled():
             results = {}
-            waiting = list(live)
+            waiting = _eligible(list(live), cooling, cancelled, clock, pause, recovery)
             gate = Round(len(waiting))
             while waiting and not cancelled():
                 group = {}
@@ -43,6 +43,11 @@ def serial_batches(sources, stream, sessions, cancelled, activity, failure,
                         activity(key, False)
                     if isinstance(result, Cooling):
                         cooling[key] = result.resume_at
+                        if gate.holds(result, clock):
+                            continue
+                        results[key] = result
+                        waiting.remove(key)
+                        gate.finished(None)
                         continue
                     cooling.pop(key, None)
                     results[key] = group[key] = result
@@ -63,6 +68,17 @@ class Round:
         self.ready = Event()
         self._remaining = count
         self._lock = Lock()
+        self._cooling_until = {}
+        self._cooling_decisions = {}
+
+    def holds(self, cooling, clock):
+        # 短暂退避允许同套间资料汇合；反复锁忙共用一次宽限，不能无限续等。
+        with self._lock:
+            if cooling not in self._cooling_decisions:
+                now = clock()
+                deadline = self._cooling_until.setdefault(cooling.source, now + 1)
+                self._cooling_decisions[cooling] = cooling.resume_at <= deadline and now < deadline
+            return self._cooling_decisions[cooling]
 
     def finished(self, future):
         with self._lock:
@@ -103,19 +119,22 @@ def parallel_batches(sources, limit, stream, cancelled, activity, failure, close
         live = list(sources)
         cooling = {}
         while live and not cancelled():
+            waiting = _eligible(live, cooling, cancelled, clock, pause, recovery)
+            if not waiting:
+                return
             start_round()
-            gate = Round(len(live))
+            gate = Round(len(waiting))
             results = {}
-            waiting = list(live)
+            round_sources = set(waiting)
             emitted = set()
 
             def finished(future, gate=gate):
-                try:
-                    cooling_result = isinstance(future.result(), Cooling)
-                except BaseException:
-                    cooling_result = False
-                if not cooling_result:
-                    gate.finished(future)
+                # 冷却来源移到后续轮次，不能扣住本轮已经读取的其他来源。
+                if not future.cancelled() and future.exception() is None:
+                    result = future.result()
+                    if isinstance(result, Cooling) and gate.holds(result, clock):
+                        return
+                gate.finished(future)
 
             while waiting and not cancelled():
                 eligible = _eligible(waiting, cooling, cancelled, clock, pause, recovery)
@@ -137,13 +156,15 @@ def parallel_batches(sources, limit, stream, cancelled, activity, failure, close
                         results[key] = None
                     if isinstance(results[key], Cooling):
                         cooling[key] = results[key].resume_at
+                        if not gate.holds(results[key], clock):
+                            waiting.remove(key)
                     else:
                         cooling.pop(key, None)
                         waiting.remove(key)
                     partner = partners.get(key)
-                    if partner in live and partner not in results:
+                    if partner in round_sources and partner not in results:
                         continue
-                    group = {s: results[s] for s in live if s in (key, partner) and s not in emitted
+                    group = {s: results[s] for s in live if s in results and s in (key, partner) and s not in emitted
                              and not isinstance(results[s], Cooling)}
                     if group:
                         emitted.update(group)

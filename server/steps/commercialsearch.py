@@ -59,21 +59,54 @@ def _detail_url(url: str) -> bool:
     return _on_site(url) and urlsplit(url).path.startswith("/commercial-property/")
 
 
-def _read_cards(pg, previous: set) -> dict:
-    """等待异步换页，卡片次序、追踪参数和末尾斜杠变化不算新挂牌。"""
-    cards, prior = {}, None
-    for attempt in range(8):
-        try:
-            raw = [c for c in pg.evaluate(_cc._CARDS_JS) or [] if _detail_url(c.get("url"))]
-            cards = {store.canonical_listing_url(c["url"]): c for c in raw if _cc._address(c.get("text") or "")}
-        except Exception:
-            cards, prior = {}, None  # 切换 document 时重试
-            pg.wait_for_timeout(500)
+def _card_snapshot(raw):
+    """按挂牌链接核对完整性。重复展示可以合并，同一链接指向不同地址时不能选其一。"""
+    keys, cards = set(), {}
+    for card in raw:
+        if not _detail_url(card.get("url")):
             continue
-        if cards == prior and len(cards) == len(raw) and (cards.keys() - previous or attempt == 7):
+        key = store.canonical_listing_url(card["url"])
+        keys.add(key)
+        address = _cc._address(card.get("text") or "")
+        if not address:
+            cards.setdefault(key, card)
+            continue
+        if key in cards:
+            old_address = _cc._address(cards[key].get("text") or "")
+            if old_address and old_address != address:
+                return {}, "同一挂牌链接的地址冲突"
+            if old_address:
+                continue
+        cards[key] = card
+    if not keys:
+        return {}, "未识别到本站挂牌链接"
+    return cards, ""
+
+
+def _read_cards(pg, previous: set, diagnostics=None) -> dict:
+    """等待异步换页，卡片次序、追踪参数和末尾斜杠变化不算新挂牌。"""
+    prior = None
+    for attempt in range(8):
+        if attempt:
+            pg.wait_for_timeout(900)
+        try:
+            raw = pg.evaluate(_cc._CARDS_JS)
+        except Exception:
+            raw = None
+        if not isinstance(raw, list):
+            cards, reason = {}, "页面脚本读取失败"
+        else:
+            cards, reason = _card_snapshot(raw)
+        if diagnostics is not None and raw != []:
+            diagnostics["empty"] = False
+        missing = [key for key, card in cards.items() if not _cc._address(card.get("text") or "")]
+        if cards and cards == prior and (not missing or attempt == 7) and (cards.keys() - previous or attempt == 7):
+            if diagnostics is not None:
+                diagnostics["skipped"] = missing
             return cards
+        if diagnostics is not None:
+            diagnostics["reason"] = reason or "挂牌内容尚未连续两次稳定"
         prior = cards
-        pg.wait_for_timeout(550)
     return {}
 
 
@@ -103,18 +136,21 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
             yield error
             return
         pg.on("response", on_response)
-        seen, addresses = set(), set()
+        seen, identified, addresses = set(), set(), set()
         mode, number = "", 1
         while True:
             if denied:
                 yield denied
                 return
             _cc._wait_challenge(pg)
-            cards = _read_cards(pg, seen)
+            # 仅连续读到空列表且正文明确无结果，才能把该页记为末页。
+            diagnostics = {"empty": True}
+            cards = _read_cards(pg, seen, diagnostics)
             body = (pg.evaluate("() => document.body.innerText") or "").lower()
             # 异步列表仍在加载时只重读当前标签，不二次点击“下一页”。
-            if not cards and not _cc._blocked(body) and not _cc._NO_RESULTS.search(body.strip()):
-                cards = _read_cards(pg, seen)
+            empty = diagnostics["empty"] and _cc._NO_RESULTS.search(body.strip())
+            if not denied and not cards and not _cc._blocked(body) and not empty:
+                cards = _read_cards(pg, seen, diagnostics)
                 body = (pg.evaluate("() => document.body.innerText") or "").lower()
             shot = browser.shot(pg, f"{tag}_commercialsearch", pending_fonts=True)
             if denied:
@@ -128,9 +164,14 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
             if _cc._blocked(body):
                 yield {**_stop("页面被拦截", shot, blocked=True), **listing_access.verification_fields(body)}
                 return
+            if cards and _cc._NO_RESULTS.search(body.strip()):
+                yield _stop(f"第 {number} 页同时出现挂牌和无结果提示，未确认完整", shot)
+                return
             if not cards:
-                yield {**_cc._empty_search_page("CommercialSearch", number, body, shot),
-                       "retryable": False}
+                result = _cc._empty_search_page("CommercialSearch", number, body if diagnostics["empty"] else "", shot)
+                if not result["not_found"] and diagnostics.get("reason"):
+                    result["message"] = f"CommercialSearch 第 {number} 页{diagnostics['reason']}，未确认完整"
+                yield {**result, "retryable": False}
                 return
             meta = pg.evaluate(_cc._PAGES_JS) or {}
             current = int(meta.get("current") or 0)
@@ -141,11 +182,13 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
             if marker is False:
                 yield _stop(f"请求第 {number} 页实际显示第 {current} 页，停止翻页", shot)
                 return
-            fresh = cards.keys() - seen
+            readable = {key for key, card in cards.items() if _cc._address(card.get("text") or "")}
+            fresh = (cards.keys() - seen) | (readable - identified)
             if not fresh and not (marker and linked > number):
                 yield _stop(f"第 {number} 页没有新挂牌，停止重复读取", shot)
                 return
             seen.update(cards)
+            identified.update(readable)
             candidates = []
             outside = 0
             for key, card in cards.items():
@@ -166,11 +209,16 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
                                    "agent": "", "phone": "", "email": "", "spaces": []})
                 if limit and len(candidates) >= limit:
                     break
+            skipped = diagnostics.get("skipped", [])
             msg = (f"CommercialSearch 第 {number} 页读取 {len(cards)} 条，"
                    f"新增 {len(candidates)} 个本市候选，排除 {outside} 个异地挂牌")
+            if skipped:
+                msg += f"，跳过 {len(skipped)} 条缺少可核实地址的挂牌，继续后续页"
             yield {"status": "pass" if candidates else "warn", "message": msg,
                    "candidates": candidates, "screenshot": shot, "total_pages": estimate,
-                   "page_ids": list(cards), "page_ok": marker, "filtered": not candidates}
+                   "page_ids": [("unresolved:" + key) if key in skipped else key for key in cards],
+                   "page_ok": marker, "filtered": not candidates,
+                   "skipped_count": len(skipped), "skipped_listing_ids": skipped}
             mode = pg.evaluate(_NEXT_JS, number + 1)
             if mode == "end":
                 return

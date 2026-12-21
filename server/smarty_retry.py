@@ -6,7 +6,7 @@ import time
 
 import httpx
 
-from . import config, proxy_runtime, store
+from . import config, provider_http, proxy_runtime, store
 
 
 # 每次核验的策略与当前工人隔离，旧版标准化工具不受影响。
@@ -72,13 +72,16 @@ class _Policy:
             self.retry_after = 0
             try:
                 result = request()
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                self.kind = "network"
-                if self.attempts >= _MAX_ATTEMPTS:
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
+                safe = provider_http.retryable_connect(exc)
+                self.kind = "network" if safe else "service"
+                if self.attempts >= _MAX_ATTEMPTS or not safe:
                     raise
                 self._pause(2 ** self.attempts)
                 self.check_stop()
-                proxy_runtime.recover(exc, version)
+                # 目标专属暖连接失败不重置全局代理，避免所有工人陪等。
+                if not isinstance(exc, provider_http.TargetConnectError):
+                    proxy_runtime.recover(exc, version)
             except httpx.HTTPStatusError as exc:
                 code = exc.response.status_code
                 self.kind = {401: "auth", 402: "quota", 403: "auth", 429: "rate_limit"}.get(code, "service")
