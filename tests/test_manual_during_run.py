@@ -14,7 +14,6 @@ class ManualReviewTests(unittest.TestCase):
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(config, "DB_PATH", Path(temp) / "app.db"))
         self.enterContext(patch.object(run, "task_running", return_value=True))
-        self.enterContext(patch.object(run, "recheck_status", return_value={"running": False}))
         store.init_db()
         self.addr = "123 Main St, Birmingham, AL 35203"
         self.rid = store.insert_record(dict(address=self.addr, source="crexi", listing_url="https://example.org/1"))

@@ -69,7 +69,6 @@ class BatchRetryTests(unittest.TestCase):
         first, legacy = self.preview(self.create()["id"], self.create(202, budget=None)["id"])
         items = [dict(item, price_min=1.5, price_max=2200.75) for item in (first, legacy)]
         for busy in (patch.object(run, "task_running", return_value=True),
-                     patch.object(run, "recheck_status", return_value={"running": True}),
                      patch.object(run.address_evidence, "running", return_value=True),
                      run._email_record_lock):
             with busy:

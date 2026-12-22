@@ -21,12 +21,14 @@ class AmbiguousUseFlowTests(unittest.TestCase):
         self.assertEqual(row["conclusion"], "通过")
         pipeline.smarty.verify_address.assert_called()
         pipeline.streetview.check_street_view.assert_called()
+        self.assertIs(pipeline.streetview.check_street_view.call_args.kwargs["office_verified"], True)
 
     def test_streetview_can_confirm_use_after_uncertain_photos(self):
         pipeline.deepseek_client.check_office_photos.return_value = {"conclusion":"uncertain"}
         pipeline.streetview.check_street_view.return_value = {
             "status":"pass", "message":"基本对应", "detail":{"listing_use":"office"}}
         self.assertEqual(self.listing("Flex")["conclusion"], "通过")
+        self.assertIs(pipeline.streetview.check_street_view.call_args.kwargs["office_verified"], False)
 
     def test_insufficient_evidence_is_reviewed_after_streetview(self):
         pipeline.deepseek_client.check_office_photos.return_value = {"conclusion":"uncertain"}

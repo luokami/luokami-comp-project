@@ -346,6 +346,7 @@
     <button class="tab" data-page="records">核查记录 <span class="badge" id="recBadge">0</span></button>
     <button class="tab" data-page="known">收录地址表</button>
     <button class="tab" data-page="address">地址取证</button>
+    <a class="tab" href="/email-pool" style="text-decoration:none">邮箱中间池</a>
   </div>
 
   <!-- 新建任务 -->
@@ -465,6 +466,7 @@
             </table>
           </div>
           <p class="source-caption">列表和详情页显示当前城市的读取情况。数量按整轮累计，候选按来源去重前统计，通过率按已开始核查的条数计算。</p>
+          <p class="source-caption" id="collectionHealth" hidden></p>
         </div>
       </section>
 
@@ -478,7 +480,7 @@
       <div class="log" id="log"></div>
       <section class="panel" id="taskEvidence" hidden>
         <div class="evidence-head">
-          <h3 id="evidenceTitle">本次任务 · 房源原图</h3>
+          <h3 id="evidenceTitle">本次任务 · 房源图</h3>
           <span id="evidenceCounts" aria-live="polite"></span>
           <button type="button" class="btn sm gray" id="photoToggle" aria-expanded="true" aria-controls="photoBody">收起原图</button>
         </div>
@@ -684,7 +686,7 @@
       <div id="reviewSummary" class="steps" style="margin-bottom:12px"></div>
       <div id="viewControls" hidden style="margin-bottom:12px">
         <button class="btn sm" id="saveViews">保存选图</button>
-        <span class="steps">勾选要导出的街景，重复图自动保留较清晰的一张。仅保存选图不会改变核查结论。</span>
+        <span class="steps">清晰建筑视角自动纳入导出，未确认同楼的图片仍保留标记。仅需在调整导出范围时保存选图；你的排除选择会保留。</span>
       </div>
       <div id="reviewShots" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px"></div>
     </div>
@@ -1031,7 +1033,7 @@ function resetEvidence(taskId, previous = false) {
   setPhotosOpen(!previous);
   gallery = {taskId, records: new Map(), screenshots: new Set(), withPhotos: 0, photos: 0};
   $("#taskEvidence").hidden = false;
-  $("#evidenceTitle").textContent = (previous ? "上次任务" : "本次任务") + " · 房源原图";
+  $("#evidenceTitle").textContent = (previous ? "上次任务" : "本次任务") + " · 房源图";
   $("#evidenceRecords").replaceChildren();
   $("#noPhotoRecords").replaceChildren();
   $("#noPhotoGroup").open = false;
@@ -1045,7 +1047,7 @@ function resetEvidence(taskId, previous = false) {
 function updateEvidenceCounts() {
   const {records, withPhotos, photos} = gallery;
   $("#evidenceCounts").textContent = "核查记录 " + records.size + " 条 · 有图 " + withPhotos
-    + " 条 · 原图 " + photos + " 张";
+    + " 条 · 房源图 " + photos + " 张";
   $("#noPhotoCount").textContent = records.size - withPhotos;
   $("#noPhotoGroup").hidden = records.size === withPhotos;
 }
@@ -1096,7 +1098,8 @@ function updateEvidenceRecord(row) {
   for (const path of paths) {
     if (images.has(path) || failed.has(path)) continue;
     const img = new Image();
-    img.alt = "房源原图";
+    img.alt = /_photo_rendered\d+\./.test(path) ? "网页图片截图" : "房源原图";
+    img.title = img.alt;
     img.loading = "lazy";
     img.decoding = "async";
     img.onerror = () => {
@@ -1122,7 +1125,9 @@ function showPhotoCount(card) {
   const list = images.size ? $("#evidenceRecords") : $("#noPhotoRecords");
   if (el.parentNode !== list) list.appendChild(el);
   const meta = el.querySelector(".evidence-meta");
-  meta.textContent = ["#" + row.id, row.source, conclusionLabel(row.conclusion), images.size && images.size + " 张原图"].filter(Boolean).join(" · ");
+  const rendered = [...images.keys()].filter(path => /_photo_rendered\d+\./.test(path)).length;
+  meta.textContent = ["#" + row.id, row.source, conclusionLabel(row.conclusion), images.size && images.size + " 张房源图",
+    rendered && rendered + " 张网页图片截图"].filter(Boolean).join(" · ");
   const note = el.querySelector(".evidence-empty");
   note.hidden = images.size > 0;
   if (!images.size) note.textContent = card.failed.size && row.photos?.length
@@ -1360,8 +1365,21 @@ async function refreshRunStatus() {
   }
 }
 
+function renderCollectionHealth(health) {
+  const element = $("#collectionHealth"), totals = health?.totals;
+  element.hidden = !totals;
+  if (!totals) return;
+  const rate = health.approval_rate == null ? "—" : (100 * health.approval_rate).toFixed(1) + "%";
+  element.textContent = `已完成 ${totals.final_records || 0} 条 · 通过 ${totals.approved || 0} 条（${rate}）`
+    + ` · 通过且图片≥3张 ${totals.approved_with_three_images || 0} 条`
+    + ` · 图片HTTP请求 ${totals.photo_http_attempts || 0} 次，请求或校验失败 ${totals.photo_attempt_failures || 0} 次`
+    + ` · 有效房源图 ${totals.photo_valid_count || 0} 张 · 读取缓存命中 ${totals.cache_hits || 0} 次`
+    + ` · 近期告警 ${health.alerts?.length || 0} 条（详见日志）`;
+}
+
 function showTaskStatus(st) {
   renderSources(st.source_status);
+  renderCollectionHealth(st.collection_health);
   if (st.started_at) startedAt = st.started_at;
   if (st.retry_batch != null) stat.retryBatch = st.retry_batch;
   stat.approved = st.approved || 0; stat.target = st.target || stat.target;
@@ -1519,7 +1537,7 @@ function listen(taskId) {
       appendLog("—— 任务结束 ——", "pass");
       $("#photoToggle").hidden = false;
       setPhotosOpen(false);
-      $("#evidenceTitle").textContent = "上次任务 · 房源原图";
+      $("#evidenceTitle").textContent = "上次任务 · 房源图";
     }
   }
   es.addEventListener("done", m => finish(false, m));
@@ -1534,6 +1552,7 @@ async function restoreRunningTask() {
     if (running || es) return;
     if (!st.task_running || !st.task_id) {
       if (st.last_sources) renderSources(st.last_sources, true);
+      renderCollectionHealth(st.last_collection_health);
       await restoreLastEvidence();
       return;
     }
@@ -1936,6 +1955,12 @@ function renderMailPath(row, count) {
   } else {
     const trace = row.quality?.email_trace;
     const steps = Array.isArray(trace?.steps) ? trace.steps.filter(s => s && typeof s === "object") : [];
+    const candidates = Array.isArray(trace?.candidates) ? trace.candidates : [];
+    const candidateHtml = candidates.length ? '<div class="mail-summary"><b>待核验候选 · ' + candidates.length +
+      '</b><p>以下邮箱证据仍不足，未写入正式邮箱，也不会进入知识库中间池。</p><ul>' + candidates.map(c =>
+        '<li><b>' + esc(c.email || '') + '</b> · ' + esc(c.reason || '身份或官网归属待核对') +
+        (/^https:\/\//i.test(c.url || '') ? ' · <a target="_blank" rel="noopener noreferrer" href="' +
+          esc(c.url) + '">查看来源</a>' : '') + '</li>').join('') + '</ul></div>' : '';
     const evidence = row.quality?.contacts?.email || {};
     const source = evidence.source || (trace?.status === "hit" && trace.steps?.some(s => s.name === "Serper" && s.status === "hit") ? "Serper" : "");
     const proof = (Number.isFinite(evidence.score) && evidence.score > 0 ? " · 匹配分 " + evidence.score : "") +
@@ -1949,7 +1974,7 @@ function renderMailPath(row, count) {
       (mailMissing(row.email) ? '—' : esc(row.email) + '<p>邮箱来源　' + esc(source || "未记录") + proof + '</p>') +
       (row.conclusion === "通过" && row.direct_links?.email && row.direct_links?.phone ?
         '<p>三项齐全 · 未验证接通或送达</p>' : '') + '</div>';
-    detail.innerHTML = summary + (trace ?
+    detail.innerHTML = summary + candidateHtml + (trace ?
       '<div class="mail-stage"><strong>最近一次补全结果</strong>' + mailTag(trace.status, true) + '</div>' +
       (meta ? '<p>' + esc(meta) + '</p>' : '') +
       (steps.length ? '<ol>' + steps.filter((s,i) => !(s.name === "Serper" && i && steps[i-1].name?.startsWith("Serper · ") && steps[i-1].status === s.status)).map(s => '<li><div class="mail-stage"><strong>' + esc(s.name || "未知步骤") +
@@ -2196,7 +2221,7 @@ async function loadRecords(reset = true, signal = undefined) {
     const low = p => String(p).toLowerCase();
     const pick = pred => allShots.find(p => pred(low(p)));
     const shots = [pick(p => p.includes("smarty")),                    // 双绿验证卡
-                   pick(p => /_photo(?:_capture)?\d+\./.test(p)),
+                   pick(p => /_photo(?:_capture|_rendered)?\d+\./.test(p)),
                    ...allShots.filter(p => r.street_views?.[shotName(p)]),
                    pick(p => p.includes("opencorp"))]                  // 查重截图
                   .filter(Boolean)
@@ -2335,6 +2360,7 @@ function panoramaLink(path) {
 }
 function reviewLabel(path) {
   const p = String(path).toLowerCase();
+  if (/_photo_rendered\d+\./.test(p)) return "房源图片 · 网页图片截图";
   if (p.includes("_photo_sv_ok_")) return "Google 街景 · 自动入选";
   if (p.includes("_maps_review_")) return "Google 街景 · 候选视角";
   if (p.includes("_photo_sv")) return "Google 街景 · 旧版未复筛";

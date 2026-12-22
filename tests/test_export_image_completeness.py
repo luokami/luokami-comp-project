@@ -32,7 +32,7 @@ class ImageCompletenessTests(unittest.TestCase):
         self.addCleanup(wb.close)
         return wb
 
-    def test_passed_row_without_selected_view_keeps_originals_on_separate_sheet(self):
+    def test_unselected_street_views_are_not_exported_on_any_sheet(self):
         smarty = self.image("r46_smarty_100.png", 10)
         oc = self.image("r46_opencorp_200.png", 20)
         views = [self.image(f"r46_maps_review_34_-118_{n}_abc_300.png", n) for n in (30, 40, 50)]
@@ -40,7 +40,8 @@ class ImageCompletenessTests(unittest.TestCase):
             self.image("r45_maps_review_34_-118_60_def_400.png", 60)])
         record = dict(id=46, conclusion="通过", address="B", screenshots=[smarty, *views, oc, views[0]])
         wb = self.export([first, record])
-        main, review, shortage = wb.worksheets
+        main, shortage = wb.worksheets
+        self.assertNotIn("待复核街景", wb.sheetnames)
         self.assertEqual(shortage.title, "图片不足")
         self.assertEqual(list(shortage.iter_rows(min_row=2, max_col=5, values_only=True)),
                          [(2, 46, "B", 0, 3)])
@@ -48,16 +49,11 @@ class ImageCompletenessTests(unittest.TestCase):
         self.assertIn("0/3，缺3张", main["N3"].value)
         self.assertEqual(main.max_row, 3)
         self.assertEqual([(p.anchor._from.row, p.anchor._from.col) for p in main._images], [(2, 8), (2, 10)])
-        self.assertIn("3 张待复核", main["J3"].value)
+        self.assertEqual(main["J3"].value, "无有效入选图")
         self.assertIn("主表 2 张", main["N3"].value)
-        self.assertEqual(main["N3"].hyperlink.location, "'待复核街景'!A2")
-        self.assertIsNone(main["N3"].hyperlink.target)
-        self.assertEqual(review.title, "待复核街景")
-        self.assertIn("不能作为通过依据", review["E1"].value)
-        self.assertEqual(list(review.iter_rows(min_row=2, max_col=4, values_only=True)),
-                         [(2, 46, "B", n) for n in (1, 2, 3)])
-        self.assertEqual(len(review._images), 3)
-        self.assertCountEqual(self.media, [Path(p).read_bytes() for p in [smarty, oc, *views]])
+        self.assertIsNone(main["N3"].hyperlink)
+        self.assertIn("未入选街景 3 张，未导出", main["N3"].value)
+        self.assertCountEqual(self.media, [Path(p).read_bytes() for p in [smarty, oc]])
         self.assertEqual(record["conclusion"], "通过")
 
     def test_no_rejected_foreign_or_error_image_in_either_sheet(self):
@@ -68,14 +64,13 @@ class ImageCompletenessTests(unittest.TestCase):
         choices = {Path(accepted).name: True, Path(rejected).name: False}
         row = dict(id=2, conclusion="通过", address="A", quality={"street_export": choices},
                    screenshots=[accepted, rejected, pending, error, foreign], step4="pass：查重通过（同址缓存）")
-        main, review, shortage = self.export([row]).worksheets
+        main, shortage = self.export([row]).worksheets
         self.assertEqual(shortage["E2"].value, 2)
         self.assertEqual(len(main._images), 1)
-        self.assertEqual(len(review._images), 1)
         self.assertIn("人工选定", main["J2"].comment.text)
-        for item in ("人工排除 1 张", "非本记录", "无效地图截图", "查重使用同址缓存"):
+        for item in ("已排除 1 张", "非本记录", "无效地图截图", "查重使用同址缓存"):
             self.assertIn(item, main["N2"].value)
-        self.assertCountEqual(self.media, [Path(p).read_bytes() for p in (accepted, pending)])
+        self.assertEqual(self.media, [Path(accepted).read_bytes()])
 
     def test_selected_street_angles_survive_while_pixel_copies_and_listing_thumbnails_merge(self):
         # 两个同机位视角的画面重叠，入口处的标识在第二张中有变化。
@@ -108,11 +103,10 @@ class ImageCompletenessTests(unittest.TestCase):
         bad.write_bytes(b"not a png")
         good = self.image("r2_smarty_123.png", 80)
         row = dict(id=2, conclusion="通过", screenshots=[good, str(bad), str(self.root / "r2_photo0.png")])
-        main, review, shortage = self.export([row]).worksheets
+        main, shortage = self.export([row]).worksheets
         self.assertEqual(shortage["E2"].value, 3)
         self.assertEqual(self.media, [Path(good).read_bytes()])
-        self.assertEqual(review["E2"].value, "截图加载失败")
-        for text in ("主表 1 张", "文件缺失 1 张", "图片加载失败 1 张"):
+        for text in ("主表 1 张", "文件缺失 1 张", "未入选街景 1 张"):
             self.assertIn(text, main["N2"].value)
         self.assertNotIn("另有", main["N2"].value)
 
@@ -123,11 +117,10 @@ class ImageCompletenessTests(unittest.TestCase):
             self.image(f"r9_maps_review_34_-118_{heading}_{pano}_{index}.png", color)
             for index, (heading, color) in enumerate(((297, 20), (279, 21), (279, 21), (315, 22)))]
         row = dict(id=9, conclusion="通过", screenshots=[a, b, chosen, duplicate, other])
-        main, review, _ = self.export([row]).worksheets
+        main, _ = self.export([row]).worksheets
         self.assertEqual(len(main._images), 1)
-        self.assertEqual(len(review._images), 2)
-        self.assertEqual(self.media, [Path(p).read_bytes() for p in (chosen, b, other)])
-        self.assertIn("另有 2 张街景未入选", main["N2"].value)
+        self.assertEqual(self.media, [Path(chosen).read_bytes()])
+        self.assertIn("未入选街景 2 张，未导出", main["N2"].value)
         self.assertIn("重复图已合并 2 张", main["N2"].value)
         row["screenshots"] = [a, chosen]
         main, _ = self.export([row]).worksheets
@@ -161,9 +154,9 @@ class ImageCompletenessTests(unittest.TestCase):
         self.assertEqual(wb["图片不足"].max_row, 2)
         with ZipFile(file) as book:
             self.assertCountEqual([book.read(p) for p in book.namelist() if p.startswith("xl/media/")],
-                                  [Path(p).read_bytes() for p in [*good, *other, legacy]])
+                                  [Path(p).read_bytes() for p in [*good, *other]])
 
-    def test_visible_unverified_angles_fill_only_three_without_changing_evidence(self):
+    def test_visible_unverified_angles_never_fill_photo_count_or_require_manual_export(self):
         def angle(rid, index, offset):
             path = self.root / f"r{rid}_maps_review_34_-118_{index}_pano_123.png"
             scene = Image.new("RGB", (240, 160), "skyblue")
@@ -179,22 +172,20 @@ class ImageCompletenessTests(unittest.TestCase):
         quality = dict(street_export=choices, archived_shots=[Path(two).name])
         row = dict(id=7, address="A", conclusion="通过", quality=quality,
                    screenshots=[original, rejected, foreign, one, copy, two, extra])
-        self.assertEqual(excel.display_photos(dict(row, conclusion="核查中")), [original, one, two])
+        self.assertEqual(excel.display_photos(dict(row, conclusion="核查中")), [original])
         self.assertEqual(excel.qualifying_photos(row), [original])
-        self.assertFalse(excel._needs_photo(dict(row, listing_url="https://www.crexi.com/example")))
-        main, review, shortage = self.export([row]).worksheets
-        self.assertEqual([main[p].value for p in ("K2", "L2")], ["待核实", "待核实"])
-        self.assertIn("展示已齐", main["P2"].value)
-        self.assertEqual(len(main._images), 3)
-        self.assertEqual(len(review._images), 1)
+        self.assertTrue(excel._needs_photo(dict(row, listing_url="https://www.crexi.com/example")))
+        main, shortage = self.export([row]).worksheets
+        self.assertEqual(len(main._images), 1)
         self.assertEqual([shortage.cell(2, n).value for n in (4, 5, 7, 8, 9, 10)],
-                         [1, 2, 3, 0, 2, "展示已齐，核实不足"])
-        self.assertCountEqual(self.media, [Path(p).read_bytes() for p in (original, one, two, extra)])
+                         [1, 2, 1, 2, 0, "展示不足"])
+        self.assertEqual(self.media, [Path(original).read_bytes()])
         self.assertEqual(quality["street_export"], {Path(rejected).name: False})
         row["screenshots"] = [one, copy, two, extra]
         main, shortage = self.export([row]).worksheets
-        self.assertEqual([main[p].value for p in ("J2", "K2", "L2")], ["待核实"] * 3)
-        self.assertEqual([shortage.cell(2, n).value for n in (4, 7, 8)], [0, 3, 0])
+        self.assertEqual(len(main._images), 0)
+        self.assertEqual(self.media, [])
+        self.assertEqual([shortage.cell(2, n).value for n in (4, 7, 8)], [0, 0, 3])
 
     def test_black_blank_corrupt_or_diagnostic_views_cannot_satisfy_display_minimum(self):
         paths = []

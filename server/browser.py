@@ -1,7 +1,7 @@
 """Playwright 浏览器共享层：持久化 Chrome 配置 + 截图 + 重试导航。
 
-使用系统 Chrome（channel="chrome"）+ data/chrome_profile 持久化配置，
-保留登录态/ Cookie，降低 LoopNet、OpenCorporates 的反爬拦截概率。
+使用系统 Chrome（channel="chrome"）和持久化配置保留各站登录状态。
+挂牌/查重配置按工人隔离；Maps 使用手动登录的专用配置，由采集入口全程串行。
 """
 import ctypes
 import os
@@ -23,7 +23,7 @@ from . import config, proxy_runtime
 #   而 Chrome 同一个 user-data-dir 不能同时被两个实例打开（实测报
 #   "Opening in existing browser session"）。所以：
 #   - 首个建上下文的线程用主配置目录（保留 LoopNet/Crexi 登录态）；
-#   - 其余线程（如并行的街景）用独立的 _aux 目录。
+#   - 其余辅助查询线程用独立的 _aux 目录；Maps 另用固定专用目录逐次独占。
 _tls = threading.local()
 _lock = threading.Lock()
 _aux = {"lanes": {}}    # 工人池：每个工人命名空间一条独立辅助线程（lane → (thread, queue)）
@@ -522,6 +522,83 @@ def _launch_hidden(profile_dir, **extra):
     return _launch_watching_new_windows(lambda: _launch(profile_dir, **extra), profile_dir)
 
 
+def _forget_maps_profile(profile_dir):
+    """仅在 Maps context 已关闭（或未启动成功）后解除该目录的看护。"""
+    with _watchdog_lock:
+        _profile_registry.discard(str(profile_dir))
+        _pid_cache.pop(str(profile_dir), None)
+
+
+def new_maps_page():
+    """在用户手动登录的 Maps 专用会话中开页；调用方须全程串行并关闭。
+
+    Maps 不复用 listing context，不改网站 API/自动化标记，不强制 GPU 后端。
+    每次采集独占同一个固定目录，关闭整个 context 后才把它交给下一工人。
+    目录占用时不杀浏览器、不重试，也不退回其他浏览器或未登录配置。
+    """
+    profile_dir = config.CHROME_PROFILE_DIR.parent / "chrome_profile_maps_manual"
+    if not profile_dir.is_dir():
+        raise RuntimeError("Google Maps 专用会话尚未准备，请先在项目专用 Chrome 完成手动登录")
+    options = dict(
+        channel="chrome", headless=False, viewport=VIEWPORT, locale="en-US", timeout=20000,
+        args=[_BACKGROUND_WINDOW_ARGUMENT,
+              "--disable-background-timer-throttling",
+              "--disable-backgrounding-occluded-windows",
+              "--disable-renderer-backgrounding",
+              "--disable-features=CalculateNativeWinOcclusion"],
+    )
+    remaining = _read_remaining()
+    if remaining is not None:
+        options["timeout"] = max(1, min(20000, int(remaining * 1000)))
+    proxy_runtime.configure_browser(options)
+    st = _state()
+    if st.pw is None:
+        st.pw = _start_background_playwright()
+    ctx = None
+    try:
+        ctx = _launch_watching_new_windows(
+            lambda: st.pw.chromium.launch_persistent_context(str(profile_dir), **options),
+            profile_dir,
+        )
+        _minimize_context(ctx, profile_dir)
+        page = ctx.new_page()
+        # 持久会话可能已有 Maps 离线 worker；仅 service_workers="block"
+        # 仍实测返回 fromServiceWorker 的缓存离线页。只旁路本页的 worker，
+        # 不删除登录资料、缓存或注册，不改网站脚本/自动化标记。
+        cdp = ctx.new_cdp_session(page)
+        cdp.send("Network.enable")
+        cdp.send("Network.setBypassServiceWorker", {"bypass": True})
+        page._maps_cdp = cdp
+        page._maps_owned_context = ctx
+        page._maps_profile_dir = profile_dir
+        return page
+    except Exception as exc:
+        if ctx is not None:
+            try:
+                ctx.close()
+            except Exception as close_error:
+                # 关闭失败时保留看护登记，不能假装磁盘会话已释放。
+                raise RuntimeError("Google Maps 页面准备失败，且专用浏览器关闭失败，未继续采集") from close_error
+        _forget_maps_profile(profile_dir)
+        locked = _is_profile_locked_error(exc) or any(
+            marker in str(exc).lower() for marker in ("processsingleton", "singletonlock")
+        )
+        if locked:
+            raise RuntimeError("Google Maps 专用会话正被占用，请先关闭 Maps 专用 Chrome 窗口后重试；程序不会关闭人工窗口") from exc
+        raise
+
+
+def close_maps_page(page):
+    """只关闭该 Maps 页独占的 context；失败向上传播，不影响 listing/驱动。"""
+    ctx = getattr(page, "_maps_owned_context", None)
+    if ctx is None:
+        return
+    ctx.close()
+    page._maps_cdp = None
+    page._maps_owned_context = None
+    _forget_maps_profile(page._maps_profile_dir)
+
+
 def _harden_context(ctx):
     """页面级防弹窗 + 防抢焦点：中和一切会新开窗口/弹对话框/抢焦点的 API。
 
@@ -979,6 +1056,16 @@ def close_current():
     _reset()
 
 
+_aux_jobs_lock = threading.Lock()
+_aux_jobs = set()  # 仅保留已提交且尚未离开辅助线程的任务
+
+
+def current_job_cancelled() -> bool:
+    """仅查询当前辅助任务的取消信号，不改变整批任务的停止状态。"""
+    token = getattr(_tls, "job_cancel", None)
+    return token is not None and token.is_set()
+
+
 def _aux_loop(q, lane: str):
     """常驻辅助线程：独占一个 Chrome（<主配置><lane>_aux 目录），专供并行步骤使用。
 
@@ -997,13 +1084,18 @@ def _aux_loop(q, lane: str):
                 continue
             if job is None:
                 break
-            fn, box, ev = job
+            if len(job) == 3:  # 兼容旧的 (fn, box, event) 队列项
+                fn, box, ev = job
+                handle = _Job(box, ev)
+            else:
+                fn, handle = job
+            _tls.job_cancel = handle._cancelled
             try:
-                box["ok"] = fn()
-            except Exception as e:
-                box["err"] = e
+                handle._execute(fn)
             finally:
-                ev.set()
+                _tls.job_cancel = None
+                with _aux_jobs_lock:
+                    _aux_jobs.discard(handle)
                 if stop_requested():
                     close_current()
     finally:
@@ -1026,20 +1118,84 @@ def _aux_queue(lane: str = ""):
 class _Job:
     def __init__(self, box, ev):
         self._box, self._ev = box, ev
+        self._submitted_at = time.monotonic()
+        self._cancelled = threading.Event()
+        self._lock = threading.Lock()
+        self._deadline = self._timer = None
+        self._timed_out = False
+
+    def _finish_locked(self, *, cancelled=False, timed_out=False):
+        if self._ev.is_set():
+            return False
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        self._timed_out = timed_out
+        if cancelled or timed_out:
+            self._cancelled.set()
+        self._ev.set()
+        return True
+
+    def _expire(self):
+        with self._lock:
+            self._finish_locked(timed_out=True)
+
+    def set_deadline(self, seconds):
+        """按提交时间设定或收紧时限，调用方尚在并行查重时也能独立超时。"""
+        with self._lock:
+            deadline = self._submitted_at + seconds
+            if self._ev.is_set() or (self._deadline is not None and deadline >= self._deadline):
+                return
+            self._deadline = deadline
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._finish_locked(timed_out=True)
+                return
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer = threading.Timer(remaining, self._expire)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def cancel(self) -> bool:
+        """唤醒等待者。已开始的操作由所属线程协作退出，不跨线程关闭浏览器。"""
+        with self._lock:
+            return self._finish_locked(cancelled=True)
+
+    def _execute(self, fn):
+        with self._lock:
+            if self._ev.is_set():
+                return
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                self._finish_locked(timed_out=True)
+                return
+        try:
+            self._box["ok"] = fn()
+        except Exception as e:
+            self._box["err"] = e
+        finally:
+            with self._lock:
+                # 线程繁忙时 Timer 的回调可能还未获调度，迟到的结果不能算成功。
+                overdue = self._deadline is not None and time.monotonic() >= self._deadline
+                self._finish_locked(timed_out=overdue)
 
     def result(self, timeout=None):
-        remaining = timeout
+        # 从提交起计时，排队、并行查重、代理等待均不另加预算。
+        deadline = None if timeout is None else self._submitted_at + timeout
         while not self._ev.is_set():
+            now = time.monotonic()
             if stop_requested():
-                remaining = min(remaining if remaining is not None else 20, 20)
-            if remaining is not None and remaining <= 0:
-                raise TimeoutError("辅助浏览器线程执行超时")
-            start = time.monotonic()
-            if self._ev.wait(0.25 if remaining is None else min(remaining, 0.25)):
+                deadline = now + 20 if deadline is None else min(deadline, now + 20)
+            remaining = 0.25 if deadline is None else deadline - now
+            if remaining <= 0:
+                self._expire()
                 break
-            if remaining is not None and (stop_requested() or proxy_runtime.status()["state"]
-                                          not in ("checking", "waiting")):
-                remaining -= time.monotonic() - start
+            self._ev.wait(min(remaining, 0.25))
+        if self._timed_out:
+            raise TimeoutError("辅助浏览器线程执行超时")
+        if self._cancelled.is_set():
+            from concurrent.futures import CancelledError
+            raise CancelledError("辅助浏览器任务已取消")
         if "err" in self._box:
             raise self._box["err"]
         return self._box.get("ok")
@@ -1056,9 +1212,14 @@ def submit(fn) -> _Job:
     用 <配置>_w2_aux 目录；主任务线程（无 ns）走旧的全局道。
     """
     q = _aux_queue(getattr(_tls, "ns", "") or "")
-    box, ev = {}, threading.Event()
-    q.put((fn, box, ev))
-    return _Job(box, ev)
+    job = _Job({}, threading.Event())
+    with _aux_jobs_lock:
+        if stop_requested():
+            job.cancel()
+        else:
+            _aux_jobs.add(job)
+            q.put((fn, job))
+    return job
 
 
 def run_async(fn, timeout=None):
@@ -1184,12 +1345,18 @@ _stop_event = threading.Event()
 
 def reset_stop() -> None:
     """新任务启动时清掉上次的终止标记。"""
-    _stop_event.clear()
+    with _aux_jobs_lock:
+        _stop_event.clear()
 
 
 def request_stop() -> None:
     """置终止信号：所有 interruptible_sleep 立即返回，goto_retry 快速失败。"""
-    _stop_event.set()
+    with _aux_jobs_lock:
+        _stop_event.set()
+        # 新批次即使立即 reset_stop，也不会让旧任务重新开始采集。
+        for job in _aux_jobs:
+            job.cancel()
+        _aux_jobs.clear()
 
 
 def stop_requested() -> bool:

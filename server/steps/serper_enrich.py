@@ -114,6 +114,9 @@ def _extract_phones(text: str) -> list[str]:
 
 
 def _post_search(query: str) -> tuple[dict | None, int | None]:
+    from ..browser import current_job_cancelled
+    if current_job_cancelled():
+        return None, None
     token = config.SERPER_API_KEY
     if not token or token == "test-api-key":
         return None, None
@@ -131,6 +134,8 @@ def _post_search(query: str) -> tuple[dict | None, int | None]:
                 trust_env=False,
                 follow_redirects=False,
             ) as client:
+                if current_job_cancelled():
+                    return None, None
                 resp = client.post(ENDPOINT, json=payload, headers=headers)
         except (httpx.ConnectError, httpx.ConnectTimeout):
             continue
@@ -173,12 +178,19 @@ def _has_name(text, who):
 def _known_domain(who):
     expected = _company_domain(who.get("company", ""))
     supplied = str(who.get("domain") or "").lower()
+    if not expected and who.get('_discovered_domain'):
+        return who['_discovered_domain']
     return expected if expected and (not supplied or supplied == expected) else ""
+
+
+def _email_person_matches(email, who):
+    return (directory._email_matches_person(email, who['name'])
+            or email.lower() == who.get('_anchored_email'))
 
 
 def _email_allowed_for_who(email: str, who: dict, source_phone_keys) -> bool:
     if (not _email_ok(email) or not has_direct_contact(who["name"], "", email)
-            or not directory._email_matches_person(email, who["name"])):
+            or not _email_person_matches(email, who)):
         return False
     dom = email.split("@")[1].lower()
     if dom in FREE_MAIL_DOMAINS:
@@ -323,7 +335,16 @@ def _validate_block(lines, url, who, *, official=False, evidence=None):
         return {"status": "miss"}
     if re.search(r"\b" + re.escape(who["name"]) + r",?\s+(?:Jr|Sr|II|III|IV|V)\b", text, re.I):
         return _conflict("mixed_identity")
-    mixed_person, company_conflict = _identity_conflicts(lines, who)
+    identity_lines = lines
+    license_no = str(who.get('broker_license') or '')
+    license_pattern = r'(?i)\b(?:DRE|BRE|LIC(?:ENSE)?)(?:\s+(?:No\.?|Number))?\s*[#:]?\s*(\d{6,12})\b'
+    licenses = set(re.findall(license_pattern, text))
+    if license_no and licenses - {license_no}:
+        return _conflict('license')
+    if who.get('_page_license_anchor'):
+        identity_lines = [re.sub(r'(?i)\bCA\s+(?=(?:DRE|BRE)\b)', '',
+                                re.sub(license_pattern, '', line)).strip() for line in lines]
+    mixed_person, company_conflict = _identity_conflicts(identity_lines, who)
     if mixed_person:
         return _conflict("mixed_identity")
     if company_conflict or re.search(
@@ -346,18 +367,23 @@ def _validate_block(lines, url, who, *, official=False, evidence=None):
     state = str(who.get("state") or "").upper()
     if regions and any(st != state for _, st in regions):
         return _conflict("state")
-    if not state or not regions:
+    page_anchor = official and ((who.get('_page_phone_anchor') and known and known in personal)
+                                or who.get('_page_license_anchor'))
+    if not state or (not regions and not page_anchor):
         return {"status": "miss"}
     city = _words(who.get("city", ""))
     same_city = bool(city and any(c == city for c, _ in regions))
-    if not same_city and not (known and known in personal):
+    if not same_city and not (known and known in personal) and not page_anchor:
+        return {"status": "miss"}
+    if who.get('_discovered_employer') and not ((known and known in personal)
+                                               or (license_no and license_no in licenses)):
         return {"status": "miss"}
     emails = {em.lower() for em in _EMAIL_RE.findall(text)
               if _email_allowed_for_who(em.lower(), who, personal)}
     # 同一个名片块出现其他人的工作邮箱时不能任意选取目标邮箱。
     other_emails = {em.lower() for em in _EMAIL_RE.findall(text)
                     if _email_ok(em) and has_direct_contact(who['name'], '', em)
-                    and not directory._email_matches_person(em, who['name'])}
+                    and not _email_person_matches(em, who)}
     unexpected_company_emails = {em.lower() for em in _EMAIL_RE.findall(text)
                                  if _email_ok(em) and _known_domain(who)
                                  and em.lower().split('@')[1] not in FREE_MAIL_DOMAINS | {_known_domain(who)}
@@ -455,7 +481,13 @@ def _is_candidate_team_url(url: str, title: str, who: dict) -> bool:
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        return _has_name(title, who)
+        if _has_name(title, who):
+            return True
+        if who.get('phone') or who.get('broker_license'):
+            from .contact_discovery import middle_variant
+            return any(middle_variant(who['name'], field.strip())
+                       for field in re.split(r'[|]|\s+[-–—]\s+', title))
+        return False
     return False
 
 
@@ -495,6 +527,8 @@ def _parse_team_html(html: str, url: str, who: dict) -> dict:
         return {"status": "miss"}
     page = directory._PublicPage()
     page.feed(html)
+    from .contact_discovery import page_identity
+    who = page_identity(page, who)
     block = _person_block(page.rows, who)
     if not block:
         return {"status": "miss"}
@@ -515,7 +549,7 @@ class _PageError(Exception):
     """仅传递固定的诊断文本，避免在轨迹中保存原始 URL 或异常。"""
 
 
-def _read_public_profile(url):
+def _read_public_profile(url, *, public_only=False):
     """入口已由 _is_candidate_team_url 校验。只允许同一官网与 www 别名。"""
     origin = urlsplit(url).hostname.lower().removeprefix("www.")
     limit = 2_000_000
@@ -525,6 +559,10 @@ def _read_public_profile(url):
         chain = [url]
         deadline = time.monotonic() + 15
         for hop in range(4):
+            if public_only:
+                from .contact_discovery import public_url
+                if not public_url(target, resolve=True):
+                    raise _PageError('候选官网地址不属于可访问的公网范围')
             with httpx.stream("GET", target, follow_redirects=False, timeout=5,
                               headers={"Accept-Encoding": "gzip, deflate"},
                               proxy=proxy_runtime.url() or None, trust_env=False) as response:
@@ -614,6 +652,9 @@ def _parse_brochure(pages, url, who):
 
 
 def _fetch_team_page(organic: list, who: dict, stopped, *, uncertain_sources=(), mark=None) -> dict:
+    if not _known_domain(who):
+        from .contact_discovery import explore
+        return explore(organic, who, stopped, mark=mark)
     checked = 0
     unavailable = False
     disputed = set(uncertain_sources)
@@ -702,6 +743,9 @@ def _revalidate_cached(data: dict, who: dict) -> dict:
         result = _parse_brochure(evidence.get('pages') or [], evidence.get('url', ''), who)
     elif evidence.get('type') == 'page':
         result = _parse_team_html(evidence.get('html', ''), evidence.get('url', ''), who)
+    elif evidence.get('type') == 'discovered_page':
+        from .contact_discovery import parse_discovered
+        result = parse_discovered(evidence.get('html', ''), evidence.get('url', ''), who)
     else:
         return {'status': 'stale_miss'}
     if result['status'] == 'miss':
@@ -727,12 +771,92 @@ def _batch_search(query, cache, mark):
     def send():
         nonlocal cached
         cached = False
-        return _post_search(query)
+        # Reparse successful raw results across retries; failed requests are
+        # never cached. Scope includes the account so key changes cannot reuse
+        # another account's cache. No credentials are stored in the file.
+        key = hashlib.sha256(json.dumps(['raw-v1', query, ENDPOINT,
+            hashlib.sha256(config.SERPER_API_KEY.encode()).hexdigest()]).encode()).hexdigest()
+        path = Path(config.DATA_DIR) / 'email_search' / (key + '.json')
+        try:
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            if 0 <= time.time() - saved['ts'] < 86400 and _valid_search(saved['data']):
+                if mark:
+                    mark('Serper · 已保存搜索结果重新核验', 'ok', True)
+                return saved['data'], 200
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        response = _post_search(query)
+        if response[1] == 200 and _valid_search(response[0]):
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temp = path.with_suffix('.tmp')
+                temp.write_text(json.dumps({'ts': time.time(), 'data': response[0]}), encoding='utf-8')
+                temp.replace(path)
+            except OSError:
+                pass
+        return response
 
     response = cache.members(("Serper", query), send, paid=True)
     if cached and mark:
         mark("Serper · 同批搜索结果复用", "ok", True)
     return response if isinstance(response, tuple) else (None, None)
+
+
+def _mark_search_failure(code, mark):
+    if mark:
+        label = f'HTTP {code}' if isinstance(code, int) else '连接或响应异常'
+        mark('Serper API · ' + label, 'api_error')
+
+
+def _discover_employer(who, stopped, mark=None, cache=None):
+    """Discover only on known official domains; existing card validators still decide.
+
+    Search results and domain names alone never constitute an accepted contact.
+    Conflicting employers stop discovery rather than picking the first result.
+    """
+    if stopped():
+        return {'status': 'stopped'}
+    state = who.get('state') or ''
+    city = who.get('city') or ''
+    if state not in directory._STATE_CODES or not city:
+        return {'status': 'no_identity'}
+    phone = who.get('phone') or ''
+    anchor = ('"' + phone.split('x', 1)[0] + '"') if phone else f'"{city}" "{state}"'
+    query = f'"{who["name"]}" {anchor} commercial real estate broker email'
+    data, code = _batch_search(query, cache, mark)
+    if code in (401, 402, 403, 429):
+        _mark_search_failure(code, mark)
+        return {'status': 'cooldown', 'code': code}
+    if code != 200 or not _valid_search(data):
+        _mark_search_failure(code, mark)
+        return {'status': 'api_error', 'code': code}
+    organic = data.get('organic') or []
+    candidates = {}
+    for item in organic:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get('title') or '')
+        link = str(item.get('link') or '')
+        if not _has_name(title, who):
+            continue
+        # Only canonical firms already supported by the fixed official-domain map.
+        for company in directory._SITES:
+            proposed = dict(who, company=company, domain=_company_domain(company), _discovered_employer=True)
+            if _is_candidate_team_url(link, title, proposed):
+                candidates[company] = proposed
+    if len(candidates) > 1:
+        return _conflict('employment')
+    if not candidates:
+        from .contact_discovery import explore
+        return explore(organic, who, stopped, mark=mark)
+    proposed = next(iter(candidates.values()))
+    if mark:
+        mark('Serper · 发现官网候选身份（仍需名片核验）', 'ok')
+    result = _extract_from_organic(organic, proposed)
+    if result['status'] != 'miss':
+        return result
+    return _fetch_team_page(organic, proposed, stopped,
+                            uncertain_sources=result.get('uncertain_sources', ()), mark=mark)
 
 
 def _run_queries(who: dict, stopped, mark=None, cache=None) -> dict:
@@ -754,8 +878,10 @@ def _run_queries(who: dict, stopped, mark=None, cache=None) -> dict:
 
     data1, code1 = _batch_search(q1, cache, mark)
     if code1 in (401, 402, 403, 429):
+        _mark_search_failure(code1, mark)
         return {"status": "cooldown", "code": code1}
     if code1 != 200 or not _valid_search(data1):
+        _mark_search_failure(code1, mark)
         return {"status": "api_error", "code": code1}
     org1 = data1.get("organic") or []
     res1 = _extract_from_organic(org1, who)
@@ -773,8 +899,10 @@ def _run_queries(who: dict, stopped, mark=None, cache=None) -> dict:
         q2 = f'"{name}" "{co}" "{number}" email'
     data2, code2 = _batch_search(q2, cache, mark)
     if code2 in (401, 402, 403, 429):
+        _mark_search_failure(code2, mark)
         return {"status": "cooldown", "code": code2}
     if code2 != 200 or not _valid_search(data2):
+        _mark_search_failure(code2, mark)
         return {"status": "api_error", "code": code2}
     org2 = data2.get("organic") or []
     if mark and not org2:
@@ -793,6 +921,9 @@ def _run_queries(who: dict, stopped, mark=None, cache=None) -> dict:
     if org2:
         uncertain_sources.update(res2.get("uncertain_sources", ()))
     result = _fetch_team_page(merged, who, stopped, uncertain_sources=uncertain_sources, mark=mark)
+    if result['status'] not in ('hit', 'phone_only', 'conflict', 'stopped'):
+        from .contact_discovery import candidates
+        result['candidates'] = (result.get('candidates') or candidates(merged, who, result['status']))[:5]
     if mark:
         mark("Serper · 团队页筛查", result["status"])
     return result
@@ -804,8 +935,21 @@ def lookup(who: dict, stopped=lambda: False, *, mark=None, refresh_miss=False, c
     if not token or token == "test-api-key":
         return {"status": "no_key"}
 
+    if not who.get('company'):
+        scope = ('Serper', hashlib.sha256(token.encode()).digest())
+        with _FILE_LOCK:
+            if _COOLDOWN.get(scope, 0) > time.monotonic():
+                return {'status': 'cooldown'}
+        result = _discover_employer(who, stopped, mark=mark, cache=cache)
+        if result.get('status') == 'cooldown':
+            with _FILE_LOCK:
+                _COOLDOWN[scope] = time.monotonic() + 300
+        # Raw search can be shared within the batch. Do not persist an inferred
+        # employer as the caller's own trusted identity or reuse its decision.
+        return {k: v for k, v in result.items() if k != 'evidence'}
+
     label = [
-        "v3", "Serper",
+        "v4", "Serper",
         _words(who["name"]),
         (who.get("company") or "").casefold(),
         (who.get("domain") or "").casefold(),

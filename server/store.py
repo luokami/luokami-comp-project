@@ -697,7 +697,7 @@ def recovery_rows(city, sources):
         con.close()
 
 
-def claim_recovery(original, attempted_ids, budget, *, explicit=False, cancelled=None):
+def claim_recovery(original, attempted_ids, budget, *, explicit=False, cancelled=None, resume=None):
     """原记录未发生变化才能领取。复用原 ID 并保留领取前的完整快照。"""
     rid = original["id"]
     with _lock:
@@ -717,8 +717,8 @@ def claim_recovery(original, attempted_ids, budget, *, explicit=False, cancelled
                 if not retry["eligible"] or retry["requires_budget"]:
                     return False
             elif raw["conclusion"] == "待重试":
-                resume = check.get("smarty_resume")
-                if not resume or resume["budget"] != list(budget) or not resume["after"] <= now < resume["expires"]:
+                marker = check.get("smarty_resume")
+                if not marker or marker["budget"] != list(budget) or not marker["after"] <= now < marker["expires"]:
                     return False
             elif check.get("budget") != list(budget) or not 0 < check.get("review_after", 0) <= now:
                 return False
@@ -728,6 +728,13 @@ def claim_recovery(original, attempted_ids, budget, *, explicit=False, cancelled
             if cancelled is not None and cancelled():
                 return False
             _claim_price_retry(con, rid, original, budget)
+            if resume:
+                # 领取与证据恢复在同一事务内，立即取消也不会清掉已完成步骤。
+                con.execute("UPDATE records SET screenshots=?,step2=?,step3=?,step4=? WHERE id=?", (
+                    json.dumps(original.get("screenshots") or [], ensure_ascii=False),
+                    original.get("step2", "") if resume.get("skip_smarty") else "",
+                    original.get("step3", "") if resume.get("reuse_r3") else "",
+                    original.get("step4", "") if resume.get("reuse_r4") else "", rid))
             con.commit()
             attempted_ids.add(rid)
             return True
@@ -1335,12 +1342,21 @@ def page_key(city: str, state: str, price_min: int, price_max: int,
             f"|{int(price_min)}-{int(price_max)}")
 
 
-def page_seen_set(key: str) -> set:
-    """该搜索条件下已经翻过的页码（跨任务持久化）。"""
+def page_seen_set(key: str, max_age_hours: float = 24) -> set:
+    """近期已检查页跨任务跳过；过期允许增量扫描，不删除历史进度。"""
     con = _con()
     try:
-        rows = con.execute("SELECT page FROM searched_pages WHERE search_key=?", (key,)).fetchall()
-        return {r[0] for r in rows}
+        rows = con.execute("SELECT page,visited_at FROM searched_pages WHERE search_key=?", (key,)).fetchall()
+        now = datetime.now()
+        fresh = set()
+        for page, visited_at in rows:
+            try:
+                age = (now - datetime.fromisoformat(visited_at)).total_seconds()
+                if 0 <= age < max_age_hours * 3600:
+                    fresh.add(page)
+            except (TypeError, ValueError):
+                continue  # 无法核对的时间不能永久挡住新挂牌。
+        return fresh
     finally:
         con.close()
 
@@ -1384,7 +1400,7 @@ def page_reset(key: str) -> int:
 
 # ---------- 真实末页探测结果（列表页条数估值靠不住，实测一次就记住） ----------
 
-def page_limit_get(key: str, max_age_days: int = 7) -> int:
+def page_limit_get(key: str, max_age_days: int = 1) -> int:
     """该搜索条件实测的末页页码；超过 max_age_days 视为过期（房源会增减）→ 返回 0。"""
     con = _con()
     try:

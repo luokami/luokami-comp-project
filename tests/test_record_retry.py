@@ -23,7 +23,6 @@ class RecordRetryTests(unittest.TestCase):
         fixtures.ListingPipelineTests.setUp(self)
         self.start = self.enterContext(patch.object(run, "start_task"))
         self.enterContext(patch.object(run, "task_running", return_value=False))
-        self.enterContext(patch.object(run, "recheck_status", return_value={"running": False}))
         self.enterContext(patch.object(run.address_evidence, "running", return_value=False))
         self.enterContext(patch.object(run, "_email_record_lock", threading.Lock()))
 
@@ -122,7 +121,6 @@ class RecordRetryTests(unittest.TestCase):
         row = self.create()
         url, version = self.endpoint(row), self.version(row)
         for busy in (patch.object(run, "task_running", return_value=True),
-                     patch.object(run, "recheck_status", return_value={"running": True}),
                      patch.object(run.address_evidence, "running", return_value=True),
                      run._email_record_lock):
             with busy:
@@ -159,7 +157,8 @@ class RecordRetryTests(unittest.TestCase):
         manual = self.create(conclusion="待人工", budget=None, step1="")
         check = self.create(202, conclusion="待核查", budget=None,
                             price_check={"budget": list(BUDGET), "monthly": [], "review_after": 1})
-        reviewed = self.create(303, reviewed=1)
+        reviewed = self.create(303, reviewed=1, price_check={"manual": True, "retry34": True})
+        self.assertTrue(reviewed["retry34"])
         store.init_db()
         for row in (manual, check, reviewed):
             self.assertEqual(store.get_record(row["id"]), row)
@@ -179,6 +178,10 @@ class RecordRetryTests(unittest.TestCase):
         for fields in ({"manual_review": True}, {"reviewed": 1}, {"conclusion": "通过"}):
             self.assertEqual(self.client.put(url, json=fields).status_code, 410)
         self.assertEqual(self.client.post(url + "/recheck34").status_code, 410)
+        self.start.assert_not_called()
+        status = self.client.get("/api/status").json()
+        self.assertIs(status["recheck_running"], False)
+        self.assertIsNone(status["recheck_record_id"])
         self.assertEqual(store.get_record(row["id"]), row)
         self.assertEqual(store.count_known(), 0)
         self.assertEqual(self.client.put(url, json={"notes": "普通编辑"}).status_code, 200)

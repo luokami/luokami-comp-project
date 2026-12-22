@@ -68,6 +68,8 @@ blocked 指树木、车辆等遮挡主体；other 指错楼或不确定。仅 fa
 分级裁决：
 - pass 要求至少一张目标街景与挂牌建筑外观基本对应，无明确门牌或建筑主体冲突。
   不强求固定数量的结构特征、取景角度或完整首层覆盖，普通装修、招牌变化不阻断。
+  普通单栋挂牌，只要一个角度清晰且具体结构基本对应，即可 pass；不得仅因其他角度遮挡、拍偏，
+  或未看见门牌而降为 suspect。多栋楼共享相册仍须逐张确认目标门牌及归属。
 - reject 仅用于画面清楚读到目标门牌且该楼与房源存在无法解释的结构矛盾，必须在 key_differences 列明具体结构差异。
   若未读到门牌，可能拍到隔壁或对街，不得据此否决房源，返回 suspect。
 - suspect 用于没有合格街景、目标不明、证据不足或仅能确认局部相似。不得因未发现矛盾而通过。
@@ -376,6 +378,7 @@ def pick_best_streetviews(image_paths: list, limit: int = 1, address: str = "",
         conflict = _number_conflict(address, result)
         if conflict:
             if details is not None:
+                details.update(result)
                 details["review_note"] = conflict
             return []
         if details is not None:
@@ -387,11 +390,22 @@ def pick_best_streetviews(image_paths: list, limit: int = 1, address: str = "",
         raise RuntimeError(f"街景选图失败（{type(exc).__name__}）") from exc
 
 
+def _check_chat_cancelled():
+    from .browser import current_job_cancelled, stop_requested
+    if current_job_cancelled() or stop_requested():
+        raise VisionError("DeepSeek 当前辅助任务已取消，未发起本次请求")
+
+
 @contextmanager
 def _chat_slot(delay):
     """退避和排队时允许任务取消，拿到名额后再次确认，避免停止后发起计费请求。"""
+    network_deadline = time.monotonic() + 60
     while True:
-        if not proxy_runtime.wait_ready():
+        _check_chat_cancelled()
+        if not proxy_runtime.wait_ready(timeout=.5):
+            if (time.monotonic() < network_deadline
+                    and proxy_runtime.status()["state"] in ("checking", "waiting")):
+                continue
             raise VisionError("DeepSeek 任务已停止或网络未就绪，未发起本次请求")
         if delay > 0:
             pause = min(delay, 0.5)
@@ -400,6 +414,7 @@ def _chat_slot(delay):
         elif _AI_SEM.acquire(timeout=0.5):
             break
     try:
+        _check_chat_cancelled()
         if not proxy_runtime.wait_ready(timeout=0):
             raise VisionError("DeepSeek 任务已停止或网络未就绪，未发起本次请求")
         yield proxy_runtime.generation()
@@ -420,6 +435,7 @@ def _post_chat(payload: dict, headers: dict):
                 direct=config.DEEPSEEK_DIRECT,
             ) as client:
                 # 初始化客户端期间也可能收到停止信号，提交前做最后一次非阻塞检查。
+                _check_chat_cancelled()
                 if not proxy_runtime.wait_ready(timeout=0):
                     raise VisionError("DeepSeek 任务已停止或网络未就绪，未发起本次请求")
                 r = client.post(f"{config.DEEPSEEK_BASE_URL.rstrip('/')}/chat/completions",

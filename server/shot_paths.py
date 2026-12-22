@@ -38,7 +38,7 @@ def local_shots(record_id, paths, directory, archived=()):
 
 def listing_photos(record_id, paths, archived=()):
     """只复用本条记录的来源图，避免把 Google 展示图拿去和街景自身比较。"""
-    pattern = re.compile(r"r\d+_photo(?:_capture)?\d+\.(?:png|jpe?g|webp|gif)", re.I)
+    pattern = re.compile(r"r\d+_photo(?:_capture|_rendered)?\d+\.(?:png|jpe?g|webp|gif)", re.I)
     return [p for p in paths if pattern.fullmatch(Path(p).name)
             and (Path(p).name.startswith(f"r{record_id}_") or Path(p).name in archived)
             and Path(p).is_file()]

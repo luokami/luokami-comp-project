@@ -1,12 +1,11 @@
-"""Exercise the normal and manual flows with simulated views, mocked services and isolated SQLite."""
+"""Exercise the normal and retry flows with simulated views, mocked services and isolated SQLite."""
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import tests
 from tests import test_listing_pipeline as fixtures
 from tests.test_business_check import limited_comparison
-from server import config, pipeline, store
+from server import config, pipeline, record_retry, store
 from server.steps import opencorporates, streetview
 
 
@@ -16,7 +15,7 @@ class OfficeVisibilityPipelineTests(unittest.TestCase):
     def setUp(self):
         fixtures.ListingPipelineTests.setUp(self)
         self.enterContext(patch.object(pipeline.email_enrich, "after_pass"))
-        self.enterContext(patch.object(pipeline, "listing_photos", return_value=["original.jpg"]))
+        self.enterContext(patch.object(pipeline.recovery, "listing_photos", return_value=["original.jpg"]))
         pipeline.streetview.download_photo_urls.return_value = ["original.jpg"]
         pipeline.deepseek_client.check_office_photos.return_value = {"conclusion": "office"}
         pipeline.streetview.check_street_view.side_effect = streetview.check_street_view
@@ -34,10 +33,10 @@ class OfficeVisibilityPipelineTests(unittest.TestCase):
             opencorporates.browser, "read_with_recovery", return_value=(5, "", "")))
         pipeline.opencorporates.check_duplicates.side_effect = opencorporates.check_duplicates
 
-    def listing(self, label="Office"):
+    def listing(self, label="Office", **card):
         return self.run_listing("commercialcafe", dict(
             spaces=[fixtures.suite(101, 800, 1250, use_type=label)],
-            photo_urls=["https://example.org/office.jpg"]), email="avery@example.org", phone="205-555-0134")
+            photo_urls=["https://example.org/office.jpg"]), email="avery@example.org", phone="205-555-0134", **card)
 
     def test_partial_view_plus_five_companies_passes_with_warning(self):
         row = self.listing()
@@ -69,20 +68,20 @@ class OfficeVisibilityPipelineTests(unittest.TestCase):
         self.assertEqual(row["conclusion"], "不通过")
         self.assertEqual(store.count_known(), 0)
 
-    def test_manual_recheck_does_not_require_an_office_label(self):
-        terms = dict(use_type="Office", office_status="office", conflicts=[])
-        self.enterContext(patch.object(pipeline.threading, "Thread",
-                                       side_effect=lambda **kw: SimpleNamespace(start=kw["target"])))
-        for num, (quality, expected) in enumerate([
-                (dict(terms=terms, conflicts=[]), "通过"),
-                ({}, "通过"),
-                (dict(use_type="Office", office_status="office"), "通过"),
-                (dict(terms=terms, conflicts=["同套间冲突"]), "通过")], 1):
-            with self.subTest(quality=quality):
-                rid = store.insert_record(dict(address=f"{num} Example St, Birmingham, AL 35203",
-                    source="crexi", conclusion="通过", step1="pass", step2="pass：双绿", quality=quality))
-                self.assertTrue(pipeline.recheck_steps_34(rid)["started"])
-                got = store.get_record(rid)
-                self.assertEqual(got["conclusion"], expected, got["notes"])
-                if expected == "通过":
-                    self.assertIn("未完全核实", got["step3"])
+    def test_retry_limited_view_allows_independent_use_evidence_but_not_conflicts(self):
+        with patch.object(pipeline.streetview, "check_street_view", return_value={
+                "status": "suspect", "message": "街景连接超时", "screenshot": ""}):
+            row = self.listing("", address="123 Example St Suite 101, Birmingham, AL 35203")
+        self.assertEqual(row["conclusion"], "待重试")
+        row = store.get_record(row["id"])
+        conflict = dict(row, quality=dict(row["quality"], conflicts=["同套间冲突"]))
+        with self.assertRaises(ValueError):
+            record_retry.prepare(conflict)
+        ready = record_retry.prepare(row)
+        self.assertEqual(ready["plan"]["phase"], "verify34")
+        pipeline.TaskRunner("retry-limited-view", ready["params"]).run()
+        got = store.get_record(row["id"])
+        self.assertEqual(got["conclusion"], "通过", got["notes"])
+        self.assertIn("未完全核实", got["step3"])
+        self.companies.assert_called_once()
+        pipeline.smarty.verify_address.assert_called_once()

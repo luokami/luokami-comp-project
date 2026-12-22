@@ -20,6 +20,7 @@ import asyncio
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -29,19 +30,29 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from server import store
+from server import email_pool
 from server import excel_export
 from server.image_cache import screenshot_response
 from server import address_evidence, batch_retry, proxy_runtime, record_retry
 from server.steps import smarty
 from server.steps.contact_quality import direct_links
 from server.steps import opencorporates
-from server.pipeline import (FEEDS, RUNNERS, start_task, task_running, active_task,
-                             recheck_status, recheck_steps_34)
+from server.pipeline import FEEDS, RUNNERS, start_task, task_running, active_task
 
 BASE = Path(__file__).resolve().parent
 SHOTS = Path(store.config.SHOTS_DIR).resolve()
 
-app = FastAPI(title="地址核查自动化")
+@asynccontextmanager
+async def lifespan(app):
+    email_pool.start()
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(email_pool.stop)
+
+
+app = FastAPI(title="地址核查自动化", lifespan=lifespan)
+app.include_router(email_pool.router)
 _task_start_lock = threading.Lock()
 
 
@@ -60,9 +71,7 @@ _CONCLUSIONS = ("通过", "不通过", "待重试", "核查中")
 
 def _record_presentation(row):
     row["direct_links"] = direct_links(row.get("agent"), row.get("phone"), row.get("email"))
-    saved = (row.get("quality") or {}).get("street_export") or {}
-    row["street_views"] = {Path(p).name: saved.get(Path(p).name, "_maps_review_" not in Path(p).name.lower())
-                           for p in row.get("screenshots") or [] if p and excel_export.is_street_photo(Path(p).name)}
+    row["street_views"] = excel_export.street_view_choices(row)
     return row
 
 
@@ -89,7 +98,7 @@ def api_records_stats(keyword: str = "", source: str = "", date: str = "", direc
 
 def _guard_record_ids():
     # 删除会重排物理 ID，不能让在途的核查结果落到另一条记录。
-    if task_running() or recheck_status().get("running") or _email_record_lock.locked():
+    if task_running() or _email_record_lock.locked():
         raise HTTPException(409, "核查或邮箱补查正在运行，完成后再删除或清空记录")
 
 
@@ -135,7 +144,7 @@ def api_address_evidence_start(body: dict):
     if not isinstance(force_refresh, bool):
         raise HTTPException(400, "force_refresh 必须是布尔值")
     with _task_start_lock:
-        if task_running() or recheck_status().get("running") or _email_record_lock.locked():
+        if task_running() or _email_record_lock.locked():
             raise HTTPException(409, "核查或邮箱补查正在运行，请完成后再取证")
         job = address_evidence.start(address, force_refresh=force_refresh)
         if job is None:
@@ -420,8 +429,7 @@ def api_record_retry_plan(record_id: int):
 
 
 def _check_retry_available():
-    if (task_running() or recheck_status().get("running") or address_evidence.running()
-            or _email_record_lock.locked()):
+    if task_running() or address_evidence.running() or _email_record_lock.locked():
         raise HTTPException(409, "已有核查、地址取证或邮箱任务在运行，请结束后再重试")
 
 
@@ -603,10 +611,9 @@ def api_proxy_recheck():
 
 @app.get("/api/status")
 def api_status():
-    """主任务与补充核查的运行状态。运行期间可人工复核，补跑需等待空闲。
+    """采集和重试共用主任务状态。旧版补充核查状态字段仅用于兼容。
 
     附带当前任务 id 与步骤：页面刷新后靠它恢复运行界面、重连 SSE。"""
-    st = recheck_status()
     tid, runner = active_task()
     latest = next(reversed(RUNNERS.values()), None) if not runner else None
     last_progress = getattr(latest, "source_progress", None)
@@ -614,9 +621,26 @@ def api_status():
             "last_pause_reason": getattr(latest, "pause_reason", "") if latest and latest.done else "",
             "last_remaining_cities": list(getattr(latest, "remaining_cities", ()) or ()) if latest and latest.done else [],
             "last_sources": last_progress.snapshot() if last_progress and latest.done else None,
-            "recheck_running": st.get("running", False),
-            "recheck_record_id": st.get("record_id"),
+            "last_collection_health": latest.collection_health() if latest and latest.done and callable(
+                getattr(latest, "collection_health", None)) else None,
+            "recheck_running": False,
+            "recheck_record_id": None,
             "oc_breaker": opencorporates.breaker_status()}
+
+
+@app.get("/api/collection-health")
+def api_collection_health():
+    """只读采集计数和本地告警；重启后仍可读取上次任务快照。"""
+    _, runner = active_task()
+    latest = runner or next(reversed(RUNNERS.values()), None)
+    if latest and callable(getattr(latest, "collection_health", None)):
+        return latest.collection_health()
+    import json
+    try:
+        report = json.loads((store.config.DATA_DIR / "collection_health.json").read_text(encoding="utf-8"))
+        return report if isinstance(report, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _task_snapshot(tid, runner):
@@ -644,6 +668,8 @@ def _task_snapshot(tid, runner):
             "remaining_cities": list(getattr(runner, "remaining_cities", ()) or ()),
             "dispatch": dispatch_status() if callable(dispatch_status) else None,
             "source_status": progress.snapshot() if progress else None,
+            "collection_health": runner.collection_health() if runner and callable(
+                getattr(runner, "collection_health", None)) else None,
             "workers": {str(k): dict(v) for k, v in dict(getattr(runner, "worker_stats", {}) or {}).items()}}
 
 
@@ -972,8 +998,8 @@ def api_task_start(body: dict):
     with _task_start_lock:
         if address_evidence.running():
             raise HTTPException(409, "地址取证正在运行，请完成后再启动核查")
-        if task_running() or recheck_status().get("running"):
-            raise HTTPException(409, "已有任务或补充核查正在运行，请等待完成或停止后再启动")
+        if task_running():
+            raise HTTPException(409, "已有任务正在运行，请等待完成或停止后再启动")
         start_task(task_id, params)
     return {"task_id": task_id}
 
@@ -1115,7 +1141,7 @@ def api_photo_backfill(body: dict):
                            or any(type(i) is not int or not 0 < i < 2**63 for i in ids)):
         raise HTTPException(400, "请选择有效的物理记录ID")
     with _task_start_lock:
-        if task_running() or recheck_status().get("running") or address_evidence.running():
+        if task_running() or address_evidence.running():
             raise HTTPException(409, "请先暂停当前采集或核查，再补图")
         records = store.list_records(conclusion="通过")
         if ids is not None:

@@ -8,6 +8,60 @@ from server.source_recovery import SourceRecovery
 
 
 class WindowAtomicTests(unittest.TestCase):
+    def test_waiting_detail_gets_released_vendor_quota_before_next_list_page(self):
+        from unittest.mock import Mock
+        now = [100.]
+        reads = SourceReads(SharedPacing(False, clock=lambda: now[0]),
+            clock=lambda: now[0], gaps={"commercialsearch": 0, "commercialcafe": 0},
+            vendor_gaps={}, window_limits={"yardi": (600, 1)})
+        policy = SourceRecovery(clock=lambda: now[0], scheduler=reads)
+        def finish(reader):
+            with self.assertRaises(StopIteration) as done:
+                next(reader)
+            return done.exception.value
+        finish(policy.scheduled("commercialsearch", lambda: {"status": "pass"}, lambda: False))
+        detail = policy.scheduled("commercialcafe", lambda: {"address": "Example"}, lambda: False,
+                                  cache_key=("detail", "exact-listing"))
+        self.assertEqual(next(detail).resume_at, 700)
+        now[0] = 700
+        fetch = Mock(return_value={"status": "pass"})
+        page = policy.scheduled("commercialsearch", fetch, lambda: False)
+        pause = next(page)
+        self.assertEqual(pause.reason, "优先读取已派发详情")
+        fetch.assert_not_called()
+        self.assertEqual(finish(detail)["address"], "Example")
+        now[0] = pause.resume_at
+        self.assertEqual(next(page).reason, "窗口限流")
+        fetch.assert_not_called()
+        page.close()
+
+    def test_quota_wait_is_announced_and_recovers_without_restarting(self):
+        from unittest.mock import Mock
+        for race in (False, True):
+            with self.subTest(race=race):
+                now = [100.]
+                reads = SourceReads(SharedPacing(False, clock=lambda: now[0]),
+                    clock=lambda: now[0], gaps={"crexi": 0},
+                    window_limits={"crexi": (600, 1)})
+                policy = SourceRecovery(clock=lambda: now[0], scheduler=reads)
+                fetch, notice = Mock(return_value={"address": "Example"}), Mock()
+                def finish(reader):
+                    with self.assertRaises(StopIteration) as done:
+                        next(reader)
+                    return done.exception.value
+                finish(policy.scheduled("crexi", fetch, lambda: False))
+                if race:
+                    reads._window_wait = lambda *args: 0
+                reader = policy.scheduled("crexi", fetch, lambda: False, on_wait=notice)
+                pause = next(reader)
+                self.assertEqual(pause.reason, "窗口限流")
+                self.assertEqual(pause.resume_at, 700)
+                notice.assert_called_once_with(pause)
+                fetch.assert_called_once()
+                now[0] = pause.resume_at
+                self.assertEqual(finish(reader)["address"], "Example")
+                self.assertEqual(fetch.call_count, 2)
+
     def test_stale_fast_checks_cannot_spend_the_last_slot_twice(self):
         now = [100.0]
         reads = SourceReads(SharedPacing(False, clock=lambda: now[0]), clock=lambda: now[0],

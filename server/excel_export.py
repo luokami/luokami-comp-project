@@ -31,6 +31,7 @@ from PIL import Image as PILImage
 
 from . import config, proxy_runtime, shot_paths, store
 from . import browser
+from .photo_policy import MIN_APPROVAL_PHOTOS
 from .photo_quality import dedupe_photos
 
 COLUMNS = ["编码", "序号", "地址", "价格", "面积/人数", "中介姓名", "电话",
@@ -102,11 +103,11 @@ def _source_display(source: str) -> str:
     return _SOURCE_NAMES.get(s, s.upper() if s else "")
 
 
-# 新版用 maps_review 表示待复核，只有 photo_sv_ok 可作为合格街景导出。
+# maps_review 是未入选视角；只有已确认的目标角度或原有明确选择可自动导出。
 # 旧版其他视角只带时间戳，新版还记录经纬度、方向和全景 ID。
 _MAP_SHOT = re.compile(r"^r\d+_(?:maps|streetview)(?:_|\.|$)", re.I)
-_MIN_PHOTOS = 3
-_ORIGINAL = re.compile(r"r\d+_photo\d+\.(?:png|jpe?g|webp|gif)", re.I)
+_MIN_PHOTOS = MIN_APPROVAL_PHOTOS
+_ORIGINAL = re.compile(r"r\d+_photo(?:_rendered)?\d+\.(?:png|jpe?g|webp|gif)", re.I)
 _APPROVED = re.compile(r"r\d+_photo_sv_ok_-?[\d.]+_-?[\d.]+_\d+_[\w-]+_\d+\.(?:png|jpe?g|webp)", re.I)
 _STREET_VIEW = re.compile(
     r"r\d+_(?:maps(?:_retry)?|streetview)_"
@@ -234,8 +235,9 @@ def _confirmed_views(record, archived):
     local = shot_paths.local_shots(record.get("id"), paths, config.SHOTS_DIR, archived)
     by_name = {Path(p).name: p for p in local}
     by_name.update(existing)
+    trusted = _automatic_street_names(dict(record, screenshots=list(by_name.values())))
     return [by_name[Path(p).name] for p in paths if isinstance(p, str)
-            and Path(p).name in by_name and is_street_photo(Path(p).name)]
+            and Path(p).name in by_name and Path(p).name in trusted]
 
 
 def _record_images(record, report, *, strict):
@@ -247,7 +249,11 @@ def _record_images(record, report, *, strict):
         matched = _confirmed_views(record, archived)
         report.matched.update(Path(p).name for p in matched)
         shots.extend(p for p in matched if p not in shots)
-    return _classify_shots(shots, quality.get("street_export"), report=report,
+    views = street_view_choices(dict(record, screenshots=shots))
+    saved = quality.get("street_export") or {}
+    choices = {name: chosen for name, chosen in views.items()
+               if chosen or name in saved or _APPROVED.fullmatch(name) or not strict}
+    return _classify_shots(shots, choices, report=report,
                            record_id=record.get("id"), archived=archived, strict=strict)
 
 
@@ -256,28 +262,73 @@ def qualifying_photos(record: dict) -> list[str]:
     return _record_images(record, _ImageReport(), strict=True)[1]
 
 
+def _automatic_street_names(record):
+    """文件与判定必须一一绑定，旧好图不受另一轮遮挡图的判断影响。"""
+    available = {Path(p).name for p in record.get("screenshots") or [] if isinstance(p, str)}
+    selected = {name for name in available if _APPROVED.fullmatch(name)}
+    quality = record.get("quality") or {}
+    verification = quality.get("verification") or {}
+    if any(verification.get(k) not in (None, record.get(k)) for k in ("address", "listing_url")):
+        return set()
+    street = verification.get("street") or {}
+    detail = street.get("detail") or {}
+    bound = (all(record.get(k) and verification.get(k) == record.get(k)
+                 for k in ("address", "listing_url")) and street.get("status") == "pass"
+             and detail.get("conclusion") in (None, "pass"))
+    expected = re.match(r"^\s*(\d+)\s", record.get("address") or "")
+    observed = str(detail.get("visible_number") or "").strip()
+    conflict = (street.get("status") == "fail" or detail.get("conclusion") in ("suspect", "reject")
+                or detail.get("listing_use") == "non_office"
+                or bool(expected and observed.isdecimal() and observed != expected[1]))
+    files, choices = detail.get("view_files") or {}, quality.get("street_export") or {}
+    picked = detail.get("matched_views", detail.get("valid_views"))
+    picked = {i for i in picked if type(i) is int and i > 0} if isinstance(picked, list) else set()
+    checks = {}
+    for check in detail.get("view_checks") or []:
+        if isinstance(check, dict) and type(check.get("view")) is int:
+            checks.setdefault(check["view"], []).append(check)
+    for name in available:
+        linked = [int(i) for i, p in files.items() if str(i).isdigit() and int(i) > 0
+                  and isinstance(p, str) and Path(p).name.replace("_maps_review_", "_photo_sv_ok_")
+                  == name.replace("_maps_review_", "_photo_sv_ok_")]
+        rejected = conflict and bool(linked)
+        for index in linked:
+            items = checks.get(index, [])
+            if items:
+                number = str(items[0].get("number") or "").strip()
+                if (len(items) != 1 or items[0].get("scene") != "facade"
+                        or (expected and number.isdecimal() and number != expected[1])):
+                    rejected = True
+        if rejected:
+            selected.discard(name)
+        elif bound and any(i in picked for i in linked) and is_street_photo(name):
+            selected.add(name)
+    return {name for name in selected if choices.get(name) is not False}
+
+
+def automatic_street_views(record):
+    """只自动选已确认属于目标楼的角度，不能仅凭画面里有一栋楼。"""
+    return _automatic_street_names(record) if record.get("conclusion") == "通过" else set()
+
+
+def street_view_choices(record):
+    """网页默认勾选与导出采用同一组已确认角度，保留已有明确选择。"""
+    quality = record.get("quality") or {}
+    automatic = _automatic_street_names(record)
+    saved = quality.get("street_export") or {}
+    return {Path(p).name: saved.get(Path(p).name,
+                Path(p).name in automatic)
+            for p in record.get("screenshots") or []
+            if isinstance(p, str) and is_street_photo(Path(p).name)}
+
+
 def _display_images(record, report):
-    """复用已排除人工否决、跨记录和重复像素的候选，只取补足三张所需的角度。"""
-    smarty, photos, oc = _record_images(record, report, strict=True)
-    if len(photos) < _MIN_PHOTOS and report.pending:
-        from .steps.streetview import _usable_street_image
-        for path in report.pending:
-            name = Path(path).name.lower()
-            # 旧版 photo_sv 前缀也用于诊断文件，只接受已知的街景命名方式。
-            if "_photo_sv" in name and not re.fullmatch(
-                    r"r\d+_photo_sv(?:_?imp\d+|\d+|_-?[\d.]+_-?[\d.]+_\d+_[\w-]+_\d+)"
-                    r"\.(?:png|jpe?g|webp)", name):
-                continue
-            if _usable_street_image(path):
-                report.shown_pending.append(path)
-                if len(photos) + len(report.shown_pending) >= _MIN_PHOTOS:
-                    break
-        report.pending = [p for p in report.pending if p not in report.shown_pending]
-    return smarty, [*photos, *report.shown_pending], oc
+    """自动展示目标楼有效角度，图片不足不能靠道路、遮挡图补数。"""
+    return _record_images(record, report, strict=True)
 
 
 def display_photos(record: dict) -> list[str]:
-    """可展示图。待核实街景仅补齐三张，不修改记录、选图或核验结论。"""
+    """展示已确认目标角度与原图，不修改核验结论或原有明确选择。"""
     return _display_images(record, _ImageReport())[1]
 
 
@@ -511,8 +562,8 @@ def _needs_photo(record):
 
 def _collection_running():
     from . import address_evidence
-    from .pipeline import task_running, recheck_status
-    return task_running() or recheck_status().get("running") or address_evidence.running()
+    from .pipeline import task_running
+    return task_running() or address_evidence.running()
 
 
 def _cancelled():
@@ -604,20 +655,18 @@ def _image_note(record, report, counts, pending, other=0, shown_pending=0):
     lines = [f"主表 {sm + ph + oc + other} 张，其中房源照片 {ph} 张"]
     if record.get("conclusion") == "通过" and ph - shown_pending < _MIN_PHOTOS:
         label = "展示不足" if ph < _MIN_PHOTOS else "展示已齐"
-        lines.insert(0, f"{label} {ph}/{_MIN_PHOTOS}，缺{_MIN_PHOTOS - ph}张")
+        lines.insert(0, f"{label} {ph}/{_MIN_PHOTOS}，缺{max(0, _MIN_PHOTOS - ph)}张")
         lines.insert(1, f"原图及已核实街景 {ph - shown_pending} 张，待核实街景 {shown_pending} 张")
     if other:
         lines.append(f"其他截图 {other} 张，不计入房源照片")
-    if pending:
-        lines.append(f"另有 {pending} 张街景未入选，见「待复核街景」")
-    elif report.pending and record.get("conclusion") != "通过":
+    if report.pending:
         lines.append(f"未入选街景 {len(report.pending)} 张，未导出")
     if not sm:
         lines.append("无可导出的 Smarty 截图")
     if not oc:
         lines.append(("查重使用同址缓存，" if "同址缓存" in (record.get("step4") or "") else "")
                      + "本条无可导出的查重截图")
-    for count, reason in ((report.excluded, "人工排除"), (report.foreign, "非本记录，已排除"),
+    for count, reason in ((report.excluded, "已排除"), (report.foreign, "非本记录，已排除"),
                           (report.missing, "文件缺失"), (report.unreadable, "图片加载失败"),
                           (report.errors, "无效地图截图"), (report.duplicates, "重复图已合并")):
         if count:
@@ -676,19 +725,6 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
         cell.border = thin
         ws.column_dimensions[get_column_letter(c)].width = width
     ws.row_dimensions[1].height = 22
-    review = None
-    if any(r.get("conclusion") == "通过" and report.pending for r, report in zip(records, reports)):
-        review = wb.create_sheet("待复核街景")
-        review.freeze_panes = "A2"
-        for col, (title, width) in enumerate((("主表序号", 12), ("记录 ID", 12), ("地址", 45),
-                                               ("候选序号", 12), ("未入选街景，不能作为通过依据", 36)), 1):
-            cell = review.cell(1, col, title)
-            cell.font = header_font
-            cell.fill = PatternFill("solid", fgColor="92400E")
-            cell.alignment = center
-            review.column_dimensions[get_column_letter(col)].width = width
-        review.row_dimensions[1].height = 24
-
     shortage = None
     for i, (r, (smarty, photos, oc)) in enumerate(zip(records, groups), 1):
         row = i + 1
@@ -724,7 +760,11 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
             n_ph += 1
             name = Path(p).name.lower()
             choices = (r.get("quality") or {}).get("street_export") or {}
-            if p in report.shown_pending:
+            if re.fullmatch(r"r\d+_photo_rendered\d+\.(?:png|jpe?g|webp)", name):
+                label = ws.cell(row, ph_start + k, "网页图片截图")
+                label.comment = Comment("官网同一挂牌中已加载的单张房源图片截图，非整页截图。", "核查系统")
+                label.alignment = Alignment(horizontal="center", vertical="bottom")
+            elif p in report.shown_pending:
                 shown_pending += 1
                 label = ws.cell(row, ph_start + k, "待核实")
                 label.comment = Comment("仅供展示，尚未核实为目标建筑，不计入合格图。", "核查系统")
@@ -743,20 +783,8 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
         report.unreadable += (len(smarty) + len(photos) + len(oc) + len(report.other)
                               - n_sm - n_ph - n_oc - n_other)
         pending = 0
-        if review is not None and r.get("conclusion") == "通过" and report.pending:
-            start = review.max_row + 1
-            for index, path in enumerate(report.pending, 1):
-                line = start + index - 1
-                for col, value in enumerate((i, r.get("id"), r.get("address", ""), index), 1):
-                    cell = review.cell(line, col, value)
-                    cell.alignment = left if col == 3 else center
-                    cell.border = thin
-                review.row_dimensions[line].height = _ROW_H * 0.75
-                pending += _embed(review, 5, line, path)
-            report.unreadable += len(report.pending) - pending
         if not photos:
-            label = f"无入选图，另有 {pending} 张待复核" if pending else "无房源照片"
-            ws.cell(row, ph_start, label).alignment = left
+            ws.cell(row, ph_start, "无有效入选图").alignment = left
         note = _image_note(r, report, (n_sm, n_ph, n_oc), pending, n_other, shown_pending)
         qualified = n_ph - shown_pending
         short = r.get("conclusion") == "通过" and qualified < _MIN_PHOTOS
@@ -775,7 +803,7 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
                     header.alignment = center
                     shortage.column_dimensions[get_column_letter(col)].width = width
             shortage.append([i, r.get("id"), r.get("address", ""), qualified, _MIN_PHOTOS - qualified, note,
-                             n_ph, _MIN_PHOTOS - n_ph, shown_pending,
+                             n_ph, max(0, _MIN_PHOTOS - n_ph), shown_pending,
                              "展示不足" if n_ph < _MIN_PHOTOS else "展示已齐，核实不足"])
             line = shortage.max_row
             link = shortage.cell(line, 1)
@@ -790,9 +818,6 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
             cell.fill = PatternFill("solid", fgColor="FEF3C7")
         cell.border = thin
         cell.alignment = left
-        if pending:
-            cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"'{review.title}'!A{start}")
-            cell.font = Font(name="Arial", size=11, color="1D4ED8", underline="single")
         ws.row_dimensions[row].height = max(96 if shown_pending else _ROW_H * 0.75, 17 * len(note.splitlines()))
 
     if shortage is not None:

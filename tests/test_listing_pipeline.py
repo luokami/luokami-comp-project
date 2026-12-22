@@ -23,7 +23,7 @@ class ListingPipelineTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(pipeline, "SourceQueue", _FastSourceQueue))
         # 该组仅模拟图像判定。照片数量边界另由 test_pass_photo_gate 验证。
-        self.enterContext(patch.object(pipeline, "_display_photo_count", return_value=3))
+        self.enterContext(patch.object(pipeline, "_approval_photo_count", return_value=3))
         real_reads = pipeline.SourceReads
         self.enterContext(patch.object(pipeline, "SourceReads", side_effect=lambda *a, **kw: real_reads(
             SharedPacing(False), gaps={}, vendor_gaps={}, jitter=0, window_limits={})))
