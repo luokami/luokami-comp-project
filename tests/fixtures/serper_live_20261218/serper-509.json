@@ -1,0 +1,25 @@
+{
+  "who": {
+    "first": "Bryan",
+    "last": "Norcott",
+    "name": "Bryan Norcott",
+    "company": "Newmark",
+    "domain": "nmrk.com",
+    "city": "Los Angeles",
+    "state": "CA",
+    "phone": ""
+  },
+  "query": "\"Bryan Norcott\" \"Newmark\" \"Los Angeles\" \"CA\" email",
+  "organic": [
+    {
+      "title": "Los Angeles - Downtown",
+      "snippet": "Los Angeles - Downtown. 515, Flower Street, Suite 4850. Los Angeles, CA 90071. t +1.213.596.2222. Contact Us. Newmark Los Angeles Downtown ... Bryan Norcott - ...",
+      "link": "https://www.nmrk.com/offices/los-angeles-downtown/people"
+    },
+    {
+      "title": "Bryan Norcott | Newmark Pacific | Los Angeles, CA",
+      "snippet": "Executive Managing Director. Newmark Pacific. Los Angeles, CA 90071. P: (213) 298-3595. Executive Managing Director for Newmark focusing on landlord leasing, ...",
+      "link": "https://www.loopnet.com/commercial-real-estate-brokers/profile/bryan-norcott/zwl0cpwb"
+    }
+  ]
+}
