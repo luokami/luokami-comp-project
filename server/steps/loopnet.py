@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from .. import browser, config
 from ..addrutil import CITY_STATE_ZIP, listing_parts, matches_location, same_building
+from ..source_recovery import ReadDeferred
 from ..terms_quality import AREA_UNIT, NUMBER, is_fee_label, monthly_price, raw_quote, rent_part
 from .contact_quality import extract_profile_url, personal_name, sanitize_contact
 from .listing_phone import ambiguous_contacts, supplement_phone
@@ -401,6 +402,7 @@ _STATE = config.DATA_DIR / "loopnet_state.json"
 _throttle_lock = threading.Lock()
 _state_lock = threading.Lock()
 _last_req = {"t": 0.0, "n": 0}
+_pending_read = None
 
 
 def _load_state() -> dict:
@@ -421,27 +423,72 @@ def _save_state(d: dict) -> None:
         pass
 
 
+def _intervals(blocks):
+    factor = 1 + min(int(blocks), 3) * 0.6
+    gap = _MIN_GAP * factor + random.uniform(0, _JITTER * factor)
+    cooldown = (_COOL + random.uniform(0, 15)) * factor if (_last_req["n"] + 1) % _BURST == 0 else 0
+    return gap, cooldown
+
+
+def _start_read(state):
+    _last_req["n"] += 1
+    _last_req["t"] = time.time()
+    state["reqs"] = int(state.get("reqs", 0)) + 1
+    _save_state(state)
+
+
+def read_delay() -> float:
+    """同一轮等待只抽取一次间隔。查询本身不占用请求次数。"""
+    global _pending_read
+    if not _throttle_lock.acquire(blocking=False):
+        return 0.2
+    try:
+        with _state_lock:
+            blocks = _load_state().get("blocks", 0)
+        key = (_last_req["n"], _last_req["t"], blocks)
+        now = time.time()
+        if _pending_read is None or _pending_read[0] != key:
+            gap, cooldown = _intervals(blocks)
+            # 长间隔从上次实际请求计时，与外层403冷却重叠，不能到期后重新起算。
+            _pending_read = (key, _last_req["t"] + gap + cooldown)
+        return max(0.0, _pending_read[1] - now)
+    finally:
+        _throttle_lock.release()
+
+
+def _claim_scheduled():
+    global _pending_read
+    if not _throttle_lock.acquire(blocking=False):
+        raise ReadDeferred(0.2)
+    try:
+        with _state_lock:
+            state = _load_state()
+            key = (_last_req["n"], _last_req["t"], state.get("blocks", 0))
+            if _pending_read is None or _pending_read[0] != key:
+                raise ReadDeferred(0.2)
+            wait = _pending_read[1] - time.time()
+            if wait > 0:
+                raise ReadDeferred(max(0.2, wait))
+            _pending_read = None
+            _start_read(state)
+    finally:
+        _throttle_lock.release()
+
+
 def _throttle() -> None:
-    """串行限制请求，记录拒绝次数以延长后续间隔。"""
+    """独立调用仍按原间隔等候，任务调度路径改用 read_delay。"""
     with browser.cooperative_lock(_throttle_lock, "等待LoopNet限速队列"):
         with _state_lock:
-            st = _load_state()
-        factor = 1 + min(int(st.get("blocks", 0)), 3) * 0.6      # 最多放慢到 2.8 倍
-        gap = _MIN_GAP * factor + random.uniform(0, _JITTER * factor)
+            gap, cooldown = _intervals(_load_state().get("blocks", 0))
         wait = _last_req["t"] + gap - time.time()
         if wait > 0:
             with browser.read_wait("LoopNet请求间隔", wait):
                 browser.interruptible_sleep(wait)
-        _last_req["n"] += 1
-        if _last_req["n"] % _BURST == 0:
-            cooldown = (_COOL + random.uniform(0, 15)) * factor
+        if cooldown:
             with browser.read_wait("LoopNet限流冷却", cooldown):
                 browser.interruptible_sleep(cooldown)
-        _last_req["t"] = time.time()
         with _state_lock:
-            st = _load_state()
-            st["reqs"] = int(st.get("reqs", 0)) + 1
-            _save_state(st)
+            _start_read(_load_state())
 
 
 def _record_block() -> None:
@@ -484,15 +531,18 @@ def _parse_total_pages(page) -> int:
 
 
 def search_candidates(city: str, state: str, price_min: int, price_max: int,
-                      limit: int = 6, tag: str = "search", page: int = 1) -> dict:
+                      limit: int = 6, tag: str = "search", page: int = 1, *, _scheduled=False) -> dict:
     """直接打开搜索页，确认有挂牌后再解析分页。"""
     from ..store import listing_key
     page_no = max(int(page or 1), 1)
     url = _search_url(city, state, price_min, price_max, page_no)
     page = None
     try:
+        if _scheduled:
+            _claim_scheduled()
+        else:
+            _throttle()
         page = browser.new_listing_page()
-        _throttle()
         cards, meta = listing_access.search_page(page, "LoopNet", url, _LIKING_JS,
                                                  f"{tag}_loopnet")
         if not cards:
@@ -509,6 +559,8 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
                     "message": f"LoopNet 第 {page_no} 页超出末页"
                                f"（站点回落到第 {info['actual']} 页）",
                     "candidates": [], **meta, "total_pages": max(page_no - 1, 0)}
+    except ReadDeferred:
+        raise
     except Exception as e:
         return listing_access.navigation_error("LoopNet", e)
     finally:
@@ -689,7 +741,7 @@ def _photo_urls(page):
     return urls
 
 
-def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
+def fetch_broker_info(listing_url: str, *, screenshot=False, _scheduled=False) -> dict:
     """单次受限导航。被拒后立即停止，不展开表格、不点击询盘。"""
     page = None
     empty = dict(address="", spaces=[], price="", phone="", agent="", email="", area="")
@@ -698,7 +750,10 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
         if (target.scheme != "https" or target.netloc.lower() not in {"www.loopnet.com", "loopnet.com"}
                 or not re.fullmatch(r"/listing/(?:[^/]+/)?\d+/?", target.path, re.I)):
             return {**empty, "unverified_address": True}
-        _throttle()
+        if _scheduled:
+            _claim_scheduled()
+        else:
+            _throttle()
         if browser.stop_requested():
             return {**empty, "status": "fail"}
         page = browser.new_listing_page()
@@ -728,6 +783,8 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
         if not listing_access.same_detail(page.url, listing_url):
             return {**empty, "unverified_address": True}
         return info
+    except ReadDeferred:
+        raise
     except Exception as exc:
         return {**empty, **listing_access.navigation_error("LoopNet", exc)}
     finally:

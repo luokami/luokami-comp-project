@@ -11,6 +11,9 @@ ADDRESS = "123 Example St Ste 101, Birmingham, AL 35203"
 OC_PASS = dict(status="pass", message="Found 5 companies ≤ 5，查重通过")
 SUSPECT = dict(status="suspect", message="AI 判定=suspect 树木遮挡",
                detail={"conclusion": "suspect"})
+CLEAR = dict(status="pass", message="AI 判定=pass 一张清晰角度基本对应",
+             detail={"conclusion": "pass", "valid_views": [2], "best_view": 2,
+                     "listing_use": "unknown"})
 
 
 class FourStatusPipelineTests(unittest.TestCase):
@@ -29,12 +32,22 @@ class FourStatusPipelineTests(unittest.TestCase):
             spaces=[fixtures.suite(101, 800, monthly, use_type=use)]),
             phone="205-555-0134", email="avery@example.org")
 
-    def test_completed_comparison_keeps_original_uncertainty_and_reason(self):
+    def test_completed_uncertain_comparison_is_rejected_without_archiving(self):
         row = self.listing()
-        self.assertEqual(row["conclusion"], "通过", row["notes"])
+        self.assertEqual(row["conclusion"], "不通过", row["notes"])
         self.assertEqual(row["step3"], "suspect：" + SUSPECT["message"])
-        self.assertIn("AI证据不足", row["quality"]["visual_acceptance"])
-        self.assertIn(row["quality"]["visual_acceptance"], row["notes"])
+        self.assertIn("无法确认同楼", row["notes"])
+        self.assertNotIn("visual_acceptance", row["quality"])
+        self.assertIsNone(row["quality"]["verification"]["street"])
+        self.assertEqual(store.count_known(), 0)
+
+    def test_one_clear_matching_view_passes_despite_other_obstructed_angles(self):
+        street = dict(CLEAR, detail={**CLEAR["detail"], "view_checks": [
+            {"view": 1, "scene": "blocked"}, {"view": 2, "scene": "facade"},
+            {"view": 3, "scene": "road"}]},
+            business={"status": "pass", "coverage": "partial"})
+        row = self.listing(street)
+        self.assertEqual(row["conclusion"], "通过", row["notes"])
         self.assertEqual(store.count_known(), 1)
 
     def test_downgraded_conflicts_and_independent_failures_never_pass(self):
@@ -64,10 +77,10 @@ class FourStatusPipelineTests(unittest.TestCase):
         self.assertEqual(pipeline._visual_decision(ADDRESS, result, OC_PASS)[0], "不通过")
         failed = dict(result, message="经营核查 缺少挂牌原图 | DeepSeek 对比调用失败: timeout")
         self.assertEqual(pipeline._visual_decision(ADDRESS, failed, OC_PASS, office_verified=True)[0], "待重试")
-        self.assertEqual(self.listing(result)["conclusion"], "通过")
+        self.assertEqual(self.listing(result)["conclusion"], "不通过")
 
     def test_no_visual_office_evidence_does_not_skip_use_gate(self):
-        row = self.listing(use="Office / Retail")
+        row = self.listing(CLEAR, use="Office / Retail")
         self.assertEqual(row["conclusion"], "不通过")
         self.assertIn("用途证据", row["notes"])
 
@@ -83,13 +96,14 @@ class FourStatusPipelineTests(unittest.TestCase):
                 evidence.conflicts.append("同套间报价冲突")
 
         with patch.object(pipeline.Evidence, "compare", late_conflict):
-            row = self.listing()
+            row = self.listing(CLEAR)
         self.assertEqual(row["conclusion"], "不通过")
         self.assertIn("同套间报价冲突", row["notes"])
         self.assertEqual(store.count_known(), 0)
 
     def retry(self, row, phase="verify34", listing_detail=None):
         self.assertEqual(row["conclusion"], "待重试", row["notes"])
+        pipeline.streetview.check_street_view.return_value = CLEAR
         unrelated = store.insert_record(dict(address="95 Other St, Birmingham, AL 35203",
                                               source="crexi", conclusion="核查中"))
         old = store.get_record(unrelated)
@@ -130,14 +144,17 @@ class FourStatusPipelineTests(unittest.TestCase):
         pipeline.streetview.check_street_view.assert_called_once()
         self.assertEqual(pipeline.opencorporates.check_duplicates.call_count, 2)
 
-    def test_retry_oc_only_keeps_completed_suspect_without_rebilling_ai(self):
+    def test_retry_after_oc_failure_recaptures_uncertain_street(self):
         pipeline.opencorporates.check_duplicates.side_effect = [TimeoutError(), OC_PASS]
         row = self.listing()
+        # 兼容以前把 suspect 存为可复用证据的历史断点。
+        saved = dict(row["quality"]["verification"], street=SUSPECT)
+        store.update_record(row["id"], quality=dict(row["quality"], verification=saved))
         current = self.retry(row)
-        self.assertEqual(current["step3"], row["step3"])
-        self.assertIn("AI证据不足", current["quality"]["visual_acceptance"])
+        self.assertNotEqual(current["step3"], row["step3"])
+        self.assertNotIn("visual_acceptance", current["quality"])
         pipeline.smarty.verify_address.assert_called_once()
-        pipeline.streetview.check_street_view.assert_called_once()
+        self.assertEqual(pipeline.streetview.check_street_view.call_count, 2)
 
     def test_retry_street_only_after_technical_failure(self):
         row = self.listing(dict(status="suspect", message="DeepSeek 对比调用失败: timeout"))

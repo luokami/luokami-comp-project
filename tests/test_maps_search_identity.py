@@ -51,7 +51,7 @@ class MapsSearchIdentityTests(unittest.TestCase):
     def test_open_address_keeps_the_already_verified_pin(self):
         self.goto.side_effect = lambda page, url, **kwargs: setattr(page, "url", "/maps/search/?query=address")
         self.page.wait_for_url.side_effect = AssertionError("不得再次等待并覆盖已核实坐标")
-        self.page.evaluate.return_value = "You're seeing a limited view of Google Maps"
+        self.page.evaluate.return_value = "Google Maps"
         preview = self.page.locator.return_value.first.locator.return_value.first
         preview.get_attribute.return_value = "https://example.test/?panoid=" + "a" * 22
         camera = (43.4932123, -112.0393015, 200, "a" * 22)
@@ -61,6 +61,23 @@ class MapsSearchIdentityTests(unittest.TestCase):
             result = sv._open_address_view(self.page, self.address)
         self.assertEqual(result[4], self.pin)
         self.page.wait_for_url.assert_not_called()
+
+    def test_late_limited_after_place_navigation_stops_before_wait_or_preview(self):
+        limited = False
+
+        def navigate(page, url, **kwargs):
+            nonlocal limited
+            page.url = self.final_url()
+            limited = True
+
+        self.goto.side_effect = navigate
+        self.page.evaluate.side_effect = lambda script: (
+            [self.item()] if "querySelectorAll" in script else
+            "limited view of Google Maps" if limited else "Google Maps")
+        with self.assertRaises(sv.GoogleMapsLimitedError):
+            sv._open_search_place(self.page, self.address, self.curb)
+        self.page.wait_for_url.assert_not_called()
+        self.page.locator.assert_not_called()
 
     def test_distinct_nearby_matches_are_not_guessed(self):
         self.assertIsNone(self.select([self.item(), self.item("second", (43.4931, -112.0394))]))

@@ -23,6 +23,8 @@ class SourceQueue:
     def _waiting(self, source, item):
         if "_preloaded_detail" in item or item.get("detail_loaded"):
             return False
+        if self._recovery.read_busy(source):
+            return True
         if self._recovery.peek(source) is not None:
             return True
         # 预读结束的房源可继续核价、读图、查地址，不为下一次站点请求等待。

@@ -65,16 +65,17 @@ class FutureChecks(unittest.TestCase):
         self.assertEqual(self.case.rerun(high=5000), row)
         pipeline.smarty.verify_address.assert_called_once()
 
-    def test_only_visual_uncertainty_passes_and_preserves_original_ai_result(self):
+    def test_completed_visual_uncertainty_rejects_without_manual_review(self):
         visual = result("suspect", "AI 判定=suspect 证据不足")
         visual["detail"] = {"listing_use": "office", "conclusion": "suspect"}
         pipeline.streetview.check_street_view.return_value = visual
         pipeline.opencorporates.check_duplicates.return_value = result("pass", "Found 5 companies")
         row = self.case.initial(budget=4000)
-        self.assertEqual(row["conclusion"], "通过")
+        self.assertEqual(row["conclusion"], "不通过")
         self.assertIn("suspect", row["step3"])
-        self.assertIn("证据不足", row["quality"]["visual_acceptance"])
-        self.assertEqual(store.count_known(), 1)
+        self.assertIn("证据不足", row["notes"])
+        self.assertNotIn("visual_acceptance", row["quality"])
+        self.assertEqual(store.count_known(), 0)
         self.assertEqual(self.case.rerun(high=4000), row)
 
     def test_manual_override_prevents_reclaim(self):

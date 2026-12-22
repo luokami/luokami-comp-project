@@ -13,7 +13,7 @@ def panorama(lat, lon, heading, pano):
 class StreetTargetTests(unittest.TestCase):
     def test_retry_empty_or_timeout_with_fresh_page(self):
         for failure in ([], sv.PlaywrightTimeout("slow")):
-            with patch.object(sv, "new_page", side_effect=[1, 2]), patch.object(sv, "safe_close") as close, \
+            with patch.object(sv, "new_maps_page", side_effect=[1, 2]), patch.object(sv, "close_maps_page") as close, \
                     patch.object(sv, "_capture_street_views", side_effect=[failure, ["ok"]]) as take:
                 self.assertEqual(sv._read_maps("120 Bishops Way, Ste #110, Brookfield WI 53005-0017", "r", []), ["ok"])
                 take.assert_called_with(2, "120 Bishops Way, Brookfield WI 53005", "r")
@@ -21,7 +21,7 @@ class StreetTargetTests(unittest.TestCase):
 
     def test_no_more_than_one_retry_or_none_when_blocked(self):
         for self.blocked in (False, True):
-            with patch.object(sv, "new_page"), patch.object(sv, "safe_close"), \
+            with patch.object(sv, "new_maps_page"), patch.object(sv, "close_maps_page"), \
                     patch.object(sv, "_capture_street_views", return_value=[]) as take:
                 result = sv._read_maps("123 Main St", "r", [])
                 self.assertEqual(take.call_count, 1 if self.blocked else 2)
@@ -31,6 +31,10 @@ class StreetTargetTests(unittest.TestCase):
                     self.assertEqual(result["status"], "suspect")
 
     def setUp(self):
+        from tests.maps_capture_fixture import inline_capture
+        self.enterContext(patch.object(sv, "_execute_maps_capture", side_effect=inline_capture))
+        self.enterContext(patch.object(sv, "_MAPS_COOLDOWNS", {}))
+        self.enterContext(patch.object(sv, "_MAPS_FAILURE_STREAK", 0))
         self.page = Mock()
         self.goto = Mock()
         self.shot = Mock(side_effect=lambda page, tag: tag)
@@ -124,16 +128,17 @@ class StreetTargetTests(unittest.TestCase):
         self.assertEqual(self.goto.call_count, 1)
         self.shot.assert_not_called()
 
-    def test_limited_search_can_still_use_a_verified_nearby_panorama(self):
+    def test_limited_search_stops_before_geocoding_or_panorama_navigation(self):
         self.page.url = "/maps/search/?query=address"
         self.page.evaluate.return_value = "You're seeing a limited view of Google Maps. See more"
         self.page.wait_for_url.side_effect = sv.PlaywrightTimeout("no automatic place")
-        with patch.object(sv, "_geocode", return_value=(35.0002, -118)), \
-                patch.object(sv, "_view_near", return_value=(35, -118, 180, "valid")):
-            result = sv._open_address_view(self.page, "address")
-        self.assertEqual(result, (35, -118, 0, "valid", (35.0002, -118)))
+        with patch.object(sv, "_geocode") as geocode, patch.object(sv, "_view_near") as nearby:
+            with self.assertRaises(sv.GoogleMapsLimitedError):
+                sv._open_address_view(self.page, "address")
+        geocode.assert_not_called()
+        nearby.assert_not_called()
 
-    def test_failed_limited_search_reports_access_issue_after_fallback(self):
+    def test_limited_search_reports_access_issue_without_fallback(self):
         self.page.url = "/maps/search/?query=address"
         self.page.evaluate.return_value = "You’re seeing a limited view of Google Maps. See more"
         self.page.wait_for_url.side_effect = sv.PlaywrightTimeout("no automatic place")
@@ -141,11 +146,11 @@ class StreetTargetTests(unittest.TestCase):
                 patch.object(sv, "_view_near", return_value=None) as nearby:
             with self.assertRaises(sv.GoogleMapsLimitedError):
                 sv._open_address_view(self.page, "address")
-        nearby.assert_called_once_with(self.page, (35.0002, -118))
+        nearby.assert_not_called()
 
     def test_limited_capture_stops_without_a_second_page(self):
         from server.pipeline import _street_unavailable
-        with patch.object(sv, "new_page"), patch.object(sv, "safe_close") as close, \
+        with patch.object(sv, "new_maps_page"), patch.object(sv, "close_maps_page") as close, \
                 patch.object(sv, "_capture_street_views", side_effect=sv.GoogleMapsLimitedError("受限视图")) as take:
             result = sv._read_maps("address", "r1084", ["original.jpg"])
         self.assertEqual(take.call_count, 1)
@@ -165,9 +170,8 @@ class StreetTargetTests(unittest.TestCase):
                 sv._open_address_view(self.page, "address")
 
     def test_address_evidence_reports_limited_view_and_closes_page(self):
-        from server import browser
-        with patch.object(browser, "new_page_in", return_value=self.page), \
-                patch.object(sv, "safe_close") as close, \
+        with patch.object(sv, "new_maps_page", return_value=self.page), \
+                patch.object(sv, "close_maps_page") as close, \
                 patch.object(sv, "_capture_street_views", side_effect=sv.GoogleMapsLimitedError("受限视图")):
             result = sv.capture_address_main("address")
         self.assertEqual(result["status"], "suspect")

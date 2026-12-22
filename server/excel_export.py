@@ -5,14 +5,17 @@
       [smarty截图1..N][房源照片1..N][查重截图1..N] | 邮箱 | 数据源
   截图列按本批记录中各类图片的最大数量动态展开：记录里有多少张可用截图
   就导多少张，每张独占一列，不再封顶 4 张，也不会互相重叠。
-  房源照片包括来源图、入选街景和旧版留存的未复筛街景。
-  通过记录的待复核街景仅供复核，单列工作表，不作为通过依据。
+  主表优先展示挂牌原图及已核实街景，不足三张可用同记录街景补位，明确标注待核实。
+  用于补位的街景不计入合格图，余下候选单列工作表。
 """
 import mimetypes
 import re
+import threading
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Windows 的 mimetypes 默认不认 .webp，openpyxl 保存时会 KeyError: '.webp'
 # （设备三实测导出 500）。注册一次，配合 _embed 里把 webp 转 PNG 双保险。
@@ -24,8 +27,9 @@ from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.hyperlink import Hyperlink
+from PIL import Image as PILImage
 
-from . import config, proxy_runtime, store
+from . import config, proxy_runtime, shot_paths, store
 from . import browser
 from .photo_quality import dedupe_photos
 
@@ -98,9 +102,12 @@ def _source_display(source: str) -> str:
     return _SOURCE_NAMES.get(s, s.upper() if s else "")
 
 
-# 新版用 maps_review 表示待复核，只有 photo_sv_ok 可作为合格街景导出。
+# maps_review 是未入选视角；只有已确认的目标角度或原有明确选择可自动导出。
 # 旧版其他视角只带时间戳，新版还记录经纬度、方向和全景 ID。
 _MAP_SHOT = re.compile(r"^r\d+_(?:maps|streetview)(?:_|\.|$)", re.I)
+_MIN_PHOTOS = 3
+_ORIGINAL = re.compile(r"r\d+_photo\d+\.(?:png|jpe?g|webp|gif)", re.I)
+_APPROVED = re.compile(r"r\d+_photo_sv_ok_-?[\d.]+_-?[\d.]+_\d+_[\w-]+_\d+\.(?:png|jpe?g|webp)", re.I)
 _STREET_VIEW = re.compile(
     r"r\d+_(?:maps(?:_retry)?|streetview)_"
     r"(?:-?[\d.]+_-?[\d.]+_\d+_[\w-]+_)?\d+\.png", re.I)
@@ -114,6 +121,9 @@ def is_street_photo(name: str) -> bool:
 @dataclass
 class _ImageReport:
     pending: list = field(default_factory=list)
+    shown_pending: list = field(default_factory=list)
+    other: list = field(default_factory=list)
+    matched: set = field(default_factory=set)
     excluded: int = 0
     missing: int = 0
     foreign: int = 0
@@ -122,13 +132,14 @@ class _ImageReport:
     unreadable: int = 0
 
 
-def _classify_shots(screenshots: list, street_export=None, *, report=None, record_id=None, archived=()) -> tuple:
+def _classify_shots(screenshots: list, street_export=None, *, report=None, record_id=None,
+                    archived=(), strict=False) -> tuple:
     """按记录顺序保留网页中的图片，每个文件只导一次，排除地图错误页。"""
     smarty, photos, oc = [], [], []
     report = report or _ImageReport()
     seen = set()
     for p in screenshots or []:
-        if not p:
+        if not p or not isinstance(p, (str, Path)):
             continue
         path = Path(p)
         if path in seen:
@@ -137,17 +148,28 @@ def _classify_shots(screenshots: list, street_export=None, *, report=None, recor
         seen.add(path)
         low = path.name.lower()
         owner = re.match(r"^r(\d+)_", low)
-        if owner and record_id is not None and int(owner[1]) != record_id and path.name not in archived:
+        if owner and (strict or record_id is not None) and int(owner[1]) != record_id and path.name not in archived:
             report.foreign += 1
             continue
         chosen = is_street_photo(low) and isinstance(street_export, dict) and path.name in street_export
         if chosen and street_export[path.name] is not True:
             report.excluded += 1
             continue
-        if not path.is_file():
+        if not path.is_file() or (strict and path.is_symlink()):
             report.missing += 1
             continue
-        if chosen:
+        if strict and (chosen or _ORIGINAL.fullmatch(low) or _APPROVED.fullmatch(low)
+                       or path.name in report.matched):
+            try:
+                with PILImage.open(path) as image:
+                    image.load()
+            except Exception:
+                report.unreadable += 1
+                continue
+            photos.append(str(path))
+        elif strict and is_street_photo(low):
+            report.pending.append(str(path))
+        elif chosen:
             photos.append(p)
         elif "_maps_review_" in low:
             if is_street_photo(low):
@@ -159,12 +181,14 @@ def _classify_shots(screenshots: list, street_export=None, *, report=None, recor
                 photos.append(p)
             else:
                 report.errors += 1
-        elif "_photo_sv" in low:
+        elif not strict and "_photo_sv" in low:
             photos.append(p)
         elif "smarty" in low:
             smarty.append(p)
         elif "opencorp" in low:
             oc.append(p)
+        elif strict:
+            report.other.append(p)
         else:
             # photo* 以及任何未归类的可用截图都落到房源照片区，保证全导。
             photos.append(p)
@@ -172,9 +196,11 @@ def _classify_shots(screenshots: list, street_export=None, *, report=None, recor
     # 挂牌原图仍择优保留高清版本，两类图片按原记录中的位置交错展示。
     street = [p for p in photos if is_street_photo(Path(p).name)]
     if street:
-        keep = set(dedupe_photos(street, exact_only=True))
+        keep = set(street if strict else dedupe_photos(street, exact_only=True))
         keep.update(dedupe_photos([p for p in photos if p not in street]))
         unique = [p for p in photos if p in keep]
+        if strict:
+            unique = dedupe_photos(unique, exact_only=True)
     else:
         unique = dedupe_photos(photos)
     report.duplicates += len(photos) - len(unique)
@@ -187,6 +213,124 @@ def _classify_shots(screenshots: list, street_export=None, *, report=None, recor
     return smarty, unique, oc
 
 
+def _confirmed_views(record, archived):
+    """仅从同址、同挂牌的已核查证据恢复明确匹配的编号，禁止按顺序或最佳视角猜测。"""
+    verification = (record.get("quality") or {}).get("verification")
+    if (not isinstance(verification, dict) or not record.get("address") or not record.get("listing_url")
+            or any(verification.get(k) != record.get(k) for k in ("address", "listing_url"))):
+        return []
+    street = verification.get("street")
+    if not isinstance(street, dict) or street.get("status") != "pass":
+        return []
+    detail = street.get("detail")
+    if not isinstance(detail, dict):
+        return []
+    matched, files = detail.get("matched_views"), detail.get("view_files")
+    if not isinstance(matched, list) or not isinstance(files, dict):
+        return []
+    paths = [files.get(str(i)) for i in matched if type(i) is int and i > 0]
+    # 核查快照可能来自旧电脑；只认当前记录已有路径或经本机截图目录校验的文件。
+    existing = {Path(p).name: p for p in record.get("screenshots") or [] if isinstance(p, str)}
+    local = shot_paths.local_shots(record.get("id"), paths, config.SHOTS_DIR, archived)
+    by_name = {Path(p).name: p for p in local}
+    by_name.update(existing)
+    trusted = _automatic_street_names(dict(record, screenshots=list(by_name.values())))
+    return [by_name[Path(p).name] for p in paths if isinstance(p, str)
+            and Path(p).name in by_name and Path(p).name in trusted]
+
+
+def _record_images(record, report, *, strict):
+    quality = record.get("quality") or {}
+    archived = quality.get("archived_shots")
+    archived = archived if isinstance(archived, (tuple, list)) else ()
+    shots = list(record.get("screenshots") or [])
+    if strict:
+        matched = _confirmed_views(record, archived)
+        report.matched.update(Path(p).name for p in matched)
+        shots.extend(p for p in matched if p not in shots)
+    views = street_view_choices(dict(record, screenshots=shots))
+    saved = quality.get("street_export") or {}
+    choices = {name: chosen for name, chosen in views.items()
+               if chosen or name in saved or _APPROVED.fullmatch(name) or not strict}
+    return _classify_shots(shots, choices, report=report,
+                           record_id=record.get("id"), archived=archived, strict=strict)
+
+
+def qualifying_photos(record: dict) -> list[str]:
+    """本记录可读且不同的房源原图和已核实街景，与通过记录主表使用同一口径。"""
+    return _record_images(record, _ImageReport(), strict=True)[1]
+
+
+def _automatic_street_names(record):
+    """文件与判定必须一一绑定，旧好图不受另一轮遮挡图的判断影响。"""
+    available = {Path(p).name for p in record.get("screenshots") or [] if isinstance(p, str)}
+    selected = {name for name in available if _APPROVED.fullmatch(name)}
+    quality = record.get("quality") or {}
+    verification = quality.get("verification") or {}
+    if any(verification.get(k) not in (None, record.get(k)) for k in ("address", "listing_url")):
+        return set()
+    street = verification.get("street") or {}
+    detail = street.get("detail") or {}
+    bound = (all(record.get(k) and verification.get(k) == record.get(k)
+                 for k in ("address", "listing_url")) and street.get("status") == "pass"
+             and detail.get("conclusion") in (None, "pass"))
+    expected = re.match(r"^\s*(\d+)\s", record.get("address") or "")
+    observed = str(detail.get("visible_number") or "").strip()
+    conflict = (street.get("status") == "fail" or detail.get("conclusion") in ("suspect", "reject")
+                or detail.get("listing_use") == "non_office"
+                or bool(expected and observed.isdecimal() and observed != expected[1]))
+    files, choices = detail.get("view_files") or {}, quality.get("street_export") or {}
+    picked = detail.get("matched_views", detail.get("valid_views"))
+    picked = {i for i in picked if type(i) is int and i > 0} if isinstance(picked, list) else set()
+    checks = {}
+    for check in detail.get("view_checks") or []:
+        if isinstance(check, dict) and type(check.get("view")) is int:
+            checks.setdefault(check["view"], []).append(check)
+    for name in available:
+        linked = [int(i) for i, p in files.items() if str(i).isdigit() and int(i) > 0
+                  and isinstance(p, str) and Path(p).name.replace("_maps_review_", "_photo_sv_ok_")
+                  == name.replace("_maps_review_", "_photo_sv_ok_")]
+        rejected = conflict and bool(linked)
+        for index in linked:
+            items = checks.get(index, [])
+            if items:
+                number = str(items[0].get("number") or "").strip()
+                if (len(items) != 1 or items[0].get("scene") != "facade"
+                        or (expected and number.isdecimal() and number != expected[1])):
+                    rejected = True
+        if rejected:
+            selected.discard(name)
+        elif bound and any(i in picked for i in linked) and is_street_photo(name):
+            selected.add(name)
+    return {name for name in selected if choices.get(name) is not False}
+
+
+def automatic_street_views(record):
+    """只自动选已确认属于目标楼的角度，不能仅凭画面里有一栋楼。"""
+    return _automatic_street_names(record) if record.get("conclusion") == "通过" else set()
+
+
+def street_view_choices(record):
+    """网页默认勾选与导出采用同一组已确认角度，保留已有明确选择。"""
+    quality = record.get("quality") or {}
+    automatic = _automatic_street_names(record)
+    saved = quality.get("street_export") or {}
+    return {Path(p).name: saved.get(Path(p).name,
+                Path(p).name in automatic)
+            for p in record.get("screenshots") or []
+            if isinstance(p, str) and is_street_photo(Path(p).name)}
+
+
+def _display_images(record, report):
+    """自动展示目标楼有效角度，图片不足不能靠道路、遮挡图补数。"""
+    return _record_images(record, report, strict=True)
+
+
+def display_photos(record: dict) -> list[str]:
+    """展示已确认目标角度与原图，不修改核验结论或原有明确选择。"""
+    return _display_images(record, _ImageReport())[1]
+
+
 def _embed(ws, col_idx: int, row_idx: int, img_path: str) -> bool:
     """把图片内嵌到 (row_idx, col_idx) 单元格，等比缩放到 _IMG_W 宽。
     一张图一个独立列，不再做列内像素偏移，天然不会叠在图/列上。"""
@@ -197,7 +341,6 @@ def _embed(ws, col_idx: int, row_idx: int, img_path: str) -> bool:
         # openpyxl 对 webp 会转 PNG 数据，但 media 文件仍叫 .webp，
         # 保存时查 mimetypes '.webp' 抛 KeyError（Windows 实测导出 500）。
         # 这里先把 webp 转成真正的 PNG 再内嵌，扩展名和数据一致。
-        from PIL import Image as PILImage
         if Path(img_path).suffix.lower() == ".webp":
             from io import BytesIO
             with PILImage.open(img_path) as im:
@@ -229,11 +372,12 @@ def _image_layout(records: list, *, reports=None) -> tuple:
     每张图独占一列，列宽统一 _IMG_COL_W，因此永远不会叠在一起。
     """
     groups = []
+    n_other = 0
     for r in records:
-        quality = r.get("quality") or {}
         report = _ImageReport()
-        groups.append(_classify_shots(r.get("screenshots"), quality.get("street_export"), report=report,
-                                      record_id=r.get("id"), archived=quality.get("archived_shots") or ()))
+        groups.append(_display_images(r, report) if r.get("conclusion") == "通过"
+                      else _record_images(r, report, strict=False))
+        n_other = max(n_other, len(report.other))
         if reports is not None:
             reports.append(report)
     n_sm = max([len(g[0]) for g in groups] + [1])
@@ -244,10 +388,10 @@ def _image_layout(records: list, *, reports=None) -> tuple:
                + [f"smarty截图{k + 1}" for k in range(n_sm)]
                + [f"房源照片{k + 1}" for k in range(n_ph)]
                + [f"查重截图{k + 1}" for k in range(n_oc)]
-               + COLUMNS[11:] + ["图片说明"])
+               + COLUMNS[11:] + ["图片说明"] + [f"其他截图{k + 1}" for k in range(n_other)])
     widths = (_BASE_WIDTHS
               + [_IMG_COL_W] * (n_sm + n_ph + n_oc)
-              + _TAIL_WIDTHS + [44])
+              + _TAIL_WIDTHS + [44] + [_IMG_COL_W] * n_other)
 
     sm_start = 9
     ph_start = sm_start + n_sm
@@ -257,13 +401,14 @@ def _image_layout(records: list, *, reports=None) -> tuple:
     return groups, headers, widths, sm_start, ph_start, oc_start, email_col, source_col
 
 
+_BACKFILL_LOCK = threading.Lock()
 _BACKFILL_STATE = {"running": False, "done": 0, "total": 0, "stop": False,
-                   "mode": "", "ok": 0}
+                   "mode": "", "ok": 0, "results": []}
 
 
 def backfill_status() -> dict:
     """后台补图进度（/api/export 挂起前前端可轮询 /api/photo-backfill-status）。"""
-    return dict(_BACKFILL_STATE)
+    return {**_BACKFILL_STATE, "results": list(_BACKFILL_STATE["results"])}
 
 
 def _bprint(msg: str) -> None:
@@ -278,40 +423,109 @@ def _bprint(msg: str) -> None:
             pass
 
 
-def _backfill_one(r: dict, mode: str) -> list:
+def _paced_detail(url, recovery, reasons):
+    """同批次共享主流程的站点、厂商间隔；受限来源本轮停止，不等待长冷却。"""
+    from .pipeline import FEEDS
+    from .source_reads import detail_key
+
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    source = next((key for key, (_, _, domain) in FEEDS.items() if host == domain), "")
+    if not source or source == "cbre":
+        return {}
+    feed = FEEDS[source][0]
+    opts = {"_scheduled": True} if source == "loopnet" else {}
+    with closing(recovery.scheduled(source, lambda: feed.fetch_broker_info(url, **opts), _cancelled,
+                                    prepare_read=feed.read_delay if source == "loopnet" else None,
+                                    cache_key=detail_key(url), optional=True)) as reader:
+        deadline = time.monotonic() + 15
+        while not _cancelled():
+            try:
+                pause = next(reader)
+            except StopIteration as done:
+                info = done.value or {}
+                if info.get("blocked"):
+                    reasons.append("来源受限，本轮停用")
+                elif info.get("gone") or info.get("not_found"):
+                    reasons.append("原挂牌已失效")
+                elif info.get("shared_gallery") or info.get("is_campus"):
+                    reasons.append("共享图集未确认归属")
+                return info
+            if pause.resume_at > deadline or time.monotonic() >= deadline:
+                reasons.append("来源处于冷却或排队中")
+                break
+            while time.monotonic() < pause.resume_at and not _cancelled():
+                time.sleep(max(0, min(.25, pause.resume_at - time.monotonic())))
+    return {}
+
+
+def _backfill_one(r: dict, mode: str, *, recovery=None, reasons=None, allow_streetview=True) -> list:
     """按 mode 抓一条记录的展示图：source=数据源原图，streetview=街景兜底。"""
     from .steps import streetview
 
     rid = r["id"]
+    reasons = reasons if reasons is not None else []
     tag = f"r{rid}"
     if mode == "source":
         url = (r.get("listing_url") or "").strip()
         if not url:
+            reasons.append("缺少挂牌网址")
             return []
         # CBRE 写死走 Google 街景（2026-12-01 用户指定）：CBRE 详情页抓图
         # 不稳定（mediaassets.cbre.com 跨源限制），不再浪费时间去试
         src = (r.get("source") or "").strip().lower()
         if src == "cbre" or "cbre.com" in url.lower():
+            reasons.append("CBRE 仅使用街景")
             return []
         try:
-            return streetview.grab_listing_photos(url, tag=tag, address=r.get("address") or "") or []
-        except Exception:
+            options = {"fetch_detail": lambda u: _paced_detail(u, recovery, reasons)} if recovery else {}
+            return streetview.grab_listing_photos(url, tag=tag, address=r.get("address") or "", **options) or []
+        except Exception as exc:
+            reasons.append(f"原图读取异常（{type(exc).__name__}）")
             return []
     addr = (r.get("address") or "").strip()
     if not addr:
         return []
     # 从新电脑首次导出时也先核对来源。未经证实的街景只写入复核区。
-    photos = _backfill_one(r, "source")
+    photos = _backfill_one(r, "source", recovery=recovery, reasons=reasons)
     quality = r.get("quality") or {}
+    if r.get("conclusion") == "通过":
+        existing = qualifying_photos(r)
+        original = [p for p in existing if _ORIGINAL.fullmatch(Path(p).name)]
+        # 不保存原图的重复下载副本（每次下载都会创建新的文件名）。
+        additions = []
+        for photo in photos:
+            if (len(dedupe_photos([*original, *additions, photo])) > len(original) + len(additions)
+                    and len(dedupe_photos([*existing, *additions, photo], exact_only=True))
+                    > len(existing) + len(additions)):
+                additions.append(photo)
+        photos = additions
+        if not photos and not reasons:
+            reasons.append("来源无新增可用原图")
+        refs = [*original, *photos]
+        if len(refs) >= _MIN_PHOTOS or _cancelled():
+            return photos
+        # 已有街景候选或人工取舍时，只补原图，避免重复付费或重新选回已排除视角。
+        if _has_street_history(r) or any(is_street_photo(Path(p).name) for p in existing):
+            reasons.append("已有街景，仅补原图，未重复识图")
+            return photos
+        if not refs and (r.get("source") or "").lower() != "cbre":
+            reasons.append("无原图可用于同楼核对")
+            return photos
+    else:
+        refs = photos
+    if not allow_streetview or _has_street_history(r):
+        return photos
     try:
         result = streetview.check_street_view(
-            addr, tag=tag, photos=photos,
+            addr, tag=tag, photos=refs,
             require_original=(r.get("source") or "").lower() not in ("", "cbre"),
             shared_gallery=bool(quality.get("shared_gallery") or quality.get("building_source")))
         if result["status"] != "pass":
+            reasons.append("街景未能核实")
             _bprint(f"  [街景] #{rid} {result.get('message', '未能确认目标建筑')}")
         return [p for p in [*photos, result.get("screenshot"), *(result.get("extra_shots") or [])] if p]
     except Exception as exc:
+        reasons.append(f"街景异常（{type(exc).__name__}）")
         _bprint(f"  [街景] #{rid} 核查异常（{type(exc).__name__}），保留已获取的挂牌原图")
         return photos
 
@@ -322,122 +536,136 @@ def _has_photo(record):
                for p in record.get("screenshots") or [] if p)
 
 
+def _has_street_history(record):
+    quality = record.get("quality") or {}
+    verification = quality.get("verification")
+    street = verification.get("street") if isinstance(verification, dict) else {}
+    detail = street.get("detail") if isinstance(street, dict) else {}
+    return bool(quality.get("street_export") or (isinstance(detail, dict) and detail.get("view_files"))) or any(
+        is_street_photo(Path(p).name) for p in record.get("screenshots") or [] if p)
+
+
 def _needs_photo(record):
+    if record.get("conclusion") == "通过":
+        if len(display_photos(record)) >= _MIN_PHOTOS:
+            return False
+        if _has_street_history(record):
+            url = (record.get("listing_url") or "").strip().lower()
+            return bool(url and "cbre.com" not in url and (record.get("source") or "").strip().lower() != "cbre")
+        return True
     # 尚待人工确认的街景不算展示图，也不要每次导出都重新调用付费识图。
     return not _has_photo(record) and not any(
         "_maps_review_" in Path(p).name.lower() and Path(p).is_file()
         for p in record.get("screenshots") or [] if p)
 
 
-def _backfill_parallel(records: list) -> None:
-    """只为没有可用照片或街景的记录补拍，不从目录猜测图片归属。"""
-    import queue as _queue
-    import threading
+def _collection_running():
+    from . import address_evidence
+    from .pipeline import task_running, recheck_status
+    return task_running() or recheck_status().get("running") or address_evidence.running()
 
-    remaining = [r for r in records if _needs_photo(r) and (r.get("address") or "").strip()]
+
+def _cancelled():
+    return _BACKFILL_STATE["stop"] or _collection_running()
+
+
+def _backfill_parallel(records: list, *, allow_streetview=False) -> None:
+    """沿用原入口，单工人逐条补图，不与主任务争用浏览器。"""
+    from .source_reads import SourceReads
+    from .source_recovery import SourceRecovery
+
+    recovery = SourceRecovery(delays=(), scheduler=SourceReads())
+    remaining = {r["id"]: r for r in records if (r.get("address") or "").strip() and _needs_photo(r)}
     total = len(remaining)
-    _BACKFILL_STATE["total"] = total
+    _BACKFILL_STATE.update(total=total, done=0, ok=0, results=[])
     if not total:
         return
-
-    n_workers = 3
-    q = _queue.Queue()
-    for r in remaining:
-        q.put(r)
-    lock = threading.Lock()
-    _bprint(f"[导出兜底] {len(remaining)} 条记录无可用展示图，后台并行补抓开始"
-            f"（{n_workers} 线程核对来源与 Google 街景）...")
-
-    def worker(wid: int) -> None:
-        ns = f"_photo_w{wid + 1}"  # 不占用主任务的 _w2 / _w3 / _w4 配置目录。
-        browser.set_worker_ns(ns)
-        try:
-            while not _BACKFILL_STATE["stop"]:
-                try:
-                    r = q.get_nowait()
-                except _queue.Empty:
-                    return
-                rid = r["id"]
-                try:
-                    current = store.get_record(rid)
-                    sv = (_backfill_one(r, "streetview") if store.same_photo_record(current, r)
-                          and _needs_photo(current) else [])
-                except Exception:
-                    sv = []
-                if sv:
-                    try:
-                        if not store.save_photo_backfill(r, sv):
-                            _bprint(f"  [补图] #{rid} 记录已变更，跳过写回")
-                            sv = []
-                    except Exception as exc:
-                        _bprint(f"  [街景] #{rid} 写回失败（{type(exc).__name__}）")
-                        sv = []
-                selected = any(Path(p).name.startswith(f"r{rid}_photo") for p in sv)
-                with lock:
-                    _BACKFILL_STATE["done"] += 1
-                    if selected:
-                        _BACKFILL_STATE["ok"] += 1
-                    done, ok = _BACKFILL_STATE["done"], _BACKFILL_STATE["ok"]
-                if selected:
-                    _bprint(f"  [补图{wid}] #{rid} ✓ 已保存可用展示图（成功{ok}/已办{done}/{total}）")
-                elif sv:
-                    _bprint(f"  [街景{wid}] #{rid} 已保留候选，请人工选图（已办{done}/{total}）")
-                else:
-                    _bprint(f"  [街景{wid}] #{rid} ✗ 街景不可得（已办{done}/{total}）")
-                q.task_done()
-        finally:
-            try:
-                browser.close_current()   # 只关本线程自己的 Chrome
-            except Exception:
-                pass
-
-    threads = [threading.Thread(target=worker, args=(i,),
-                                daemon=True, name=f"photo-backfill-w{i}")
-               for i in range(n_workers)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-
-
-def _backfill_worker(records: list) -> None:
-    """后台线程入口：并行补图并永久写回记录。导出本身不再等它。"""
+    _bprint(f"[导出兜底] {total} 条图片不足，单工人依次补图")
+    browser.set_worker_ns("_photo_w1")
     try:
+        for rid, original in remaining.items():
+            if _cancelled():
+                break
+            reasons = []
+            before = count = 0
+            try:
+                current = store.get_record(rid)
+                if not store.same_photo_record(current, original) or current.get("conclusion") != original.get("conclusion"):
+                    reasons.append("记录已变更，跳过")
+                else:
+                    before = count = len(qualifying_photos(current))
+                    if _needs_photo(current) and not _cancelled():
+                        paths = _backfill_one(current, "streetview", recovery=recovery, reasons=reasons,
+                                              allow_streetview=allow_streetview)
+                        if paths:
+                            if store.save_photo_backfill(current, paths):
+                                count = len(qualifying_photos(store.get_record(rid)))
+                            else:
+                                reasons.append("记录或图片已变更，未写回")
+            except Exception as exc:
+                reasons.append(f"补图异常（{type(exc).__name__}）")
+            if count > before:
+                _BACKFILL_STATE["ok"] += 1
+            _BACKFILL_STATE["done"] += 1
+            reason = "已满三张" if count >= _MIN_PHOTOS else "，".join(reasons) or "合格图仍不足三张"
+            _BACKFILL_STATE["results"].append(dict(id=rid, before=before, count=count, reason=reason))
+            _bprint(f"  [补图] #{rid} {before}→{count} 张，{reason}（已办{_BACKFILL_STATE['done']}/{total}）")
+    finally:
+        browser.close_current()
+
+
+def _backfill_worker(records: list, *, allow_streetview=False) -> None:
+    """默认仅补原图，只有明确发起街景核实的批次才允许识图。"""
+    try:
+        if _cancelled():
+            return
         if not proxy_runtime.check_once():
             _bprint("[导出兜底] 未找到可用网络路径，本次跳过后台补图，已有图片照常导出")
             return
-        _backfill_parallel(records)
+        if _cancelled():
+            return
+        browser.reset_stop()
+        _backfill_parallel(records, allow_streetview=allow_streetview)
     finally:
-        print(f"[导出兜底] 后台补图结束（本轮成功 {_BACKFILL_STATE['ok']}"
-              f"/{_BACKFILL_STATE['total']}），下次导出直接用现成图。")
-        _BACKFILL_STATE["running"] = False
+        _bprint(f"[导出兜底] 后台补图结束（新增合格图的记录 {_BACKFILL_STATE['ok']}"
+                f"/{_BACKFILL_STATE['total']}），下次导出直接用现成图。")
+        with _BACKFILL_LOCK:
+            _BACKFILL_STATE["running"] = False
 
 
-def start_photo_backfill_async(records: list) -> bool:
+def start_photo_backfill_async(records: list, *, allow_streetview=False) -> bool:
     """启动后台补图线程。已有线程在跑则返回 False（不重复开）。"""
-    import threading
-    if _BACKFILL_STATE["running"]:
-        return False
-    _BACKFILL_STATE.update(running=True, done=0, total=0, stop=False,
-                           mode="streetview-parallel", ok=0)
-    threading.Thread(target=_backfill_worker, args=(records,),
-                     daemon=True, name="photo-backfill").start()
+    with _BACKFILL_LOCK:
+        if _BACKFILL_STATE["running"] or _collection_running():
+            return False
+        _BACKFILL_STATE.update(running=True, done=0, total=0, stop=False,
+                               mode="streetview" if allow_streetview else "source", ok=0, results=[])
+        try:
+            threading.Thread(target=_backfill_worker, args=(records,), kwargs={"allow_streetview": allow_streetview},
+                             daemon=True, name="photo-backfill").start()
+        except Exception:
+            _BACKFILL_STATE["running"] = False
+            raise
     return True
 
 
-def _image_note(record, report, counts, pending):
+def _image_note(record, report, counts, pending, other=0, shown_pending=0):
     sm, ph, oc = counts
-    lines = [f"主表 {sm + ph + oc} 张，其中房源照片 {ph} 张"]
-    if pending:
-        lines.append(f"另有 {pending} 张街景未入选，见「待复核街景」")
-    elif report.pending and record.get("conclusion") != "通过":
+    lines = [f"主表 {sm + ph + oc + other} 张，其中房源照片 {ph} 张"]
+    if record.get("conclusion") == "通过" and ph - shown_pending < _MIN_PHOTOS:
+        label = "展示不足" if ph < _MIN_PHOTOS else "展示已齐"
+        lines.insert(0, f"{label} {ph}/{_MIN_PHOTOS}，缺{max(0, _MIN_PHOTOS - ph)}张")
+        lines.insert(1, f"原图及已核实街景 {ph - shown_pending} 张，待核实街景 {shown_pending} 张")
+    if other:
+        lines.append(f"其他截图 {other} 张，不计入房源照片")
+    if report.pending:
         lines.append(f"未入选街景 {len(report.pending)} 张，未导出")
     if not sm:
         lines.append("无可导出的 Smarty 截图")
     if not oc:
         lines.append(("查重使用同址缓存，" if "同址缓存" in (record.get("step4") or "") else "")
                      + "本条无可导出的查重截图")
-    for count, reason in ((report.excluded, "人工排除"), (report.foreign, "非本记录，已排除"),
+    for count, reason in ((report.excluded, "已排除"), (report.foreign, "非本记录，已排除"),
                           (report.missing, "文件缺失"), (report.unreadable, "图片加载失败"),
                           (report.errors, "无效地图截图"), (report.duplicates, "重复图已合并")):
         if count:
@@ -446,15 +674,15 @@ def _image_note(record, report, counts, pending):
 
 
 def export_records(records: list, sheet_name: str = "核查通过记录",
-                   out_path: str = "") -> str:
+                   out_path: str = "", *, allow_backfill: bool = True) -> str:
     """records：store.list_records() 过滤后的列表（顺序按导出先后）。返回 xlsx 路径。
 
     缺照片的记录不在本次导出里等（导出立即完成）；后台线程补图写库，
     下次导出就带上。前端在导出后轮询 /api/photo-backfill-status 提示用户。"""
-    missing = [r for r in records
-               if _needs_photo(r)
-               and ((r.get("address") or "").strip()
-                    or (r.get("listing_url") or "").strip())]
+    deferred = allow_backfill and _collection_running()
+    missing = [r for r in records if allow_backfill and not deferred
+               and (r.get("address") or "").strip() and (r.get("listing_url") or "").strip()
+               and (r.get("source") or "").lower() != "cbre" and _needs_photo(r)]
     if missing:
         # 先复用库里现成的：上次后台补图可能刚写完
         fresh = {r["id"]: r for r in store.list_records()}
@@ -468,9 +696,11 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
             if _needs_photo(r):
                 still.append(r)
         if still:
-            started = start_photo_backfill_async(still)
-            print(f"[导出兜底] {len(still)} 条缺照片，本次导出先用现有图；"
-                  f"后台补图{'已启动' if started else '进行中'}，下次导出自动带上。")
+            deferred = _collection_running()
+            if not deferred:
+                started = start_photo_backfill_async(still)
+                _bprint(f"[导出兜底] {len(still)} 条图片不足，本次导出先用现有图；"
+                        f"后台补图{'已启动' if started else '进行中'}，下次导出查看结果。")
 
     reports = []
     (groups, headers, widths, sm_start, ph_start,
@@ -494,19 +724,7 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
         cell.border = thin
         ws.column_dimensions[get_column_letter(c)].width = width
     ws.row_dimensions[1].height = 22
-    review = None
-    if any(r.get("conclusion") == "通过" and report.pending for r, report in zip(records, reports)):
-        review = wb.create_sheet("待复核街景")
-        review.freeze_panes = "A2"
-        for col, (title, width) in enumerate((("主表序号", 12), ("记录 ID", 12), ("地址", 45),
-                                               ("候选序号", 12), ("未入选街景，不能作为通过依据", 36)), 1):
-            cell = review.cell(1, col, title)
-            cell.font = header_font
-            cell.fill = PatternFill("solid", fgColor="92400E")
-            cell.alignment = center
-            review.column_dimensions[get_column_letter(col)].width = width
-        review.row_dimensions[1].height = 24
-
+    shortage = None
     for i, (r, (smarty, photos, oc)) in enumerate(zip(records, groups), 1):
         row = i + 1
         values = [
@@ -534,43 +752,73 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
         report = reports[i - 1]
         n_sm = sum(_embed(ws, sm_start + k, row, p) for k, p in enumerate(smarty))
         n_ph = 0
+        shown_pending = 0
         for k, p in enumerate(photos):
             if not _embed(ws, ph_start + k, row, p):
                 continue
             n_ph += 1
             name = Path(p).name.lower()
             choices = (r.get("quality") or {}).get("street_export") or {}
-            if Path(p).name in choices and is_street_photo(name):
+            if p in report.shown_pending:
+                shown_pending += 1
+                label = ws.cell(row, ph_start + k, "待核实")
+                label.comment = Comment("仅供展示，尚未核实为目标建筑，不计入合格图。", "核查系统")
+                label.alignment = Alignment(horizontal="center", vertical="bottom")
+                label.fill = PatternFill("solid", fgColor="FEF3C7")
+                label.font = Font(name="Arial", bold=True, color="92400E")
+            elif Path(p).name in choices and is_street_photo(name):
                 ws.cell(row=row, column=ph_start + k).comment = Comment("人工选定的街景。", "核查系统")
+            elif Path(p).name in report.matched:
+                ws.cell(row=row, column=ph_start + k).comment = Comment("同一挂牌已核实的街景视角。", "核查系统")
             elif _STREET_VIEW.fullmatch(name) or ("_photo_sv" in name and "_photo_sv_ok_" not in name):
                 ws.cell(row=row, column=ph_start + k).comment = Comment(
                     "旧版街景，未按新版规则复筛目标建筑，请核对。", "核查系统")
         n_oc = sum(_embed(ws, oc_start + k, row, p) for k, p in enumerate(oc))
-        report.unreadable = len(smarty) + len(photos) + len(oc) - n_sm - n_ph - n_oc
+        n_other = sum(_embed(ws, source_col + 2 + k, row, p) for k, p in enumerate(report.other))
+        report.unreadable += (len(smarty) + len(photos) + len(oc) + len(report.other)
+                              - n_sm - n_ph - n_oc - n_other)
         pending = 0
-        if review is not None and r.get("conclusion") == "通过" and report.pending:
-            start = review.max_row + 1
-            for index, path in enumerate(report.pending, 1):
-                line = start + index - 1
-                for col, value in enumerate((i, r.get("id"), r.get("address", ""), index), 1):
-                    cell = review.cell(line, col, value)
-                    cell.alignment = left if col == 3 else center
-                    cell.border = thin
-                review.row_dimensions[line].height = _ROW_H * 0.75
-                pending += _embed(review, 5, line, path)
-            report.unreadable += len(report.pending) - pending
         if not photos:
-            label = f"无入选图，另有 {pending} 张待复核" if pending else "无房源照片"
-            ws.cell(row, ph_start, label).alignment = left
-        note = _image_note(r, report, (n_sm, n_ph, n_oc), pending)
+            ws.cell(row, ph_start, "无有效入选图").alignment = left
+        note = _image_note(r, report, (n_sm, n_ph, n_oc), pending, n_other, shown_pending)
+        qualified = n_ph - shown_pending
+        short = r.get("conclusion") == "通过" and qualified < _MIN_PHOTOS
+        if short:
+            if deferred and n_ph < _MIN_PHOTOS:
+                note += "\n采集运行中，补图已暂缓，请结束后重新导出"
+            if shortage is None:
+                shortage = wb.create_sheet("图片不足")
+                shortage.freeze_panes = "A2"
+                shortage.append(["主表序号", "记录 ID", "地址", "原图及已核实街景", "合格图缺口", "图片说明",
+                                 "展示图数", "展示缺口", "待核实街景", "缺口类型"])
+                for col, width in enumerate((12, 12, 46, 21, 14, 52, 12, 12, 14, 22), 1):
+                    header = shortage.cell(1, col)
+                    header.font = header_font
+                    header.fill = PatternFill("solid", fgColor="92400E")
+                    header.alignment = center
+                    shortage.column_dimensions[get_column_letter(col)].width = width
+            shortage.append([i, r.get("id"), r.get("address", ""), qualified, _MIN_PHOTOS - qualified, note,
+                             n_ph, max(0, _MIN_PHOTOS - n_ph), shown_pending,
+                             "展示不足" if n_ph < _MIN_PHOTOS else "展示已齐，核实不足"])
+            line = shortage.max_row
+            link = shortage.cell(line, 1)
+            title = ws.title.replace("'", "''")
+            link.hyperlink = Hyperlink(ref=link.coordinate, location=f"'{title}'!B{row}")
+            link.style = "Hyperlink"
+            shortage.cell(line, 3).alignment = left
+            shortage.cell(line, 6).alignment = left
+            shortage.row_dimensions[line].height = max(44, 18 * len(note.splitlines()))
         cell = ws.cell(row, source_col + 1, note)
+        if short:
+            cell.fill = PatternFill("solid", fgColor="FEF3C7")
         cell.border = thin
         cell.alignment = left
-        if pending:
-            cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"'{review.title}'!A{start}")
-            cell.font = Font(name="Arial", size=11, color="1D4ED8", underline="single")
-        ws.row_dimensions[row].height = max(_ROW_H * 0.75, 17 * len(note.splitlines()))
+        ws.row_dimensions[row].height = max(96 if shown_pending else _ROW_H * 0.75, 17 * len(note.splitlines()))
 
+    if shortage is not None:
+        shortage.auto_filter.ref = shortage.dimensions
+        if deferred:
+            _bprint("[导出兜底] 采集运行中，未启动后台补图；任务结束后请重新导出。")
     if not out_path:
         out_dir = config.DATA_DIR / "exports"
         out_dir.mkdir(parents=True, exist_ok=True)

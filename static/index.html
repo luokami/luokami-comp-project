@@ -465,6 +465,7 @@
             </table>
           </div>
           <p class="source-caption">列表和详情页显示当前城市的读取情况。数量按整轮累计，候选按来源去重前统计，通过率按已开始核查的条数计算。</p>
+          <p class="source-caption" id="collectionHealth" hidden></p>
         </div>
       </section>
 
@@ -684,7 +685,7 @@
       <div id="reviewSummary" class="steps" style="margin-bottom:12px"></div>
       <div id="viewControls" hidden style="margin-bottom:12px">
         <button class="btn sm" id="saveViews">保存选图</button>
-        <span class="steps">勾选要导出的街景，重复图自动保留较清晰的一张。仅保存选图不会改变核查结论。</span>
+        <span class="steps">清晰建筑视角自动纳入导出，未确认同楼的图片仍保留标记。仅需在调整导出范围时保存选图；你的排除选择会保留。</span>
       </div>
       <div id="reviewShots" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px"></div>
     </div>
@@ -1360,8 +1361,21 @@ async function refreshRunStatus() {
   }
 }
 
+function renderCollectionHealth(health) {
+  const element = $("#collectionHealth"), totals = health?.totals;
+  element.hidden = !totals;
+  if (!totals) return;
+  const rate = health.approval_rate == null ? "—" : (100 * health.approval_rate).toFixed(1) + "%";
+  element.textContent = `已完成 ${totals.final_records || 0} 条 · 通过 ${totals.approved || 0} 条（${rate}）`
+    + ` · 通过且图片≥3张 ${totals.approved_with_three_images || 0} 条`
+    + ` · 图片HTTP请求 ${totals.photo_http_attempts || 0} 次，请求或校验失败 ${totals.photo_attempt_failures || 0} 次`
+    + ` · 有效原图 ${totals.photo_valid_count || 0} 张 · 读取缓存命中 ${totals.cache_hits || 0} 次`
+    + ` · 近期告警 ${health.alerts?.length || 0} 条（详见日志）`;
+}
+
 function showTaskStatus(st) {
   renderSources(st.source_status);
+  renderCollectionHealth(st.collection_health);
   if (st.started_at) startedAt = st.started_at;
   if (st.retry_batch != null) stat.retryBatch = st.retry_batch;
   stat.approved = st.approved || 0; stat.target = st.target || stat.target;
@@ -1534,6 +1548,7 @@ async function restoreRunningTask() {
     if (running || es) return;
     if (!st.task_running || !st.task_id) {
       if (st.last_sources) renderSources(st.last_sources, true);
+      renderCollectionHealth(st.last_collection_health);
       await restoreLastEvidence();
       return;
     }

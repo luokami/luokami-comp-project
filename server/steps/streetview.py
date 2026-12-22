@@ -7,18 +7,21 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, quote_plus, unquote_plus, urlsplit
 
 import httpx
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
-from .. import config, deepseek_client, proxy_runtime
+from .. import config, deepseek_client, proxy_runtime, request_log
 from . import business_check
-from ..addrutil import CITY_STATE_ZIP, same_building
+from ..addrutil import CITY_STATE_ZIP, listing_parts, same_building
 from ..photo_quality import dedupe_photos
-from ..browser import (goto_retry as _goto_retry, interruptible_sleep, new_page,
-                       read_with_recovery, safe_close, shot, stop_requested)
+from ..browser import (close_maps_page, goto_retry as _goto_retry, interruptible_sleep,
+                       new_maps_page, new_page, read_with_recovery, safe_close, shot,
+                       stop_requested)
 
 # 站点通用占位图（默认城市天际线插图、logo 等）在几十个房源里字节完全相同。
 # 按内容哈希登记：同一张图出现在 ≥3 个不同房源 → 判为占位图，后续直接丢弃。
@@ -95,7 +98,7 @@ def _is_shared_photo(body: bytes, tag: str) -> bool:
 
 def _strip_unit(address: str) -> str:
     """SOP：街景搜索前去掉房间号 Ste/Suite/Room。"""
-    street = re.sub(r"(?:\b(?:suite|ste|room|rm|unit)\b\.?\s*#?|\s#)\s*[\w-]+", " ",
+    street = re.sub(r"(?:\b(?:suite|ste|room|rm|unit)(?:\b|(?=\d))\.?\s*#?|\s#)\s*[\w-]+", " ",
                     address, flags=re.I).strip(" ,")
     street = re.sub(r"(?:\s*,\s*)+", ", ", street)
     return re.sub(r"(\b\d{5})-\d{4}$", r"\1", street)
@@ -160,60 +163,100 @@ def download_photo_urls(urls: list, tag: str, referer: str = "", limit: int = 3)
     用浏览器上下文的 request API：共享 Cookie/UA、可补 Referer，
     与 _grab_listing_photos 同一套下载方式，只是省掉第二次打开详情页。
     360 全景/虚拟看房图优先（与 _grab_listing_photos 一致）。"""
+    started = time.monotonic()
+    record = tag if re.fullmatch(r"r\d+", tag) else "-"
+    meta = dict(record_id=int(tag[1:]) if record != "-" else None, source=request_log.source_of(referer))
     if not urls:
+        request_log.record_event(stage="photo_summary", url=referer, **meta, attempt=0,
+                                 error_kind="no_urls", extracted_count=0, request_count=0,
+                                 saved_count=0, valid_count=0, cancelled=False)
         return []
     # URL 里的随机资产编号也可能包含 360，不能让它改变主图顺序。
     prio = [u for u in urls if re.search(r"(?:^|[./_?&=-])(?:360|tour|panorama|virtual)(?:$|[./_?&=-])", u, re.I)]
     ordered = prio + [u for u in urls if u not in prio]
     paths: list[str] = []
     remaining = limit * 3
-    record = tag if re.fullmatch(r"r\d+", tag) else "-"
-    page = new_page()
+    errors = set()
+    requests = 0
+    valid = []
+    page = None
+    cancelled = False
     try:
+        page = new_page()
         for i, src in enumerate(dict.fromkeys(ordered)):
-            if remaining <= 0 or stop_requested():
+            if remaining <= 0 or (cancelled := stop_requested()):
                 break
             # 前两张常是建筑外观。只对传输故障或 5xx 原位补试一次，共用原请求上限。
-            body = None
-            for timeout in ((20000, 10000) if i < 2 else (20000,)):
-                if remaining <= 0 or stop_requested():
+            timeouts = (20000, 10000) if i < 2 else (20000,)
+            for attempt, timeout in enumerate(timeouts, 1):
+                if remaining <= 0 or (cancelled := stop_requested()):
                     break
                 remaining -= 1
+                requests += 1
+                request_start = time.monotonic()
+                status, body, kind, retryable = None, None, "", False
                 try:
                     resp = page.context.request.get(
                         src, headers={"Referer": referer or _listing_origin(src)}, timeout=timeout)
-                    if resp.status == 200:
+                    status = resp.status
+                    if status == 200:
                         body = resp.body()
-                        break
-                    retryable = 500 <= resp.status < 600
-                    failure = f"HTTP {resp.status}"
+                    else:
+                        retryable = 500 <= status < 600
+                        failure = f"HTTP {status}"
+                        kind = request_log.classify_error(status=status) or "unexpected_status"
                 except Exception as exc:
                     failure = type(exc).__name__
+                    kind = request_log.classify_error(exception=exc)
                     retryable = (isinstance(exc, (PlaywrightTimeout, httpx.TransportError))
                                  or proxy_runtime.network_error(exc))
-                    if re.search(r"\b(?:403|429)\b", str(exc)):
+                    if re.search(r"\b(?:403|407|429)\b", str(exc)) or kind == "proxy_auth407":
                         retryable = False
-                print(f"[挂牌图片] {record} 序号 {i:02d} 下载失败：{failure}", flush=True)
+                duration_ms = (time.monotonic() - request_start) * 1000
+                if kind:
+                    print(f"[挂牌图片] {record} 序号 {i:02d} 下载失败：{failure}", flush=True)
+                elif not body or len(body) < 8000:
+                    kind = "too_small"
+                    print(f"[挂牌图片] {record} 序号 {i:02d} 内容过小", flush=True)
+                else:
+                    try:
+                        # 使用原序号命名，合并缩略图后不能复用序号覆盖高清版本。
+                        p = _save_photo(body, tag, i)
+                        if p:
+                            paths.append(p)
+                        else:
+                            kind = "invalid_image"
+                            print(f"[挂牌图片] {record} 序号 {i:02d} 未通过图片校验或占位图检查", flush=True)
+                    except Exception as exc:
+                        kind = "save_failure"
+                        print(f"[挂牌图片] {record} 序号 {i:02d} 保存失败：{type(exc).__name__}", flush=True)
+                if kind:
+                    errors.add(kind)
+                request_log.record_event(stage="photo_request", url=src, **meta, http_status=status,
+                                         bytes=len(body) if body is not None else None, image_index=i,
+                                         duration_ms=duration_ms, attempt=attempt, error_kind=kind,
+                                         retryable=retryable)
                 if not retryable:
                     break
-            if body is None:
-                continue
-            try:
-                if len(body) < 8000:      # 太小的是占位图
-                    print(f"[挂牌图片] {record} 序号 {i:02d} 内容过小", flush=True)
-                    continue
-                p = _save_photo(body, tag, i)
-                if not p:
-                    print(f"[挂牌图片] {record} 序号 {i:02d} 未通过图片校验或占位图检查", flush=True)
-                    continue
-                # 使用原序号命名，合并缩略图后不能复用序号覆盖高清版本。
-                paths.append(p)
-            except Exception as exc:
-                print(f"[挂牌图片] {record} 序号 {i:02d} 保存失败：{type(exc).__name__}", flush=True)
+            if cancelled:
+                break
+        # 先比较整个候选集，高清原图可能排在前三张之后。
+        valid = dedupe_photos(paths)[:limit]
+        return valid
+    except Exception as exc:
+        errors.add(request_log.classify_error(exception=exc))
+        raise
     finally:
-        safe_close(page)
-    # 先比较整个候选集，高清原图可能排在前三张之后。
-    return dedupe_photos(paths)[:limit]
+        if page is not None:
+            safe_close(page)
+        kind = ("multiple_errors" if len(errors) > 1 else next(iter(errors), ""))
+        outcome = "success" if valid and not errors else "partial" if valid else "failure"
+        request_log.record_event(stage="photo_summary", url=referer, **meta, attempt=0,
+                                 duration_ms=(time.monotonic() - started) * 1000,
+                                 extracted_count=len(urls), request_count=requests,
+                                 saved_count=len(paths), valid_count=len(valid), cancelled=cancelled,
+                                 outcome="cancelled" if cancelled else outcome,
+                                 error_kind="cancelled" if cancelled else kind)
 
 
 def _geocode(address: str):
@@ -285,9 +328,176 @@ def _crop_clean(path: str) -> str:
 _GOOGLE_LOCK = threading.Lock()
 _GOOGLE_LAST = 0.0
 _GOOGLE_MIN_GAP = 1.5      # 秒；6 工人同时打 Google 容易触发 recaptcha，做全局平滑
+_MAPS_CAPTURE_LOCK = threading.Lock()  # 所有街景入口共用；不包含后续 AI 调用。
+_MAPS_CAPTURE_SECONDS = 90.0  # 从子进程启动至关闭的硬上限。
+_MAPS_STAGE_SECONDS = 760.0  # 六工人排队、采图及后续识图的阶段上限。
+_MAPS_QUEUE_TIMEOUT = 480.0
+_MAPS_QUEUE_CONDITION = threading.Condition()
+_MAPS_WAITERS = deque()
+_MAPS_ACTIVE = False
+_MAPS_COOLDOWNS = {}       # None 为进程内全局退避，受限时不再跨地址继续访问。
+_MAPS_COOLDOWN_SECONDS = {"limited_view": 60, "challenge": 120}
+_MAPS_MAX_COOLDOWN = 900
+_MAPS_FAILURE_STREAK = 0
+_CHALLENGE_MARKERS = (
+    "i'm not a robot", "i’m not a robot", "unusual traffic",
+    "please complete the recaptcha", "please verify you are human",
+    "请完成验证码", "我们的系统检测到您的计算机网络中存在异常流量",
+)
+_LIMITED_MARKER = "limited view of google maps"
 
 
-def _google_throttle() -> None:
+def _maps_cooldown(address):
+    key = listing_parts(address) or address.casefold()
+    with _GOOGLE_LOCK:
+        now = time.monotonic()
+        for scope in (None, key):
+            saved = _MAPS_COOLDOWNS.get(scope)
+            if saved and saved[0] > now:
+                return dict(saved[1], retry_after_s=math.ceil(saved[0] - now))
+    return None
+
+
+def _maps_failure(access, photos):
+    if access["kind"] in ("busy", "stopped"):
+        message = ("街景采集排队超时，本轮跳过，待重试" if access["kind"] == "busy"
+                   else "街景核查已停止")
+        return {"status": "suspect", "blocked": True, "screenshot": "", "extra_shots": [],
+                "message": f"Google Maps 访问失败，{message}，未进行识图",
+                "maps_access": access, "detail": {}, "photos": photos}
+    kind = "验证页" if access["kind"] == "challenge" else "受限视图"
+    return {"status": "suspect", "blocked": True, "screenshot": "", "extra_shots": [],
+            "message": f"Google Maps 访问失败，{kind}，未取得可用室外街景，未进行识图"
+                       f"（本地全局冷却约 {access['retry_after_s']} 秒，不保证届时恢复）",
+            "maps_access": access, "detail": {}, "photos": photos}
+
+
+def _maps_cancelled():
+    from .. import browser
+    return stop_requested() or browser.current_job_cancelled()
+
+
+@contextmanager
+def _maps_slot(address, progress=None):
+    """串行采集；等待中可停止/退避，取得槽位后再次检查，避免放行竞态。"""
+    global _MAPS_ACTIVE
+    token = object()
+    with _MAPS_QUEUE_CONDITION:
+        ahead = len(_MAPS_WAITERS) + int(_MAPS_ACTIVE)
+        deadline = time.monotonic() + min(_MAPS_QUEUE_TIMEOUT, min(ahead, 5) * 95 + 5)
+        _MAPS_WAITERS.append(token)
+    acquired, pause, announced = False, None, -math.inf
+    try:
+        while True:
+            if _maps_cancelled():
+                pause = {"kind": "stopped", "retry_after_s": 0}
+                break
+            if pause := _maps_cooldown(address):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                pause = {"kind": "busy", "retry_after_s": 0}
+                break
+            with _MAPS_QUEUE_CONDITION:
+                first = _MAPS_WAITERS[0] is token
+                position = list(_MAPS_WAITERS).index(token) + int(_MAPS_ACTIVE)
+            if first and _MAPS_CAPTURE_LOCK.acquire(timeout=min(0.2, remaining)):
+                acquired = True
+                with _MAPS_QUEUE_CONDITION:
+                    _MAPS_WAITERS.remove(token)
+                    _MAPS_ACTIVE = True
+                    _MAPS_QUEUE_CONDITION.notify_all()
+                pause = ({"kind": "stopped", "retry_after_s": 0} if _maps_cancelled()
+                         else _maps_cooldown(address))
+                if not pause and progress:
+                    progress("开始 Google Maps 采图，单条总时限 90 秒")
+                break
+            now = time.monotonic()
+            if progress and now - announced >= 15:
+                progress(f"Google Maps 按序排队，前方约 {position} 条，本次剩余等待上限 {math.ceil(remaining)} 秒")
+                announced = now
+            with _MAPS_QUEUE_CONDITION:
+                _MAPS_QUEUE_CONDITION.wait(min(.2, max(0, remaining)))
+        yield pause
+    finally:
+        with _MAPS_QUEUE_CONDITION:
+            if token in _MAPS_WAITERS:
+                _MAPS_WAITERS.remove(token)
+            if acquired:
+                _MAPS_ACTIVE = False
+                _MAPS_CAPTURE_LOCK.release()
+            _MAPS_QUEUE_CONDITION.notify_all()
+
+
+def _maps_succeeded():
+    global _MAPS_FAILURE_STREAK
+    with _GOOGLE_LOCK:
+        _MAPS_FAILURE_STREAK = 0
+
+
+def _maps_page_text(page):
+    try:
+        text = page.evaluate("() => document.body.innerText || ''")
+        return " ".join(text.lower().split()) if isinstance(text, str) else ""
+    except Exception:
+        return ""
+
+
+def _access_evidence(page):
+    # 在切换到坐标定位前保留原页面。剔除查询字串、标识符、跳转参数及账号信息。
+    url, image = "", None
+    try:
+        parsed = urlsplit(page.url)
+        if parsed.scheme == "https" and parsed.hostname in ("www.google.com", "maps.google.com", "google.com"):
+            route = re.match(r"^/(?:sorry|maps(?:/search|/place|/@)?)(?=/|$)", parsed.path)
+            url = "https://" + parsed.hostname + (route[0] if route else "/")
+    except Exception:
+        pass
+    # 只存白名单命中短语，不存可能含账号/地址的正文上下文。
+    text = _maps_page_text(page)
+    matches = [marker for marker in (*_CHALLENGE_MARKERS, _LIMITED_MARKER) if marker in text]
+    try:
+        image = page.screenshot(timeout=2000, full_page=False)
+    except Exception:
+        pass
+    return url, image, matches
+
+
+def _capture_checkpoint(shots=None):
+    """隔离采图进程可覆盖此回调，及时保存已完成角度和访问限制。"""
+
+
+def _mark_restricted(page, address, tag, kind, evidence=None):
+    global _MAPS_FAILURE_STREAK
+    evidence = evidence or _access_evidence(page)
+    url, image = evidence[:2]
+    matches = evidence[2] if len(evidence) > 2 else []
+    access = dict(kind=kind, url=url, screenshot="", scope="global", cooldown_source="local",
+                  matched_text=matches)
+    if isinstance(image, bytes) and image.startswith(b"\x89PNG\r\n\x1a\n"):
+        try:
+            # 诊断图不进入挂牌原图、街景图、AI 或导出列表。
+            prefix = re.sub(r"[^a-zA-Z0-9-]", "-", tag)[:64]
+            path = Path(config.SHOTS_DIR) / f"{prefix}_access_{kind}_{uuid.uuid4().hex}.png"
+            path.write_bytes(image)
+            access["screenshot"] = str(path)
+        except OSError:
+            pass
+    with _GOOGLE_LOCK:
+        now = time.monotonic()
+        for old in [k for k, (until, _) in _MAPS_COOLDOWNS.items() if until <= now]:
+            del _MAPS_COOLDOWNS[old]
+        _MAPS_FAILURE_STREAK = min(_MAPS_FAILURE_STREAK + 1, 6)
+        seconds = min(_MAPS_MAX_COOLDOWN, _MAPS_COOLDOWN_SECONDS[kind] * 2 ** (_MAPS_FAILURE_STREAK - 1))
+        access.update(retry_after_s=seconds, consecutive_failures=_MAPS_FAILURE_STREAK)
+        _MAPS_COOLDOWNS[None] = (now + seconds, access.copy())
+    print(f"[Google Maps] {kind} 本地全局冷却 {seconds}s；"
+          f"命中={','.join(matches) or '未保留正文命中'}；页面={url or '未知'}", flush=True)
+    _capture_checkpoint()
+    return access
+
+
+def _google_throttle() -> bool:
     """所有工人共用的 Google Maps 请求最小间隔（不持锁 sleep，避免排队堵死）。"""
     global _GOOGLE_LAST
     with _GOOGLE_LOCK:
@@ -295,6 +505,9 @@ def _google_throttle() -> None:
         _GOOGLE_LAST = max(now, _GOOGLE_LAST + _GOOGLE_MIN_GAP)
         wait = _GOOGLE_LAST - now
     interruptible_sleep(wait)
+    with _GOOGLE_LOCK:
+        challenge = _MAPS_COOLDOWNS.get(None)
+        return not stop_requested() and not (challenge and challenge[0] > time.monotonic())
 
 
 def _google_blocked(page) -> bool:
@@ -303,26 +516,20 @@ def _google_blocked(page) -> bool:
     实测出口 IP 被限流时 Google 返回近乎纯白的 reCAPTCHA 页
     ('I'm not a robot' / 'unusual traffic')，旧逻辑只判黑屏，会把它
     当有效图或连等 3s+6s 重试，单条步骤3白耗几十秒还导出白图。"""
-    try:
-        text = (page.evaluate("() => document.body.innerText || ''") or "").lower()
-    except Exception:
-        return False
-    return any(w in text for w in (
-        "i'm not a robot", "unusual traffic", "recaptcha",
-        "our systems have detected unusual traffic",
-    ))
+    text = _maps_page_text(page)
+    return any(w in text for w in _CHALLENGE_MARKERS)
 
 
 class GoogleMapsLimitedError(RuntimeError):
     """Google 的受限视图没有提供可用全景，不能据此断言地址无街景。"""
 
+    def __init__(self, message="Google Maps 显示受限视图", evidence=None):
+        super().__init__(message)
+        self.evidence = evidence
+
 
 def _google_limited(page) -> bool:
-    try:
-        text = page.evaluate("() => document.body.innerText || ''")
-        return isinstance(text, str) and "limited view of google maps" in " ".join(text.lower().split())
-    except Exception:
-        return False
+    return _LIMITED_MARKER in _maps_page_text(page)
 
 
 def _bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -364,18 +571,27 @@ def _view_near(page, point, pano=""):
     """先读取 Maps 实际落点，不能把请求坐标或预览图的 yaw 当相机姿态。"""
     if stop_requested():
         return None
-    _google_throttle()
+    if _google_throttle() is False or stop_requested():
+        return None
     url = (f"https://www.google.com/maps/@?api=1&hl=en&map_action=pano"
            f"&viewpoint={point[0]:.7f}%2C{point[1]:.7f}")
     _goto_retry(page, url + (f"&pano={pano}" if pano else ""), timeout=18000, wait=2500, retries=0)
     if stop_requested() or _google_blocked(page):
         return None
+    if _google_limited(page):
+        raise GoogleMapsLimitedError(evidence=_access_evidence(page))
     if not _panorama(page.url):
         try:
             page.wait_for_url(re.compile(r",[\d.]+a,[\d.]+y,.*!1s[\w-]+!2e0(?:!|[?#]|$)"), timeout=12000)
         except PlaywrightTimeout:
+            if _google_limited(page):
+                raise GoogleMapsLimitedError()
             # 没有覆盖时 Maps 停留在二维地图。只处理等待全景超时，网络异常仍交给上层。
             return None
+    if stop_requested() or _google_blocked(page):
+        return None
+    if _google_limited(page):
+        raise GoogleMapsLimitedError(evidence=_access_evidence(page))
     view = _panorama(page.url)
     return view if view and (not pano or view[3] == pano) else None
 
@@ -423,10 +639,15 @@ def _open_search_place(page, address, curb):
     if unresolved or len(candidates) != 1 or stop_requested() or _google_blocked(page):
         return None
     url, selected = next(iter(candidates.values()))
-    _google_throttle()
+    if _google_limited(page):
+        raise GoogleMapsLimitedError(evidence=_access_evidence(page))
+    if _google_throttle() is False or stop_requested():
+        return None
     _goto_retry(page, url, timeout=25000, wait=2500, retries=0)
     if stop_requested() or _google_blocked(page):
         return None
+    if _google_limited(page):
+        raise GoogleMapsLimitedError(evidence=_access_evidence(page))
     try:
         # SPA 先显示原链接，稍后才把完整地址写入 URL；等待正规详情地址后再做复核。
         page.wait_for_url(lambda value: same_building(address, unquote_plus(
@@ -435,6 +656,8 @@ def _open_search_place(page, address, curb):
         pass
     if stop_requested() or _google_blocked(page):
         return None
+    if _google_limited(page):
+        raise GoogleMapsLimitedError(evidence=_access_evidence(page))
     final = urlsplit(page.url)
     point = re.search(r"!3d(-?[\d.]+)!4d(-?[\d.]+)", final.path)
     label = unquote_plus(final.path.split("/maps/place/", 1)[-1].split("/", 1)[0])
@@ -451,12 +674,15 @@ def _open_address_view(page, address):
     """从目标地址卡获得建筑坐标，再以独立的全景相机坐标计算朝向。"""
     if stop_requested():
         return None
-    _google_throttle()
+    if _google_throttle() is False or stop_requested():
+        return None
     _goto_retry(page, "https://www.google.com/maps/search/?api=1&hl=en&query=" + quote_plus(address),
                 timeout=30000, wait=3000, retries=0)
     if _google_blocked(page):
         return None
-    limited = _google_limited(page)
+    if _google_limited(page):
+        # 明确受限就停止，不再换坐标/新页面继续请求。
+        raise GoogleMapsLimitedError(evidence=_access_evidence(page))
     pin = None
     curb = None
     curb_loaded = isinstance(page.url, str) and urlsplit(page.url).path.startswith("/maps/search/")
@@ -464,10 +690,14 @@ def _open_address_view(page, address):
         curb = _geocode(address)
         if stop_requested() or _google_blocked(page):
             return None
+        if _google_limited(page):
+            raise GoogleMapsLimitedError(evidence=_access_evidence(page))
         if curb:
             pin = _open_search_place(page, address, curb)
         if stop_requested() or _google_blocked(page):
             return None
+        if _google_limited(page):
+            raise GoogleMapsLimitedError(evidence=_access_evidence(page))
     try:
         if pin is None:
             page.wait_for_url(re.compile(r"/place/.*!3d-?[\d.]+!4d"), timeout=22000)
@@ -475,11 +705,19 @@ def _open_address_view(page, address):
             if point and "/place/" in page.url:
                 pin = tuple(map(float, point.groups()))
         if pin is not None:
+            if stop_requested() or _google_blocked(page):
+                return None
+            if _google_limited(page):
+                raise GoogleMapsLimitedError(evidence=_access_evidence(page))
             # 低速机器上预览晚于同名工具栏出现。只等本地址带缩略图的按钮。
             button = page.locator(
                 'button[aria-label="Street View"]:has(img[src*="streetviewpixels"]),'
                 'button[aria-label="街景"]:has(img[src*="streetviewpixels"])').first
             button.wait_for(state="visible", timeout=8500)
+            if stop_requested() or _google_blocked(page):
+                return None
+            if _google_limited(page):
+                raise GoogleMapsLimitedError(evidence=_access_evidence(page))
             preview = button.locator('img[src*="streetviewpixels"]').first
             if preview.count():
                 params = parse_qs(urlsplit(preview.get_attribute("src")).query)
@@ -495,15 +733,20 @@ def _open_address_view(page, address):
                 view = _panorama(page.url)
             if stop_requested() or _google_blocked(page):
                 return None
+            if _google_limited(page):
+                raise GoogleMapsLimitedError(evidence=_access_evidence(page))
             aimed = _aim(view, pin)
             if aimed:
                 return aimed
+    except GoogleMapsLimitedError:
+        raise
     except Exception:
         pass
     if stop_requested() or _google_blocked(page):
         return None
-    # 提示可能在等待地址详情时才出现，坐标导航前保留这次访问受限的证据。
-    limited = limited or _google_limited(page)
+    # 提示可能在等待地址详情时才出现，受限后不再做坐标导航。
+    if _google_limited(page):
+        raise GoogleMapsLimitedError(evidence=_access_evidence(page))
 
     # 无可用正面预览时优先从门牌所在道路拍摄。最近的全景也可能在后巷或停车场。
     if not curb_loaded:
@@ -515,8 +758,6 @@ def _open_address_view(page, address):
         if aimed or stop_requested() or _google_blocked(page):
             return aimed
     aimed = _aim(_view_near(page, pin), pin) if pin else None
-    if (not aimed and limited and not stop_requested() and not _google_blocked(page)):
-        raise GoogleMapsLimitedError("Google Maps 显示受限视图，未取得可用室外街景，未进行识图")
     return aimed
 
 
@@ -551,22 +792,25 @@ def _camera_fov(camera, pin):
 
 def _capture_street_views(page, address, tag, *, max_views=3):
     """正视目标建筑，再从左右侧回望。找不到邻近全景时仅在楼面范围内微调。"""
+    deadline = time.monotonic() + 80
     view = _open_address_view(page, address)
     if not view:
         return []
     front = view[:4]
     pin = view[4] if len(view) > 4 else None
-    deadline = time.monotonic() + 105
 
     def capture(camera):
         lat, lon, target, pano = camera
         heading = round(target) % 360
-        _google_throttle()
+        if _google_throttle() is False or stop_requested():
+            return None
         url = (f"https://www.google.com/maps/@?api=1&hl=en&map_action=pano&viewpoint={lat}%2C{lon}"
                f"&pano={pano}&heading={heading}&pitch=6&fov={_camera_fov(camera, pin)}")
         _goto_retry(page, url, timeout=18000, wait=2500, retries=0)
         if stop_requested() or _google_blocked(page):
             return None
+        if _google_limited(page):
+            raise GoogleMapsLimitedError()
         # 不点击画布，点击可能沿街移动到另一个拍摄点。
         page.wait_for_function("""() => {
             const text = document.body.innerText;
@@ -582,6 +826,8 @@ def _capture_street_views(page, address, tag, *, max_views=3):
             page.wait_for_timeout(delay)
             if stop_requested() or _google_blocked(page):
                 return None
+            if _google_limited(page):
+                raise GoogleMapsLimitedError()
             actual = _panorama(page.url)
             if (not actual or actual[3] != pano or _metres(actual, camera) > 3
                     or abs((actual[2]-heading+180) % 360-180) > 3):
@@ -605,6 +851,11 @@ def _capture_street_views(page, address, tag, *, max_views=3):
         if side:
             try:
                 camera = _side_view(page, front, pin, side) if pin else None
+            except GoogleMapsLimitedError as exc:
+                if shots:
+                    _mark_restricted(page, address, tag, "limited_view", exc.evidence)
+                    break
+                raise
             except Exception:
                 camera = None
             if stop_requested() or _google_blocked(page) or time.monotonic() >= deadline:
@@ -613,9 +864,19 @@ def _capture_street_views(page, address, tag, *, max_views=3):
                 camera = front[0], front[1], front[2] + side * 18, front[3]
         try:
             path = capture(camera)
+        except GoogleMapsLimitedError as exc:
+            if shots:
+                _mark_restricted(page, address, tag, "limited_view", exc.evidence)
+                break
+            raise
         except Exception as exc:
             if stop_requested() or _google_blocked(page):
                 break
+            if _google_limited(page):
+                if shots:
+                    _mark_restricted(page, address, tag, "limited_view")
+                    break
+                raise GoogleMapsLimitedError() from exc
             if not side and not pin:
                 raise
             print(f"[Google Maps] {tag} 朝向 {camera[2]:.0f}° 未完成: {type(exc).__name__}", flush=True)
@@ -624,6 +885,7 @@ def _capture_street_views(page, address, tag, *, max_views=3):
             break
         if path:
             shots.append(path)
+            _capture_checkpoint(shots)
             if len(shots) >= max_views:
                 break
     return [] if stop_requested() else shots
@@ -632,49 +894,109 @@ def _capture_street_views(page, address, tag, *, max_views=3):
 grab_listing_photos = _grab_listing_photos
 
 
-def capture_address_main(address: str, tag: str = "address"):
+def _execute_maps_capture(address, tag, photos, *, max_views=3, progress=None):
+    from ..maps_capture_process import capture
+    global _MAPS_FAILURE_STREAK
+    result, access = capture(address, tag, photos, max_views=max_views,
+                             timeout=_MAPS_CAPTURE_SECONDS, cancelled=_maps_cancelled, progress=progress)
+    if access and access.get("kind") in _MAPS_COOLDOWN_SECONDS:
+        with _GOOGLE_LOCK:
+            _MAPS_FAILURE_STREAK = min(_MAPS_FAILURE_STREAK + 1, 6)
+            seconds = min(_MAPS_MAX_COOLDOWN,
+                          _MAPS_COOLDOWN_SECONDS[access["kind"]] * 2 ** (_MAPS_FAILURE_STREAK - 1))
+            access = dict(access, retry_after_s=seconds, consecutive_failures=_MAPS_FAILURE_STREAK)
+            _MAPS_COOLDOWNS[None] = (time.monotonic() + seconds, access.copy())
+        if (isinstance(result, dict)
+                and (result.get("maps_access") or {}).get("kind") in _MAPS_COOLDOWN_SECONDS):
+            result = _maps_failure(access, photos)
+    elif (isinstance(result, list) and result) or (isinstance(result, dict) and result.get("status") == "pass"):
+        _maps_succeeded()
+    return result
+
+
+def capture_address_main(address: str, tag: str = "address", *, progress=None):
     """地址取证仅拍首个对准目标的室外街景，不做房源比对或付费 AI。"""
-    from .. import browser
-    page = browser.new_page_in("edge_profile_address_evidence", standard_edge=True)
+    with _maps_slot(_strip_unit(address), progress) as pause:
+        if pause:
+            return _maps_failure(pause, [])
+        return _execute_maps_capture(address, tag, [], max_views=1, progress=progress)
+
+
+def _capture_address_main_serial(address, tag):
+    street = _strip_unit(address)
+    if pause := _maps_cooldown(street):
+        return _maps_failure(pause, [])
+    if stop_requested():
+        return {"status": "suspect", "message": "街景核查已停止", "screenshot": ""}
+    page = new_maps_page()
     try:
-        photos = _capture_street_views(page, _strip_unit(address), tag, max_views=1)
+        photos = _capture_street_views(page, street, tag, max_views=1)
+        restricted = _maps_cooldown(street)
+        if not restricted and not stop_requested():
+            kind = ("challenge" if _google_blocked(page) else
+                    "limited_view" if _google_limited(page) else None)
+            if kind:
+                restricted = _mark_restricted(page, street, tag, kind)
         if not photos:
+            if restricted:
+                return _maps_failure(restricted, [])
             return {"status": "suspect", "message": "未取得可用室外街景，可能无覆盖或访问受限",
                     "screenshot": ""}
+        if not restricted:
+            _maps_succeeded()
         return {"status": "pass", "message": "已取得面向目标地址的室外街景；拍摄时间以图中标注为准",
                 "screenshot": photos[0]}
     except GoogleMapsLimitedError as exc:
-        return {"status": "suspect", "message": f"Google Maps 访问失败：{exc}", "screenshot": ""}
+        return _maps_failure(_mark_restricted(page, street, tag, "limited_view", exc.evidence), [])
     finally:
-        safe_close(page)
+        close_maps_page(page)
 
 
-def _read_maps(address, tag, photos):
+def _read_maps(address, tag, photos, *, progress=None):
+    with _maps_slot(_strip_unit(address), progress) as pause:
+        if pause:
+            return _maps_failure(pause, photos)
+        return _execute_maps_capture(address, tag, photos, progress=progress)
+
+
+def _read_maps_serial(address, tag, photos):
     started = time.monotonic()
+    street = _strip_unit(address)
     for attempt in range(2):
         if stop_requested():
             return []
-        page = new_page()
+        if pause := _maps_cooldown(street):
+            return _maps_failure(pause, photos)
+        page = new_maps_page()
         try:
             try:
-                shots = _capture_street_views(page, _strip_unit(address), tag)
+                shots = _capture_street_views(page, street, tag)
             except PlaywrightTimeout:
                 shots = []
-            if shots or stop_requested():
-                return shots
+            if stop_requested():
+                return []
+            if pause := _maps_cooldown(street):
+                return shots or _maps_failure(pause, photos)
             if _google_blocked(page):
-                return {"status": "suspect", "screenshot": "", "extra_shots": [],
-                        "message": "Google Maps 访问失败，出现验证页，停止本轮街景重试",
-                        "detail": {}, "photos": photos}
+                access = _mark_restricted(page, street, tag, "challenge")
+                return shots or _maps_failure(access, photos)
+            if _google_limited(page):
+                access = _mark_restricted(page, street, tag, "limited_view")
+                return shots or _maps_failure(access, photos)
+            if shots:
+                _maps_succeeded()
+                return shots
             # 给后续识图留出时间，慢任务不叠加第二轮拍摄。
             if attempt or time.monotonic() - started >= 90:
                 return []
             print(f"[Google Maps] {tag} 首次未取得街景，换新页面重试一次", flush=True)
+        except GoogleMapsLimitedError as exc:
+            return _maps_failure(_mark_restricted(page, street, tag, "limited_view", exc.evidence), photos)
         except Exception as exc:
             return {"status": "suspect", "screenshot": "", "extra_shots": [],
                     "message": f"Google Maps 访问失败: {exc}", "detail": {}, "photos": photos}
         finally:
-            safe_close(page)
+            close_maps_page(page)
 
 
 def _select_views(shots, indices):
@@ -710,9 +1032,14 @@ def grab_streetview_as_photo(address: str, tag: str) -> list:
 def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
                       photos: list = None, *, require_original: bool = False,
                       shared_gallery: bool = False, check_business: bool = False,
-                      business_search=None, office_verified: bool = False) -> dict:
+                      business_search=None, office_verified: bool = False, progress=None) -> dict:
     """网络重读只包裹图片采集，避免重复提交后续 AI 对比。"""
-    street_shots = read_with_recovery(lambda: _read_maps(address, tag, photos))
+    if _maps_cancelled():
+        return _maps_failure({"kind": "stopped", "retry_after_s": 0}, photos)
+    street_shots = read_with_recovery(lambda: _read_maps(address, tag, photos, progress=progress)
+                                    if progress else _read_maps(address, tag, photos))
+    if _maps_cancelled():
+        return _maps_failure({"kind": "stopped", "retry_after_s": 0}, photos)
     if isinstance(street_shots, dict):
         return street_shots
 
@@ -721,15 +1048,23 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
         photos = read_with_recovery(lambda: _grab_listing_photos(listing_url, tag, address=address))
     if listing_url and (urlsplit(listing_url).hostname or "").removeprefix("www.") != "cbre.com":
         require_original = True
+    if _maps_cancelled():
+        return _maps_failure({"kind": "stopped", "retry_after_s": 0}, photos)
     if not street_shots:
         return {"status": "suspect", "screenshot": "", "extra_shots": [],
                 "message": "未取得可用室外街景，可能没有覆盖、仅有室内全景或渲染未完成，已跳过识图", "detail": {},
                 "photos": photos}
     street_shots = dedupe_photos(street_shots, exact_only=True)
     photos = dedupe_photos(photos or [])
+    if _maps_cancelled():
+        return _maps_failure({"kind": "stopped", "retry_after_s": 0}, photos)
     result = {}
     picked = []
     try:
+        if progress:
+            progress("街景采图完成，开始自动选图与同楼核验")
+        if _maps_cancelled():
+            return _maps_failure({"kind": "stopped", "retry_after_s": 0}, photos)
         if not photos and (require_original or check_business) and not office_verified:
             status, msg = "suspect", "无可核实的挂牌原图，不能确认同楼，街景仅供人工复核"
         elif not photos:
@@ -759,20 +1094,55 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
                 if result.get(key):
                     msg += f" | {label}: {'; '.join(result[key])[:120]}"
             # 室内挂牌图不能比对外墙。已有独立办公用途证据时，可用街景清晰门牌补证。
-            if (status == "suspect" and office_verified and not result.get("source_exteriors")
+            if (status == "suspect" and office_verified and result.get("listing_use") != "non_office"
+                    and not result.get("source_exteriors")
+                    and not str(result.get("reason") or "").startswith("外观有差异，但街景未读到目标门牌")
                     and not deepseek_client._number_conflict(address, result)
-                    and not result.get("source_numbers")):
+                    and not result.get("source_numbers") and not _maps_cancelled()):
                 alternate = {}
+                # 门牌补证不能推翻前次对同一画面严重遮挡、道路或局部墙面的判断。
+                checks = result.get("view_checks")
+                eligible = list(enumerate(street_shots, 1))
+                if isinstance(checks, list):
+                    scenes, wrong_number = {}, set()
+                    for item in checks:
+                        if isinstance(item, dict) and type(item.get("view")) is int:
+                            scenes.setdefault(item["view"], set()).add(str(item.get("scene")))
+                            if deepseek_client._number_conflict(address, {
+                                    "visible_number": item.get("number")}):
+                                wrong_number.add(item["view"])
+                    eligible = [(i, path) for i, path in eligible
+                                if scenes.get(i) == {"facade"} and i not in wrong_number]
+                # 先排除不可用画面再发模型，避免把遮挡图上的门牌借给另一张。
                 views = deepseek_client.pick_best_streetviews(
-                    street_shots, limit=len(street_shots), address=address, details=alternate)
+                    [path for _, path in eligible], limit=len(eligible), address=address,
+                    details=alternate) if eligible else []
+                mapping = {i: old for i, (old, _) in enumerate(eligible, 1)}
+                views = [mapping[i] for i in views if type(i) is int and i in mapping]
+                alternate["best"] = views
+                if isinstance(alternate.get("business"), dict):
+                    business_view = alternate["business"].get("view")
+                    alternate["business"]["view"] = (mapping.get(business_view, 0)
+                        if type(business_view) is int else 0)
                 number = re.match(r"^\s*(\d+)\s", address)
-                if views and number and str(alternate.get("visible_number") or "").strip() == number[1]:
+                conflict = deepseek_client._number_conflict(address, alternate)
+                result["address_verification"] = alternate
+                if conflict:
+                    result["visible_number"] = alternate.get("visible_number")
+                    result["reason"] = conflict
+                    msg = conflict
+                elif views and number and str(alternate.get("visible_number") or "").strip() == number[1]:
+                    comparison = result
                     result = dict(alternate, conclusion="pass", valid_views=views,
-                                  best_view=views[0], verification_method="visible_address")
+                                  best_view=views[0], verification_method="visible_address",
+                                  listing_comparison=comparison)
                     picked, status = views, "pass"
                     msg = "挂牌用途为独立办公室，街景清晰门牌与已验证地址对应"
     except Exception as exc:
         status, msg = "suspect", f"DeepSeek 对比调用失败: {exc}"
+    result.setdefault("conclusion", {"pass": "pass", "fail": "reject"}.get(status, "suspect"))
+    if _maps_cancelled():
+        return _maps_failure({"kind": "stopped", "retry_after_s": 0}, photos)
     # 展示去重不能删除已核实同楼的其他角度中的经营冲突。
     matched_views = list(picked) if status == "pass" else []
     result["matched_views"] = matched_views
@@ -792,6 +1162,8 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
         status, msg = "suspect", "没有可保存的有效建筑视角，需人工复核"
         if photos:
             result.update(conclusion="suspect", reason=msg)
+    if _maps_cancelled():
+        return _maps_failure({"kind": "stopped", "retry_after_s": 0}, photos)
     business = None
     if check_business and not photos and status != "pass":
         business = {"status": "suspect", "reason": "缺少挂牌原图，不能确认同楼经营状态"}

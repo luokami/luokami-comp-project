@@ -1039,6 +1039,29 @@ def _detail_fields(data: dict) -> dict:
     return info
 
 
+def _refresh_detail_photos(pg, listing_url: str, existing: list) -> list:
+    """补读异步图库；最多两次快照、一次短等待，始终限定同一挂牌。"""
+    photos = list(dict.fromkeys(existing or []))
+    expected = _listing_id(listing_url)
+    if not expected:
+        return photos
+    for attempt in range(2):
+        if len(photos) >= 3 or _listing_id(pg.url) != expected:
+            break
+        try:
+            if attempt:
+                pg.wait_for_timeout(400)
+            if _listing_id(pg.url) != expected:
+                break
+            snapshot = pg.evaluate(_DETAIL_JS) or {}
+            if _listing_id(pg.url) != expected:
+                break
+            photos = list(dict.fromkeys([*photos, *(snapshot.get("imgs") or [])]))
+        except Exception:
+            break
+    return photos
+
+
 def fetch_broker_info(listing_url: str) -> dict:
     """打开 CBRE 详情页，解析套间表/单价/面积/经纪人 + 点击展开电话邮箱。"""
     info = {"price": "", "agent": "", "phone": "", "email": "", "area": "",
@@ -1101,6 +1124,9 @@ def fetch_broker_info(listing_url: str) -> dict:
             return info
         contacts["agent"] = contacts["agent"] or info["agent"]
         info.update(contacts)
+        info["photo_urls"] = _refresh_detail_photos(pg, listing_url, info["photo_urls"])
+        if _listing_id(pg.url) != _listing_id(listing_url):
+            return {"gone": True, "contacts": [], "contact_verified_card": False}
         supplement_phone(pg, listing_url, info)
         if info.get("agent"):
             info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
