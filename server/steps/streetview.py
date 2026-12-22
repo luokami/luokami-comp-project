@@ -17,7 +17,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from .. import config, deepseek_client, proxy_runtime, request_log
 from . import business_check
-from ..addrutil import CITY_STATE_ZIP, listing_parts, same_building
+from ..addrutil import CITY_STATE_ZIP, listing_parts, same_building, unit_key
 from ..photo_quality import dedupe_photos
 from ..browser import (close_maps_page, goto_retry as _goto_retry, interruptible_sleep,
                        new_maps_page, new_page, read_with_recovery, safe_close, shot,
@@ -104,7 +104,7 @@ def _strip_unit(address: str) -> str:
     return re.sub(r"(\b\d{5})-\d{4}$", r"\1", street)
 
 
-def _save_photo(body: bytes, tag: str, idx: int) -> str | None:
+def _save_photo(body: bytes, tag: str, idx: int, *, rendered=False) -> str | None:
     """按魔数落盘：扩展名跟着真实格式走，SVG/HTML/错误页直接丢弃。
     以前一律写 .jpg，于是把站点占位 SVG 存成 jpg，DeepSeek 收到
     data:image/jpeg,<svg> 就返回 400 unsupported image（实测）。
@@ -120,13 +120,17 @@ def _save_photo(body: bytes, tag: str, idx: int) -> str | None:
             if max(im.size) < 320 or min(im.size) < 150 or im.width * im.height > 45_000_000:
                 return None
             im.load()  # 排除损坏的图片以及仅带图片文件头的错误页。
+            if rendered and (("A" in im.getbands() and im.getchannel("A").getextrema()[0] < 255)
+                             or not _usable_pixels(im)):
+                return None
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return None
     if _is_shared_photo(body, tag):
         return None
     # 跨设备仅迁移了数据库时，旧记录仍可能引用不存在的 rN_photo0。
     # 始终使用独立文件名，避免删除递补、编号复用后重新占据该引用。
-    p = Path(config.SHOTS_DIR) / f"{tag}_photo{uuid.uuid4().int}{idx:02d}.{ext}"
+    kind = "_rendered" if rendered else ""
+    p = Path(config.SHOTS_DIR) / f"{tag}_photo{kind}{uuid.uuid4().int}{idx:02d}.{ext}"
     with p.open("xb") as stream:
         stream.write(body)
     return str(p)
@@ -139,26 +143,28 @@ def _listing_origin(url: str) -> str:
 
 def _grab_listing_photos(listing_url: str, tag: str, limit: int = 3, *, address: str = "", fetch_detail=None) -> list[str]:
     """补抓与主流程使用同一份挂牌相册，不能扫描整页或偷用推荐房源的图片。"""
-    from . import cityfeet, commercialcafe, commercialsearch, crexi, loopnet, officespace
+    from . import cbre, cityfeet, commercialcafe, commercialsearch, crexi, loopnet, officespace
     sources = {"loopnet.com": loopnet, "cityfeet.com": cityfeet, "crexi.com": crexi,
                "commercialcafe.com": commercialcafe, "commercialsearch.com": commercialsearch,
-               "officespace.com": officespace}
+               "officespace.com": officespace, "cbre.com": cbre}
     parsed = urlsplit(listing_url or "")
     feed = sources.get((parsed.hostname or "").removeprefix("www."))
-    # CBRE 无主图库时仍按原有规则仅筛选街景。禁止访问未注册来源。
+    # 只允许注册来源的同一挂牌，不扫描推荐图或其他网站。
     if not feed or parsed.scheme != "https" or parsed.username is not None or stop_requested():
         return []
     info = (fetch_detail or feed.fetch_broker_info)(listing_url) or {}
     if (info.get("status") == "fail" or any(info.get(k) for k in
-            ("blocked", "gone", "not_found", "unverified_address", "shared_gallery", "is_campus"))
-            or not info.get("address") or (address and not same_building(address, info["address"]))):
+            ("blocked", "gone", "not_found", "unverified_address", "identity_conflict", "shared_gallery", "is_campus"))
+            or not info.get("address") or (address and not same_building(address, info["address"]))
+            or (address and unit_key(address) and unit_key(info["address"])
+                and unit_key(address) != unit_key(info["address"]))):
         return []
     urls = info.get("photo_urls") or []
     return download_photo_urls(urls, tag, referer=listing_url, limit=limit) if urls else []
 
 
-def download_photo_urls(urls: list, tag: str, referer: str = "", limit: int = 3) -> list[str]:
-    """下载已知图片 URL（详情页已解析出来），不再导航整页。
+def download_photo_urls(urls: list, tag: str, referer: str = "", limit: int = 3, *, allow_rendered=True) -> list[str]:
+    """优先下载挂牌图片，缺图时仅为下载失败的资产尝试截取网页单图。
 
     用浏览器上下文的 request API：共享 Cookie/UA、可补 Referer，
     与 _grab_listing_photos 同一套下载方式，只是省掉第二次打开详情页。
@@ -176,6 +182,7 @@ def download_photo_urls(urls: list, tag: str, referer: str = "", limit: int = 3)
     ordered = prio + [u for u in urls if u not in prio]
     paths: list[str] = []
     remaining = limit * 3
+    excluded, failed = set(), []
     errors = set()
     requests = 0
     valid = []
@@ -188,6 +195,7 @@ def download_photo_urls(urls: list, tag: str, referer: str = "", limit: int = 3)
                 break
             # 前两张常是建筑外观。只对传输故障或 5xx 原位补试一次，共用原请求上限。
             timeouts = (20000, 10000) if i < 2 else (20000,)
+            kind = ""
             for attempt, timeout in enumerate(timeouts, 1):
                 if remaining <= 0 or (cancelled := stop_requested()):
                     break
@@ -224,8 +232,10 @@ def download_photo_urls(urls: list, tag: str, referer: str = "", limit: int = 3)
                         p = _save_photo(body, tag, i)
                         if p:
                             paths.append(p)
+                            excluded.add(src)
                         else:
                             kind = "invalid_image"
+                            excluded.add(src)
                             print(f"[挂牌图片] {record} 序号 {i:02d} 未通过图片校验或占位图检查", flush=True)
                     except Exception as exc:
                         kind = "save_failure"
@@ -238,10 +248,25 @@ def download_photo_urls(urls: list, tag: str, referer: str = "", limit: int = 3)
                                          retryable=retryable)
                 if not retryable:
                     break
+            if kind and kind != "invalid_image":
+                # 已判为占位图的资产不能通过截屏重新混入。
+                failed.append(src)
             if cancelled:
                 break
         # 先比较整个候选集，高清原图可能排在前三张之后。
         valid = dedupe_photos(paths)[:limit]
+        if allow_rendered and failed and len(valid) < limit and not stop_requested() and request_log.source_of(referer):
+            try:
+                from .listing_photo_capture import _asset_key, capture_listing_photos
+                excluded_keys = {_asset_key(url) for url in excluded} | {None}
+                unresolved = [url for url in failed if _asset_key(url) not in excluded_keys]
+                if unresolved:
+                    paths.extend(capture_listing_photos(referer, unresolved, tag, limit=limit - len(valid)))
+                    valid = dedupe_photos(paths)[:limit]
+            except Exception as exc:
+                request_log.record_event(stage="photo_capture", url=referer, **meta,
+                                         error_kind="capture_failure", outcome="failure",
+                                         valid_count=0, exception=exc)
         return valid
     except Exception as exc:
         errors.add(request_log.classify_error(exception=exc))
@@ -279,6 +304,15 @@ def _geocode(address: str):
     return None
 
 
+def _usable_pixels(image) -> bool:
+    from PIL import ImageStat
+    small = image.convert("L").resize((64, 64))
+    stat = ImageStat.Stat(small)
+    mean, stddev = stat.mean[0], stat.stddev[0]
+    bright = sum(small.histogram()[19:]) / 4096
+    return 12 < mean < 245 and stddev > 12 and bright > 0.08
+
+
 def _usable_street_image(path: str) -> bool:
     """过滤 Google 街景尚未渲染完成时的黑屏、**白屏**和纯色空图。
 
@@ -286,13 +320,9 @@ def _usable_street_image(path: str) -> bool:
     (mean=255, stddev=0) 也会通过，最后导出白图当房源照片。
     正常街景灰度标准差约 50，白屏/黑屏为 0，这里要求 > 12 且均值不顶格。"""
     try:
-        from PIL import Image, ImageStat
-        img = Image.open(path).convert("L")
-        small = img.resize((64, 64))
-        stat = ImageStat.Stat(small)
-        mean, stddev = stat.mean[0], stat.stddev[0]
-        bright = sum(1 for px in small.getdata() if px > 18) / 4096
-        return 12 < mean < 245 and stddev > 12 and bright > 0.08
+        from PIL import Image
+        with Image.open(path) as img:
+            return _usable_pixels(img)
     except Exception:
         return False
 

@@ -65,7 +65,7 @@ class AutoStreetExportTests(unittest.TestCase):
     def test_collection_checks_the_future_passed_display_without_changing_record(self):
         from server import pipeline
         self.row["conclusion"] = "核查中"
-        self.assertEqual(pipeline._display_photo_count(self.row), 3)
+        self.assertEqual(pipeline._approval_photo_count(self.row), 3)
         self.assertEqual(self.row["conclusion"], "核查中")
 
     def test_uncertain_facades_and_legacy_pixels_are_not_automatically_selected(self):

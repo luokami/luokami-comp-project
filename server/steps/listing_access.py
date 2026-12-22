@@ -9,20 +9,55 @@ from .. import browser
 
 def manual_details(urls, fetch, *, client, screenshot=False, detail_loaded=False, accept=None):
     """手动链接逐条走同一详情读取路径。已读到的部分也保留，遇拒绝立即停止。"""
-    candidates, shot = [], ""
-    for url in urls or ():
+    candidates, shot, errors = [], "", []
+
+    def finish(result):
+        if errors:
+            # 只保留链接序号和受控诊断，异常原文可能携带代理凭据或带签名的 URL。
+            first = errors[0]
+            result.update(failed_count=len(errors), errors=errors)
+            result["message"] += (f"；{len(errors)} 条详情未完成"
+                                  f"（第 {first['index']} 条：{first['reason']}，{first['error_type']}）")
+            if not result.get("blocked") and not result.get("cancelled"):
+                result["retryable"] = True
+                result["message"] += "，可重试未完成链接"
+        return result
+
+    def cancelled():
+        return finish({"status": "warn", "cancelled": True, "candidates": candidates,
+                       "message": "已停止读取手动链接", "screenshot": shot})
+
+    for index, url in enumerate(urls or (), 1):
         url = (url or "").strip()
         if not url:
             continue
         if client.stop_requested():
-            return {"status": "warn", "cancelled": True, "candidates": candidates,
-                    "message": "已停止读取手动链接", "screenshot": shot}
-        info = (fetch(url, screenshot=not shot) if screenshot else fetch(url)) or {}
+            return cancelled()
+        try:
+            info = (fetch(url, screenshot=not shot) if screenshot else fetch(url)) or {}
+            if not isinstance(info, dict):
+                raise TypeError("invalid detail result")
+        except Exception as exc:
+            if client.stop_requested():
+                return cancelled()
+            name = type(exc).__name__
+            if isinstance(exc, RuntimeError) and "读取重试预算已用尽" in str(exc):
+                reason = "读取重试预算已用尽"
+            elif isinstance(exc, TimeoutError) or name in ("TimeoutError", "ReadDeadlineExceeded"):
+                reason = "读取超时"
+            else:
+                reason = "详情读取异常"
+            errors.append({"index": index, "error_type": name, "reason": reason})
+            continue
         if (info.get("blocked") or info.get("auth_required") or info.get("requires_verification")
                 or info.get("http_status") in (401, 403, 429)):
-            return {**info, "status": "fail", "blocked": True, "candidates": candidates,
-                    "message": info.get("message") or "手动链接访问受限，停止本来源后续读取",
-                    "screenshot": info.get("screenshot") or shot}
+            return finish({**info, "status": "fail", "blocked": True, "candidates": candidates,
+                           "message": info.get("message") or "手动链接访问受限，停止本来源后续读取",
+                           "screenshot": info.get("screenshot") or shot})
+        if info.get("status") == "fail" and (info.get("retryable") or
+                info.get("message") == "读取重试预算已用尽，当前页面待重试"):
+            errors.append({"index": index, "error_type": "read_failed", "reason": "详情读取未完成"})
+            continue
         if (not info.get("address") or info.get("status") == "fail" or info.get("unverified_address")
                 or info.get("gone") or info.get("not_found") or (accept and not accept(info))):
             continue
@@ -34,8 +69,8 @@ def manual_details(urls, fetch, *, client, screenshot=False, detail_loaded=False
             # 严格核价的站仍需按原规则合并报价、检查套间和地址，但不必再打开网页。
             card["_preloaded_detail"] = deepcopy(info)
         candidates.append(card)
-    return {"status": "pass" if candidates else "warn", "candidates": candidates, "screenshot": shot,
-            "message": f"手动链接解析出 {len(candidates)} 个候选房源"}
+    return finish({"status": "pass" if candidates else "warn", "candidates": candidates, "screenshot": shot,
+                   "message": f"手动链接解析出 {len(candidates)} 个候选房源"})
 
 
 def failure(message, **fields):

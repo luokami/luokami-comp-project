@@ -22,13 +22,13 @@ from .source_queue import SourceQueue
 from .source_progress import SourceProgress, detail_issue
 from .collection_monitor import CollectionMonitor
 from .source_sync import SourceSync
+from .photo_policy import MIN_APPROVAL_PHOTOS, approval_photos
 from . import request_log
 from .browser import read_with_recovery, ReadDeadlineExceeded, MAX_READ_ATTEMPTS
 from .listing_quality import Evidence, Observations, space_unit, standard_matches
 from .lease_policy import office_use
 from .detail_lane import DetailLane
 from .quote_review import quote_review_reason
-from .shot_paths import listing_photos
 from .terms_quality import assess_terms
 from .steps import (cbre, commercialcafe, commercialsearch, crexi, cityfeet, loopnet,
                     officespace, smarty, streetview, opencorporates)
@@ -61,10 +61,8 @@ def _selected_sources(params):
     return list(dict.fromkeys(s for s in selected if s in FEEDS)) or ["loopnet"]
 
 
-def _display_photo_count(record):
-    """与导出使用同一套可展示图片规则，待核实角度不改变原核验结果。"""
-    from .excel_export import display_photos
-    return len(display_photos(dict(record, conclusion="通过")))
+def _approval_photo_count(record):
+    return len(approval_photos(record))
 
 
 def _street_office_verified(details, photos):
@@ -635,6 +633,103 @@ class TaskRunner:
         result["sync_cache"] = self._sync_cache.snapshot() if self._sync_cache else {}
         return result
 
+    def _retry_photo_evidence(self, original, photos, *, budget=None):
+        """图片缺口只补同一挂牌；不重新支付已核实的地址、街景和查重。"""
+        shots = list(original.get("screenshots") or [])
+        if self.stopped:
+            return photos, shots
+        rid, source, url = original["id"], original["source"], original["listing_url"]
+        # 固定领取后的版本，空结果和异常也必须校验，避免覆盖并发修改。
+        initial = store.get_record(rid)
+        if (not initial or initial.get("conclusion") != "核查中"
+                or any(initial.get(key) != original.get(key)
+                       for key in ("id", "address", "source", "listing_url"))):
+            raise store.ManualReviewPreserved("补图前记录归属已变化")
+        shots = list(dict.fromkeys([*shots, *initial["screenshots"]]))
+        self.emit(f"补齐房源图片（需 {MIN_APPROVAL_PHOTOS} 张不同合格图），复用已核实步骤")
+        photo_summary_seen = False
+        failure_kind = ""
+        added = []
+        conflict = ""
+        price_budget = budget or record_retry.plan(original).get("budget")
+
+        def checked_detail(link):
+            nonlocal conflict
+            info = self._source_detail(source, link) or {}
+            address = original["address"]
+            # 只用同楼同套间的新证据推翻旧结论，不把别的套间价格带进来。
+            if (info.get("address") and same_building(address, info["address"])
+                    and not (unit_key(address) and unit_key(info["address"])
+                             and unit_key(address) != unit_key(info["address"]))):
+                target = unit_key(address)
+                spaces = [s for s in info.get("spaces") or [] if isinstance(s, dict)
+                          and space_unit(s) == target and (not s.get("building_address")
+                          or same_building(address, s["building_address"]))
+                          and not s.get("building_unverified")]
+                rows = spaces or ([None] if unit_key(info["address"]) == target else [])
+                from .lease_policy import lease_fields
+                lease = lease_fields(info)
+                if lease["office_status"] == "exclude":
+                    conflict = "补图时原挂牌明确为非办公用途"
+                elif lease["availability"] == "unavailable":
+                    conflict = "补图时原挂牌明确已出租或不可租"
+                for space in rows:
+                    terms = assess_terms(info, space)
+                    monthly = max((v for v in (terms.get("base_monthly"), terms.get("known_monthly"),
+                                  terms.get("quoted_total_monthly")) if _valid_monthly(v)), default=0)
+                    if terms["office_status"] == "exclude" or terms["availability"] == "unavailable":
+                        conflict = "补图时目标套间明确非办公或已不可租"
+                    elif (monthly and price_budget and not terms.get("conflicts")
+                          and not price_budget[0] <= monthly <= price_budget[1]):
+                        conflict = "补图时目标套间明确月租已超出预算"
+                if conflict:
+                    return dict(info, status="fail")
+            return info
+
+        def observe_photo(event):
+            nonlocal photo_summary_seen
+            if event.get("stage", "").startswith("photo_"):
+                photo_summary_seen |= event.get("stage") == "photo_summary"
+                self.collection_monitor.observe_request(event)
+
+        try:
+            with request_log.context(task_id=self.task_id, source=source, record_id=rid,
+                                     observer=observe_photo):
+                added = read_with_recovery(lambda: streetview.grab_listing_photos(
+                    url, tag=f"r{rid}", address=original["address"],
+                    fetch_detail=checked_detail)) or []
+        except Exception as exc:
+            failure_kind = request_log.classify_error(exception=exc)
+            self.emit(f"补图未完成（{type(exc).__name__}），保留已完成核查和图片", "warn")
+        finally:
+            if not photo_summary_seen:
+                event = request_log.record_event(
+                    stage="photo_summary", task_id=self.task_id, source=source, record_id=rid, url=url,
+                    outcome="cancelled" if self.stopped else "failure" if failure_kind or not added else "success",
+                    error_kind=failure_kind or ("cancelled" if self.stopped else "no_photos" if not added else ""),
+                    request_count=0, saved_count=len(added), valid_count=len(added))
+                self.collection_monitor.observe_request(event)
+        current = store.get_record(rid)
+        if current != initial:
+            # 只收尾仍属于本次领取的未完成记录，保留并发备注和证据。
+            if (current and current.get("conclusion") == "核查中"
+                    and all(current.get(k) == initial.get(k) for k in
+                            ("created_at", "address", "source", "listing_url"))):
+                store.update_record(rid, expected_record=current, conclusion="待重试")
+            raise store.ManualReviewPreserved("补图过程中记录已变化")
+        if conflict:
+            quality = dict(current.get("quality") or {})
+            quality["conflicts"] = [*quality.get("conflicts", []), conflict]
+            quality["verification"] = {}
+            store.update_record(rid, expected_record=current, conclusion="不通过", notes=conflict, quality=quality)
+            raise store.ManualReviewPreserved(conflict)
+        if self.stopped or not added:
+            return photos, shots
+        shots = list(dict.fromkeys([*shots, *added]))
+        if store.update_record(rid, expected_record=current, screenshots=shots) is False:
+            raise store.ManualReviewPreserved("补图写回时记录已变化")
+        return streetview.dedupe_photos([*photos, *added]), shots
+
     def _watch_collection(self):
         while not self._health_stop.wait(15):
             self.collection_monitor.check_idle(running=not self.done and not self.stopped)
@@ -1103,6 +1198,7 @@ class TaskRunner:
                 return None
             sequential = bool(getattr(_feed, "SEQUENTIAL_PAGES", False))
             page_ids = set()
+            page_signatures = set()
             last_page = False
             no_new_streak = 0  # 连续多少页无全新候选（第 2 页起计）
             # OfficeSpace 为独立滚动区，同一页要滚到底，不能在第 40 个挂牌截断。
@@ -1113,8 +1209,11 @@ class TaskRunner:
             used: set = set()
             visits = 0
             total_pages = 0
-            cached_total = 0 if sequential else store.page_limit_get(skey)
-            reset_done = False
+            cached_total = store.page_limit_get(skey)
+            if sequential and cached_total and set(range(1, cached_total + 1)) <= seen_pages:
+                self.emit(f"{_label} 近期已完整检查全部{cached_total}页，保留进度，不重复读取")
+                progress.update(source_key, listing="近期已查")
+                return
             plan: list = []
 
             def _recover_page(number, read):
@@ -1212,6 +1311,8 @@ class TaskRunner:
                     store.page_limit_set(skey, total)
                 return total
 
+            parsed_cards = set()
+            consecutive_overlaps = 0
             while not _cancelled():
                 if sequential:
                     # 无可靠页码的站点必须从首页顺序核对，旧的估算页数不能证明某一页存在。
@@ -1238,18 +1339,9 @@ class TaskRunner:
                         remaining = [p for p in range(1, total_pages + 1)
                                      if p not in used and p not in seen_pages]
                         if not remaining:
-                            if reset_done or used:
-                                self.emit(f"{_label} 共 {total_pages} 页已全部遍历，"
-                                          f"未再产出全新候选", "warn")
-                                return
-                            # 所有页都检查过：清空翻页记忆，再随机重跑一轮（只重置一次）
-                            reset = store.page_reset(skey)
-                            seen_pages.clear()
-                            used.clear()
-                            reset_done = True
-                            self.emit(f"该搜索条件共 {total_pages} 页都检查过了，重置翻页记录"
-                                      f"（清掉 {reset} 条），重新随机遍历", "warn")
-                            continue
+                            self.emit(f"{_label} 共 {total_pages} 页近期已检查，未发现待查新页；"
+                                      "保留翻页进度，不清空重扫（24小时后允许增量检查）", "warn")
+                            return
                         plan = remaining
                         random.shuffle(plan)
                         self.emit(f"步骤1：{_label} 全部 {total_pages} 页按随机顺序遍历"
@@ -1303,22 +1395,29 @@ class TaskRunner:
                         else:
                             progress.list_issue(source_key, "已遍历可读挂牌，缺地址页保留待补查")
                         return
+                    # 原始 ID 在解析地址前就已收集，重叠页可能补出先前缺失的有效挂牌。
+                    cards = {(store.canonical_listing_url(c.get("listing_url", "")), store.listing_key(c["address"]))
+                             for c in r1["candidates"]}
+                    signature = frozenset(r1.get("page_ids") or (url or addr for url, addr in cards))
+                    confirmed_next = (r1.get("page_ok") is True and page_no < int(r1.get("total_pages") or 0))
+                    overlap = signature in page_signatures or (sequential and signature <= page_ids)
+                    consecutive_overlaps = consecutive_overlaps + 1 if overlap and not cards - parsed_cards else 0
+                    parsed_cards.update(cards)
+                    if signature:
+                        # 已确认页码且还有下一页时，允许一次完整重叠，避免挡住第三页的新挂牌。
+                        if consecutive_overlaps and (not confirmed_next or consecutive_overlaps >= 2):
+                            _incomplete(source_key, f"第 {page_no} 页重复同一批挂牌，停止该来源并保留未完成进度")
+                            return
+                        page_signatures.add(signature)
                     if sequential:
                         # 按页面原始挂牌去重，不能把「全是历史地址」误判为首页回落。
-                        ids = set(r1.get("page_ids") or (
-                            store.canonical_listing_url(c.get("listing_url", "")) or store.listing_key(c["address"])
-                            for c in r1["candidates"]
-                        ))
-                        if not ids:
+                        if not signature:
                             _incomplete(source_key, f"第 {page_no} 页缺少可核对的挂牌标识")
                             return
-                        confirmed_next = (r1.get("page_ok") is True
-                                          and page_no < int(r1.get("total_pages") or 0))
-                        if ids <= page_ids and not confirmed_next:
-                            _incomplete(source_key, f"第 {page_no} 页重复，无法确认已到末页")
-                            return
-                        page_ids.update(ids)
+                        page_ids.update(signature)
                         last_page = bool(r1.get("last_page"))
+                        if last_page and not r1.get("skipped_count"):
+                            store.page_limit_set(skey, page_no)
                     if end:
                         real = int(r1.get("total_pages") or 0) or max(page_no - 1, 0)
                         if real and (not total_pages or real < total_pages):
@@ -1345,9 +1444,13 @@ class TaskRunner:
                             total_pages = yield from _confirm_pages(est)
                         if _cancelled():
                             return
-                    fresh, skip_known, skip_failed = [], 0, 0
+                    fresh, skip_known, skip_failed, skip_use = [], 0, 0, 0
                     matched_dispatch = False
                     for c in r1["candidates"]:
+                        if (c.get("office_status") == "exclude"
+                                or office_use(c.get("use_type") or c.get("property_type")) == "exclude"):
+                            skip_use += 1
+                            continue
                         observations.observe(c, source_key)
                         with seen_lock:
                             key = store.listing_key(c["address"])
@@ -1371,6 +1474,8 @@ class TaskRunner:
                         return
                     self.emit(f"{_label} 第{page_no}页候选 {len(r1['candidates'])} 条，"
                               f"去重后可派发 {len(fresh)} 条", "info" if fresh else "warn")
+                    if skip_use:
+                        self.emit(f"搜索前置剔除 {skip_use} 条明确非办公挂牌，未进入详情或核查", "info")
                     if fresh:
                         # 先派发首页，下一次取批时才探测末页。取消时保留未派完的页供重查。
                         produced += len(fresh)
@@ -1546,6 +1651,8 @@ class TaskRunner:
             progress.update(source, listing="手动链接" if r1["candidates"] else "未解析",
                             add={"candidates": len(r1["candidates"])})
             self.emit(f"步骤1结果：{r1['message']}", "pass" if r1["status"] == "pass" else "warn")
+            if r1.get("failed_count") or r1.get("blocked"):
+                _incomplete(source, r1["message"], bool(r1.get("blocked")))
             if r1["screenshot"]:
                 self._push({"__screenshot__": {"step": "step1", "path": r1["screenshot"]}})
             if not r1["candidates"]:
@@ -1644,7 +1751,7 @@ class TaskRunner:
                     return
                 old, resume = queued.row, queued.resume
                 if not store.claim_recovery(old, self._attempted_ids, budget,
-                                            explicit=queued.explicit, cancelled=_cancelled):
+                                            explicit=queued.explicit, cancelled=_cancelled, resume=resume):
                     self.emit("记录已变化或暂不满足重试条件，本次未执行", "warn")
                     return
                 record_id = old["id"]
@@ -1652,14 +1759,14 @@ class TaskRunner:
                 if resume:
                     self.emit("从核查断点续查，复用已核实的报价和房源原图")
                     card, saved, photos = recovery.restore(old)
+                    saved_shots = old["screenshots"]
+                    if resume.get("refresh_photos"):
+                        photos, saved_shots = self._retry_photo_evidence(old, photos, budget=budget)
+                        if self.stopped:
+                            return
                     if resume.get("skip_smarty"):
                         # 即使续查过程中又被终止，后续仍能复用已完成的步骤。
-                        resume = dict(resume, screenshots=old["screenshots"])
-                        store.update_record(record_id, step2=old["step2"], screenshots=old["screenshots"],
-                                            step3=old["step3"] if resume.get("reuse_r3") else "",
-                                            step4=old["step4"] if resume.get("reuse_r4") else "")
-                    else:
-                        store.update_record(record_id, screenshots=photos)
+                        resume = dict(resume, screenshots=saved_shots)
                     return _verify_remaining(wid, record_id, addr, card, saved, {}, photos,
                                              card["listing_url"] if resume["photo_listing"] else "",
                                              card["shared_gallery"], _lap, budget, resume)
@@ -2112,7 +2219,9 @@ class TaskRunner:
                     self.collection_monitor.observe_request(event)
 
             photo_listing = "" if rejected_detail else cand.get("listing_url", "")
-            shared_gallery = bool(cand.get("shared_gallery") or cand.get("is_campus") or info.get("is_campus"))
+            shared_gallery = bool(cand.get("shared_gallery") or cand.get("is_campus")
+                                  or info.get("shared_gallery") or info.get("is_campus"))
+            cand["shared_gallery"] = shared_gallery
             if photo_listing:
                 # 详情页已经拿到图片 URL → 直接下，不再开一次同样的详情页（省 ~10s/条）
                 photo_urls = info.get("photo_urls") or cand.get("photo_urls") or []
@@ -2121,7 +2230,8 @@ class TaskRunner:
                     with request_log.context(task_id=self.task_id, source=c_source, record_id=record_id,
                                              observer=observe_photo):
                         photos = streetview.download_photo_urls(
-                            photo_urls, tag=f"r{record_id}", referer=cand["listing_url"])
+                            photo_urls, tag=f"r{record_id}", referer=cand["listing_url"],
+                            allow_rendered=not shared_gallery)
                 if (not self.stopped and not photos and not photo_urls and "photo_urls" not in info
                         and not cand.get("detail_loaded") and c_source not in ("loopnet", "cbre")):
                     self.current_step = "下载房源照片 + AI 预筛"
@@ -2422,14 +2532,18 @@ class TaskRunner:
             current = store.get_record(record_id)
             if not current or self.stopped:
                 return
-            photo_count = _display_photo_count(current)
+            photo_count = _approval_photo_count(current)
             self._photo_counts[record_id] = photo_count
-            if photo_count < 1:
-                reason = "没有可导出的有效图片，待补图后再通过"
+            if photo_count < MIN_APPROVAL_PHOTOS:
+                reason = f"合格图片不足{MIN_APPROVAL_PHOTOS}张（现有{photo_count}张），待补图后再通过"
                 store.update_record(record_id, conclusion="待重试", notes=reason,
                                     quality=dict(current["quality"], photo_incomplete=True))
                 self.emit(reason, "warn")
                 return
+            if current["quality"].get("photo_incomplete"):
+                quality = dict(current["quality"])
+                quality.pop("photo_incomplete", None)
+                store.update_record(record_id, quality=quality)
             # 免费来源已查完，只有四步均通过且明确启用计费时才允许最后一次查询。
             if config.PHONE_ENRICH_PAID and config.APOLLO_API_KEY and not self.stopped and not cand.get("phone"):
                 evidence.collect_phone(self._broker_cache, lambda: self.stopped, allow_paid=True)
@@ -2642,7 +2756,7 @@ class TaskRunner:
                             _process_one(cand, wid)
                         _dbg(f"worker {wid} done: {cand.get('address', '?')[:50]}")
                     except store.ManualReviewPreserved:
-                        self.emit("该房源已人工复核，保留人工结论并继续处理其他候选")
+                        self.emit("该房源记录已变化，保留最新结论和证据并继续处理其他候选")
                         inflight.pop(wid, None)
                     except Exception as exc:
                         # 保留最靠近异常源的六帧，避免调度层挤掉实际出错位置。
@@ -2763,11 +2877,6 @@ def start_task(task_id: str, params: dict) -> TaskRunner:
     return runner
 
 
-# ---------- 历史记录的补充核查（步骤3/4） ----------
-
-_RECHECK: dict = {"running": False, "record_id": None}
-
-
 def task_running() -> bool:
     """是否有主核查任务还在跑（含收尾阶段）。"""
     return any(not r.done for r in RUNNERS.values())
@@ -2781,106 +2890,3 @@ def active_task() -> tuple:
         if not r.done:
             return tid, r
     return "", None
-
-
-def recheck_status() -> dict:
-    return dict(_RECHECK)
-
-
-def recheck_steps_34(record_id: int) -> dict:
-    """兼容旧记录的步骤3/4补跑，明确异常和技术故障按当前判定处理。"""
-    if task_running():
-        return {"ok": False, "message": "主核查任务进行中，暂不能补充核查，请等任务结束"}
-    if _RECHECK["running"]:
-        return {"ok": False, "message": "已有补充核查在进行，请稍候"}
-    rec = store.get_record(record_id)
-    if rec is None:
-        return {"ok": False, "message": "记录不存在"}
-    retry_manual = rec.get("retry34", False)
-    if rec["conclusion"] != "通过" and not retry_manual:
-        return {"ok": False, "message": "只有已通过或补充核查未完成的记录可进入步骤3/4"}
-    if rec.get("step3") and rec.get("step4") and not retry_manual:
-        return {"ok": True, "started": False, "message": "该记录已有步骤3/4，无需补充"}
-    if not (rec.get("address") or "").strip():
-        return {"ok": False, "message": "记录缺少地址，无法补充核查"}
-
-    _RECHECK.update(running=True, record_id=record_id)
-
-    def _work():
-        try:
-            browser.reset_stop()
-            addr = rec["address"].strip()
-            url = "" if rec.get("source") == "loopnet" else rec.get("listing_url") or ""
-            tag = f"r{record_id}"
-            shots = [s for s in (rec.get("screenshots") or []) if s]
-            # 房源照片：优先复用已下载的，没有再抓一次（给 AI 做外观比对用）
-            photos = listing_photos(record_id, shots, (rec.get("quality") or {}).get("archived_shots") or ())[:3]
-            if url and not photos:
-                try:
-                    photos = streetview.grab_listing_photos(url, tag=tag, address=addr) or []
-                except Exception:
-                    photos = []
-            quality = rec.get("quality") or {}
-            job = browser.submit(lambda: streetview.check_street_view(
-                addr, url, tag=tag, photos=photos, require_original=rec.get("source") != "cbre",
-                shared_gallery=bool(quality.get("shared_gallery") or quality.get("building_source")),
-                check_business=True, office_verified=_street_office_verified(quality, photos)))
-            job.set_deadline(streetview._MAPS_STAGE_SECONDS)
-            try:
-                r4 = opencorporates.check_duplicates(addr, tag=tag)
-            except Exception as e:
-                r4 = {"status": "suspect", "screenshot": "",
-                      "message": f"查重步骤异常: {type(e).__name__}: {e}"}
-            try:
-                r3 = job.result(timeout=streetview._MAPS_STAGE_SECONDS)
-            except Exception as e:
-                r3 = {"status": "suspect", "screenshot": "", "extra_shots": [],
-                      "message": f"街景步骤异常: {type(e).__name__}: {e}"}
-            r3 = _check_response(r3, "街景")
-            r4 = _check_response(r4, "查重")
-            if "_photo_sv_" in (r3.get("screenshot") or ""):
-                # 成功补拍后只展示本次全景。失败时仍保留原记录的街景。
-                shots = [p for p in shots if not re.search(
-                    rf"(?:^|[\\/])r{record_id}_(?:photo_sv|maps_|streetview_)", p, re.I)]
-            for s in [r3.get("screenshot", ""), *(r3.get("extra_shots") or []),
-                      r4.get("screenshot", ""),
-                      *(r3.get("photos") or [])]:  # 补抓的房源照片一并入档
-                if s and s not in shots:
-                    shots.append(s)
-            step3 = f"{r3['status']}：{r3['message']}"
-            step4 = f"{r4['status']}：{r4['message']}"
-            updates: dict = {"step3": step3, "step4": step4, "screenshots": shots}
-            business = r3.get("business")
-            if business:
-                updates["quality"] = dict(quality, business=business)
-            conclusion, reason = _visual_decision(addr, r3, r4, office_verified=(
-                business_check.office_listing_verified(quality)
-                or (quality.get("terms") or {}).get("office_visual_verified") is True))
-            if conclusion == "不通过":
-                updates.update(conclusion="不通过", reviewed=0, notes=reason)
-            elif conclusion == "待重试":
-                updates.update(conclusion="待重试", reviewed=1, price_check={"manual": True, "retry34": True},
-                               notes=reason)
-            elif retry_manual:
-                updates.update(conclusion="通过", reviewed=1, notes="补充核查已完成")
-            # 异步期间若人工已修改结论，则不覆盖。
-            current = store.get_record(record_id)
-            if current and current == rec:
-                saved = store.update_record(record_id, expected_record=rec, **updates)
-                if saved is False:
-                    return
-                if updates.get("conclusion", rec["conclusion"]) == "通过" and r3["status"] == "pass" and r4["status"] == "pass":
-                    email_enrich.after_pass(record_id)
-        except Exception:
-            traceback.print_exc()
-            if store.get_record(record_id) == rec:
-                store.update_record(record_id, expected_record=rec, conclusion="待重试", reviewed=1,
-                                    price_check={"manual": True, "retry34": True},
-                                    notes="补充核查异常，请重试步骤3/4")
-        finally:
-            # 本线程的 Chrome 必须关掉，否则占住配置目录影响下次任务
-            browser.close_current()
-            _RECHECK.update(running=False, record_id=None)
-
-    threading.Thread(target=_work, daemon=True, name=f"recheck-{record_id}").start()
-    return {"ok": True, "started": True, "message": "补充核查已开始"}

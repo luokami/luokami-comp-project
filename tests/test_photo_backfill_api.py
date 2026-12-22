@@ -10,7 +10,6 @@ from fastapi import HTTPException
 class PhotoBackfillAPITests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(run, "task_running", return_value=False))
-        self.enterContext(patch.object(run, "recheck_status", return_value={}))
         self.enterContext(patch.object(run.address_evidence, "running", return_value=False))
         self.rows = self.enterContext(patch.object(run.store, "list_records", return_value=[
             {"id": 1, "conclusion": "通过"}, {"id": 2, "conclusion": "通过"}]))

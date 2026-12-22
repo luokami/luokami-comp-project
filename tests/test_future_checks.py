@@ -5,7 +5,7 @@ from unittest.mock import patch
 import tests
 from tests import test_budget_retry as fx
 from tests.test_listing_pipeline import suite
-from server import pipeline, store
+from server import pipeline, record_retry, store
 
 
 def result(status="pass", message="offline"):
@@ -18,6 +18,11 @@ class FutureChecks(unittest.TestCase):
         self.addCleanup(self.case.doCleanups)
         self.case.setUp()
 
+    def retry_selected(self, row):
+        ready = record_retry.prepare(store.get_record(row["id"]))
+        pipeline.TaskRunner("retry-selected", ready["params"]).run()
+        return store.list_records()[0]
+
     def retry_after(self, service, response):
         service.return_value = response
         row = self.case.initial(budget=4000)
@@ -28,7 +33,7 @@ class FutureChecks(unittest.TestCase):
         service.return_value = result()
         if service is pipeline.streetview.check_street_view:
             service.return_value["detail"] = {"listing_use": "office"}
-        final = self.case.rerun(high=4000)
+        final = self.retry_selected(row)
         self.assertEqual(final["id"], row["id"])
         self.assertEqual(final["conclusion"], "通过")
         self.assertEqual(final["price_history"][0]["notes"], row["notes"])
@@ -55,7 +60,7 @@ class FutureChecks(unittest.TestCase):
         self.assertEqual(row["conclusion"], "待重试")
         self.assertIn("套间验证未完成", row["step2"])
         verify.side_effect = None
-        self.assertEqual(self.case.rerun(high=4000)["conclusion"], "通过")
+        self.assertEqual(self.retry_selected(row)["conclusion"], "通过")
 
     def test_definite_company_excess_rejects_even_when_streetview_unfinished(self):
         pipeline.streetview.check_street_view.return_value = result("suspect", "未完成渲染")
@@ -208,26 +213,30 @@ class FutureChecks(unittest.TestCase):
         pipeline.smarty.verify_address.return_value = result("suspect", "未配置密钥")
         row = self.case.initial(budget=4000)
         store.update_record(row["id"], reviewed=1)
-        self.assertFalse(pipeline.recheck_steps_34(row["id"])["ok"])
-        self.assertFalse(store.get_record(row["id"])["retry34"])
+        reviewed = store.get_record(row["id"])
+        self.assertFalse(record_retry.plan(reviewed)["eligible"])
+        self.assertFalse(reviewed["retry34"])
         self.assertEqual(store.count_known(), 0)
 
-    def test_manual_supplement_requires_valid_responses_to_restore_pass(self):
-        from types import SimpleNamespace
-        rid = store.insert_record(dict(address=fx.ADDRESS, source="crexi",
-                                       conclusion="通过", step1="pass"))
-        store.import_known_addresses([fx.ADDRESS], source="manual")
-        def synchronous(**kw):
-            return SimpleNamespace(start=kw["target"])
-        with patch.object(pipeline.threading, "Thread", side_effect=synchronous):
-            pipeline.streetview.check_street_view.return_value = None
-            self.assertTrue(pipeline.recheck_steps_34(rid)["started"])
-            self.assertTrue(store.get_record(rid)["retry34"])
-            self.assertEqual(store.get_record(rid)["conclusion"], "待重试")
-            pipeline.streetview.check_street_view.return_value = result()
-            self.assertTrue(pipeline.recheck_steps_34(rid)["started"])
-            self.assertEqual(store.get_record(rid)["conclusion"], "通过")
-            self.assertFalse(store.get_record(rid)["retry34"])
+    def test_missing_street_response_retries_only_unfinished_step(self):
+        street = pipeline.streetview.check_street_view
+        success = street.return_value
+        street.return_value = None
+        row = fx.office.OfficeSpacePipelineTests.run_office(
+            self.case, fx.TERMS, budget=4000, unit="N", detail_unit="N")
+        self.assertEqual(row["conclusion"], "待重试")
+        self.assertEqual(store.count_known(), 0)
+        ready = record_retry.prepare(store.get_record(row["id"]))
+        self.assertEqual(ready["plan"]["phase"], "verify34")
+        self.assertEqual(ready["plan"]["budget"], [500, 4000])
+        street.return_value = success
+        pipeline.TaskRunner("retry-street", ready["params"]).run()
+        final = store.get_record(row["id"])
+        self.assertEqual(final["conclusion"], "通过", final["notes"])
+        self.assertFalse(final["retry34"])
+        self.assertEqual(street.call_count, 2)
+        pipeline.smarty.verify_address.assert_called_once()
+        pipeline.opencorporates.check_duplicates.assert_called_once()
 
     def test_startup_does_not_shuffle_existing_display_numbers(self):
         first = self.case.legacy()

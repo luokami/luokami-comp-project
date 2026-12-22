@@ -31,7 +31,7 @@ def record_view(row, *, reason=""):
         if re.fullmatch(r"r\d+_photo_capture\d+\.png", name, re.I):
             captured = True
             continue
-        if not re.fullmatch(r"r\d+_photo\d+\.(?:png|jpe?g|webp|gif)", name, re.I):
+        if not re.fullmatch(r"r\d+_photo(?:_rendered)?\d+\.(?:png|jpe?g|webp|gif)", name, re.I):
             continue
         photo = _file(item)
         if not photo:

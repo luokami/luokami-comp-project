@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import browser, store
 from ..terms_quality import raw_quote, rent_part
+from ..lease_policy import office_use
 from .contact_quality import (_phone_key, extract_profile_url, has_direct_contact, identity,
                               personal_name, sanitize_contact)
 from . import commercialcafe, paginate
@@ -215,7 +216,11 @@ def _parse_card(text: str, url: str = "", city: str = "", state: str = "") -> di
     capacity = _capacity(text)
     if addr and state and not re.search(rf",\s*{re.escape(state)}\b", addr, re.I):
         addr = f"{addr}, {city}, {state}" if city else f"{addr}, {state}"
+    uses = [match["use"] for line in text.splitlines()
+            if (match := _USE_LINE.fullmatch(line.strip()))]
+    use_type = " / ".join(dict.fromkeys(uses))
     return {"address": addr, "price": price, "area": area or (f"{capacity} PPL" if capacity else ""),
+            "use_type": use_type, "office_status": office_use(use_type),
             "area_ppl": _ppl_of(text), "undisclosed": not price, "price_uncertain": True, "raw_price": raw_quote(text)}
 
 
@@ -742,7 +747,7 @@ def candidates_from_urls(urls: list, *, fetch_detail=None) -> dict:
     for info in out:
         info["undisclosed"] = not (info.get("price") or any(
             s.get("monthly") for s in info.get("spaces") or []))
-    if result.get("blocked") or result.get("cancelled"):
+    if result.get("blocked") or result.get("cancelled") or result.get("failed_count"):
         return result
     problems = len(links) - len(out)
     if not out:

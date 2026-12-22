@@ -1151,7 +1151,7 @@ def candidates_from_urls(urls: list, *, fetch_detail=None) -> dict:
     out = result["candidates"]
     for info in out:
         info["undisclosed"] = False
-    if result.get("blocked") or result.get("cancelled"):
+    if result.get("blocked") or result.get("cancelled") or result.get("failed_count"):
         return result
     problems = len(links) - len(out)
     if not out:

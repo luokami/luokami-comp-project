@@ -479,7 +479,7 @@
       <div class="log" id="log"></div>
       <section class="panel" id="taskEvidence" hidden>
         <div class="evidence-head">
-          <h3 id="evidenceTitle">本次任务 · 房源原图</h3>
+          <h3 id="evidenceTitle">本次任务 · 房源图</h3>
           <span id="evidenceCounts" aria-live="polite"></span>
           <button type="button" class="btn sm gray" id="photoToggle" aria-expanded="true" aria-controls="photoBody">收起原图</button>
         </div>
@@ -1032,7 +1032,7 @@ function resetEvidence(taskId, previous = false) {
   setPhotosOpen(!previous);
   gallery = {taskId, records: new Map(), screenshots: new Set(), withPhotos: 0, photos: 0};
   $("#taskEvidence").hidden = false;
-  $("#evidenceTitle").textContent = (previous ? "上次任务" : "本次任务") + " · 房源原图";
+  $("#evidenceTitle").textContent = (previous ? "上次任务" : "本次任务") + " · 房源图";
   $("#evidenceRecords").replaceChildren();
   $("#noPhotoRecords").replaceChildren();
   $("#noPhotoGroup").open = false;
@@ -1046,7 +1046,7 @@ function resetEvidence(taskId, previous = false) {
 function updateEvidenceCounts() {
   const {records, withPhotos, photos} = gallery;
   $("#evidenceCounts").textContent = "核查记录 " + records.size + " 条 · 有图 " + withPhotos
-    + " 条 · 原图 " + photos + " 张";
+    + " 条 · 房源图 " + photos + " 张";
   $("#noPhotoCount").textContent = records.size - withPhotos;
   $("#noPhotoGroup").hidden = records.size === withPhotos;
 }
@@ -1097,7 +1097,8 @@ function updateEvidenceRecord(row) {
   for (const path of paths) {
     if (images.has(path) || failed.has(path)) continue;
     const img = new Image();
-    img.alt = "房源原图";
+    img.alt = /_photo_rendered\d+\./.test(path) ? "网页图片截图" : "房源原图";
+    img.title = img.alt;
     img.loading = "lazy";
     img.decoding = "async";
     img.onerror = () => {
@@ -1123,7 +1124,9 @@ function showPhotoCount(card) {
   const list = images.size ? $("#evidenceRecords") : $("#noPhotoRecords");
   if (el.parentNode !== list) list.appendChild(el);
   const meta = el.querySelector(".evidence-meta");
-  meta.textContent = ["#" + row.id, row.source, conclusionLabel(row.conclusion), images.size && images.size + " 张原图"].filter(Boolean).join(" · ");
+  const rendered = [...images.keys()].filter(path => /_photo_rendered\d+\./.test(path)).length;
+  meta.textContent = ["#" + row.id, row.source, conclusionLabel(row.conclusion), images.size && images.size + " 张房源图",
+    rendered && rendered + " 张网页图片截图"].filter(Boolean).join(" · ");
   const note = el.querySelector(".evidence-empty");
   note.hidden = images.size > 0;
   if (!images.size) note.textContent = card.failed.size && row.photos?.length
@@ -1369,7 +1372,7 @@ function renderCollectionHealth(health) {
   element.textContent = `已完成 ${totals.final_records || 0} 条 · 通过 ${totals.approved || 0} 条（${rate}）`
     + ` · 通过且图片≥3张 ${totals.approved_with_three_images || 0} 条`
     + ` · 图片HTTP请求 ${totals.photo_http_attempts || 0} 次，请求或校验失败 ${totals.photo_attempt_failures || 0} 次`
-    + ` · 有效原图 ${totals.photo_valid_count || 0} 张 · 读取缓存命中 ${totals.cache_hits || 0} 次`
+    + ` · 有效房源图 ${totals.photo_valid_count || 0} 张 · 读取缓存命中 ${totals.cache_hits || 0} 次`
     + ` · 近期告警 ${health.alerts?.length || 0} 条（详见日志）`;
 }
 
@@ -1533,7 +1536,7 @@ function listen(taskId) {
       appendLog("—— 任务结束 ——", "pass");
       $("#photoToggle").hidden = false;
       setPhotosOpen(false);
-      $("#evidenceTitle").textContent = "上次任务 · 房源原图";
+      $("#evidenceTitle").textContent = "上次任务 · 房源图";
     }
   }
   es.addEventListener("done", m => finish(false, m));
@@ -2211,7 +2214,7 @@ async function loadRecords(reset = true, signal = undefined) {
     const low = p => String(p).toLowerCase();
     const pick = pred => allShots.find(p => pred(low(p)));
     const shots = [pick(p => p.includes("smarty")),                    // 双绿验证卡
-                   pick(p => /_photo(?:_capture)?\d+\./.test(p)),
+                   pick(p => /_photo(?:_capture|_rendered)?\d+\./.test(p)),
                    ...allShots.filter(p => r.street_views?.[shotName(p)]),
                    pick(p => p.includes("opencorp"))]                  // 查重截图
                   .filter(Boolean)
@@ -2350,6 +2353,7 @@ function panoramaLink(path) {
 }
 function reviewLabel(path) {
   const p = String(path).toLowerCase();
+  if (/_photo_rendered\d+\./.test(p)) return "房源图片 · 网页图片截图";
   if (p.includes("_photo_sv_ok_")) return "Google 街景 · 自动入选";
   if (p.includes("_maps_review_")) return "Google 街景 · 候选视角";
   if (p.includes("_photo_sv")) return "Google 街景 · 旧版未复筛";

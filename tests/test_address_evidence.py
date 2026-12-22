@@ -125,8 +125,6 @@ class AddressEvidenceTests(unittest.TestCase):
             self.assertEqual(caught.exception.status_code, 400)
         with patch.object(run, "task_running", return_value=True):
             self.assert_busy(self.start)
-        with patch.object(run, "recheck_status", return_value={"running": True}):
-            self.assert_busy(self.start)
         with run._email_record_lock:
             self.assert_busy(self.start)
         self.reset.assert_not_called()
@@ -153,13 +151,12 @@ class AddressEvidenceTests(unittest.TestCase):
         with patch.dict(run.RUNNERS, {"old": old_task}):
             run.api_task_stop("old")
             old_task.stop.assert_not_called()
-        with patch.object(run, "start_task") as main, patch.object(run, "recheck_steps_34") as recheck:
+        with patch.object(run, "start_task") as main:
             self.assert_busy(run.api_task_start, dict(city="City", state="WI"))
             with self.assertRaises(run.HTTPException) as removed:
                 run.api_record_recheck34(1)
             self.assertEqual(removed.exception.status_code, 410)
             main.assert_not_called()
-            recheck.assert_not_called()
         record = dict(record_id=1, expected=dict.fromkeys(run._email_expected_fields, ""))
         options = dict(dry_run=False, allow_paid=True, serper_only_paid=True, allow_paid_fallback=False)
         self.assertFalse(run.api_email_start(dict(records=[record], **options))["ok"])

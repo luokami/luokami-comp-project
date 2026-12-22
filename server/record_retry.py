@@ -215,13 +215,24 @@ def prepare(row, budget=None):
             saved_street = verification.get("street")
             same_evidence = (verification.get("address") == row.get("address")
                              and verification.get("listing_url") == row.get("listing_url"))
-            if (same_evidence and isinstance(saved_street, dict)
+            verified_street = (same_evidence and isinstance(saved_street, dict)
                     and saved_street.get("status") == "pass"
-                    and row.get("step3") == f"{saved_street['status']}：{saved_street.get('message', '')}"):
+                    and row.get("step3") == f"{saved_street['status']}：{saved_street.get('message', '')}")
+            if verified_street:
                 resume["reuse_r3"] = dict(saved_street)
             if quality.get("photo_incomplete"):
-                # 保留已核实的地址和查重结果，重读街景以补齐图片。
-                resume["reuse_r3"] = None
+                resume["refresh_photos"] = True
+                # 同一挂牌已有完整街景证据时只补原图；未核实的街景仍要重查。
+                if not verified_street:
+                    resume["reuse_r3"] = None
+                duplicates = _object(verification.get("duplicates"))
+                count = company_count(row.get("step4"))
+                if (not same_evidence or duplicates.get("status") != "pass"
+                        or row.get("step4") != f"pass：{duplicates.get('message', '')}"
+                        or count is None or count > 5):
+                    resume["reuse_r4"] = None
+                else:
+                    resume["reuse_r4"] = dict(duplicates)
             if resume["reuse_r3"]:
                 resume["reuse_r3"].setdefault("business", quality.get("business"))
                 # 这里只恢复实际保存的用途证据，不猜测AI未保存的判断。

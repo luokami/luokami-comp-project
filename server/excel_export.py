@@ -31,6 +31,7 @@ from PIL import Image as PILImage
 
 from . import config, proxy_runtime, shot_paths, store
 from . import browser
+from .photo_policy import MIN_APPROVAL_PHOTOS
 from .photo_quality import dedupe_photos
 
 COLUMNS = ["编码", "序号", "地址", "价格", "面积/人数", "中介姓名", "电话",
@@ -105,8 +106,8 @@ def _source_display(source: str) -> str:
 # maps_review 是未入选视角；只有已确认的目标角度或原有明确选择可自动导出。
 # 旧版其他视角只带时间戳，新版还记录经纬度、方向和全景 ID。
 _MAP_SHOT = re.compile(r"^r\d+_(?:maps|streetview)(?:_|\.|$)", re.I)
-_MIN_PHOTOS = 3
-_ORIGINAL = re.compile(r"r\d+_photo\d+\.(?:png|jpe?g|webp|gif)", re.I)
+_MIN_PHOTOS = MIN_APPROVAL_PHOTOS
+_ORIGINAL = re.compile(r"r\d+_photo(?:_rendered)?\d+\.(?:png|jpe?g|webp|gif)", re.I)
 _APPROVED = re.compile(r"r\d+_photo_sv_ok_-?[\d.]+_-?[\d.]+_\d+_[\w-]+_\d+\.(?:png|jpe?g|webp)", re.I)
 _STREET_VIEW = re.compile(
     r"r\d+_(?:maps(?:_retry)?|streetview)_"
@@ -561,8 +562,8 @@ def _needs_photo(record):
 
 def _collection_running():
     from . import address_evidence
-    from .pipeline import task_running, recheck_status
-    return task_running() or recheck_status().get("running") or address_evidence.running()
+    from .pipeline import task_running
+    return task_running() or address_evidence.running()
 
 
 def _cancelled():
@@ -759,7 +760,11 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
             n_ph += 1
             name = Path(p).name.lower()
             choices = (r.get("quality") or {}).get("street_export") or {}
-            if p in report.shown_pending:
+            if re.fullmatch(r"r\d+_photo_rendered\d+\.(?:png|jpe?g|webp)", name):
+                label = ws.cell(row, ph_start + k, "网页图片截图")
+                label.comment = Comment("官网同一挂牌中已加载的单张房源图片截图，非整页截图。", "核查系统")
+                label.alignment = Alignment(horizontal="center", vertical="bottom")
+            elif p in report.shown_pending:
                 shown_pending += 1
                 label = ws.cell(row, ph_start + k, "待核实")
                 label.comment = Comment("仅供展示，尚未核实为目标建筑，不计入合格图。", "核查系统")

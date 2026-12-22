@@ -10,6 +10,13 @@ def parse(path, text):
 
 
 class CardAddressTests(unittest.TestCase):
+    def test_explicit_card_use_is_available_before_detail_fetch(self):
+        base = "90 Discovery\n1 Space\n$1,200/MO\n"
+        self.assertEqual(parse("391301-90-discovery", base + "Retail")["office_status"], "exclude")
+        self.assertEqual(parse("391301-90-discovery", base + "Office")["office_status"], "office")
+        self.assertEqual(parse("391301-90-discovery", base + "Office / Retail")["office_status"], "review")
+        self.assertEqual(parse("391301-90-discovery", base + "Nearby retail and restaurants")["office_status"], "unknown")
+
     def test_suffixless_street_before_joined_space_count(self):
         card = parse("391301-90-discovery",
                      "90 Discovery3 Spaces, 1 - 10 pplContact usThe Exchange is not just a place to work")
