@@ -346,6 +346,7 @@
     <button class="tab" data-page="records">核查记录 <span class="badge" id="recBadge">0</span></button>
     <button class="tab" data-page="known">收录地址表</button>
     <button class="tab" data-page="address">地址取证</button>
+    <a class="tab" href="/email-pool" style="text-decoration:none">邮箱中间池</a>
   </div>
 
   <!-- 新建任务 -->
@@ -1954,6 +1955,12 @@ function renderMailPath(row, count) {
   } else {
     const trace = row.quality?.email_trace;
     const steps = Array.isArray(trace?.steps) ? trace.steps.filter(s => s && typeof s === "object") : [];
+    const candidates = Array.isArray(trace?.candidates) ? trace.candidates : [];
+    const candidateHtml = candidates.length ? '<div class="mail-summary"><b>待核验候选 · ' + candidates.length +
+      '</b><p>以下邮箱证据仍不足，未写入正式邮箱，也不会进入知识库中间池。</p><ul>' + candidates.map(c =>
+        '<li><b>' + esc(c.email || '') + '</b> · ' + esc(c.reason || '身份或官网归属待核对') +
+        (/^https:\/\//i.test(c.url || '') ? ' · <a target="_blank" rel="noopener noreferrer" href="' +
+          esc(c.url) + '">查看来源</a>' : '') + '</li>').join('') + '</ul></div>' : '';
     const evidence = row.quality?.contacts?.email || {};
     const source = evidence.source || (trace?.status === "hit" && trace.steps?.some(s => s.name === "Serper" && s.status === "hit") ? "Serper" : "");
     const proof = (Number.isFinite(evidence.score) && evidence.score > 0 ? " · 匹配分 " + evidence.score : "") +
@@ -1967,7 +1974,7 @@ function renderMailPath(row, count) {
       (mailMissing(row.email) ? '—' : esc(row.email) + '<p>邮箱来源　' + esc(source || "未记录") + proof + '</p>') +
       (row.conclusion === "通过" && row.direct_links?.email && row.direct_links?.phone ?
         '<p>三项齐全 · 未验证接通或送达</p>' : '') + '</div>';
-    detail.innerHTML = summary + (trace ?
+    detail.innerHTML = summary + candidateHtml + (trace ?
       '<div class="mail-stage"><strong>最近一次补全结果</strong>' + mailTag(trace.status, true) + '</div>' +
       (meta ? '<p>' + esc(meta) + '</p>' : '') +
       (steps.length ? '<ol>' + steps.filter((s,i) => !(s.name === "Serper" && i && steps[i-1].name?.startsWith("Serper · ") && steps[i-1].status === s.status)).map(s => '<li><div class="mail-stage"><strong>' + esc(s.name || "未知步骤") +

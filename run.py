@@ -20,6 +20,7 @@ import asyncio
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -29,6 +30,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from server import store
+from server import email_pool
 from server import excel_export
 from server.image_cache import screenshot_response
 from server import address_evidence, batch_retry, proxy_runtime, record_retry
@@ -40,7 +42,17 @@ from server.pipeline import FEEDS, RUNNERS, start_task, task_running, active_tas
 BASE = Path(__file__).resolve().parent
 SHOTS = Path(store.config.SHOTS_DIR).resolve()
 
-app = FastAPI(title="地址核查自动化")
+@asynccontextmanager
+async def lifespan(app):
+    email_pool.start()
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(email_pool.stop)
+
+
+app = FastAPI(title="地址核查自动化", lifespan=lifespan)
+app.include_router(email_pool.router)
 _task_start_lock = threading.Lock()
 
 

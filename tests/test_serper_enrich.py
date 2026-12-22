@@ -87,7 +87,8 @@ class SerperEnrichTests(unittest.TestCase):
                 patch.object(serper, "_read_public_profile", return_value=""):
             client.return_value.__enter__.return_value.post.return_value = _serper_resp(organic)
             res = mail.resolve(row)
-        self.assertEqual(res["status"], "miss")
+        self.assertEqual(res["status"], "unverified")
+        self.assertFalse(res.get('email'))
 
     def test_free_webmail_requires_phone_corroboration(self):
         no_phone = self._insert(agent="Jane Doe（Acme Realty）", listing_url="https://www.crexi.com/lease/properties/9997/a")
@@ -99,7 +100,7 @@ class SerperEnrichTests(unittest.TestCase):
         with patch.object(serper.httpx, "Client") as client, \
                 patch.object(serper, "_read_public_profile", return_value=""):
             client.return_value.__enter__.return_value.post.return_value = _serper_resp(organic_free)
-            self.assertEqual(mail.resolve(no_phone)["status"], "miss")
+            self.assertEqual(mail.resolve(no_phone)["status"], "unverified")
             with_phone = self._insert(
                 agent="Jane Doe（Acme Realty）",
                 phone="417-555-0144",

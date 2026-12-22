@@ -67,6 +67,7 @@ def _http_post(url, json_body, headers):
 
 def parse_agent(agent):
     name = directory._name(agent)
+    name = re.sub(r'(?i)(?:[, ]+\s*(?:Ph\.?D\.?|CCIM|SIOR|CPM|MBA|MAI|Principal))+$', '', name).strip()
     if not personal_name(name) or len(name) > 100 or "," in name or "，" in name:
         return None
     parts = name.split()
@@ -83,6 +84,16 @@ def _company_key(value, city="", state=""):
     firm = directory._company(value, city, state)
     if firm:
         return firm
+    # Known company plus an explicit state label is still the same employer.
+    # Do not collapse an affiliate or a branch in another state into headquarters.
+    branch = re.split(r"\s+[-–—|]\s+", str(value or "").strip(), maxsplit=1)
+    if len(branch) == 2 and state:
+        parent = directory._company(branch[0])
+        labels = '|'.join(re.escape(label) for label in sorted(_REGIONS, key=len, reverse=True)
+                          if _REGIONS[label] == state.upper())
+        location = rf'(?:{re.escape(city)}\s*,?\s+)?' if city else ''
+        if parent:
+            return parent if labels and re.fullmatch(location + rf'(?:{labels})', branch[1].strip(), re.I) else ''
     if not value or len(value) > 140 or re.search(r"[\r\n<>@/\\;]|://", value):
         return ""
     value = re.sub(r"(?i),?\s+(inc\.?|llc|ltd\.?|corporation)$", "", value).strip()
@@ -136,12 +147,17 @@ def _context(row, extra=None):
     keys = [_company_key(x, city, state) for x in companies]
     if official:
         keys.append(official)
-    if not keys or not all(keys) or len({s.casefold() for s in keys}) != 1:
+    if not keys and not companies:
+        # Missing employer is a discovery request, not a conflicting employer.
+        firm = ""
+    elif not keys or not all(keys) or len({s.casefold() for s in keys}) != 1:
         return None
-    firm = keys[0]
+    else:
+        firm = keys[0]
     domain = directory._SITES.get(firm, ("", ""))[0]
     who.update(company=firm, domain=domain, city=city, state=state,
-               phone=_phone_key(str(row.get("phone") or "")))
+               phone=_phone_key(str(row.get("phone") or "")),
+               broker_license=_license_key(q.get('broker_license')))
     q["email"] = ""
     return who, q
 
@@ -366,6 +382,8 @@ def association_contact(row, cache, stopped, *, context=None, trace=None):
     if not context or not config.EMAIL_ENRICH_ENABLED:
         return {"status": "no_identity"}
     who, _ = context
+    if not who["company"]:
+        return {"status": "no_identity"}
     if not who["city"] or who["state"] not in _REGIONS.values():
         return {"status": "no_identity"}
     cache = cache or directory.BrokerCache()
@@ -490,7 +508,7 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
     who, query = context
     if stopped():
         return {"status": "stopped"}
-    if row.get("id") and who["phone"]:
+    if row.get("id") and who["phone"] and who["company"]:
         known = trace.call("历史名片", lambda: _known_contact(row, who, query))
     else:
         trace.mark("历史名片（缺少电话或记录）", "skip")
@@ -516,7 +534,7 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
             found = directory.lookup_broker(query, cache=cache)
         except Exception:
             trace.mark("经纪公司官网", "api_error")
-            raise
+            found = None
         if directory.phone_conflict(query, found):
             trace.mark("经纪公司官网", "conflict")
             return {"status": "conflict"}
@@ -527,12 +545,11 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
         trace.mark("经纪公司官网", "unverified" if found else "miss")
     else:
         trace.mark("经纪公司官网", "no_domain")
-    if member["status"] == "unavailable" or member.get("directory_unavailable"):
-        return {"status": "directory_unavailable"}
+    directory_unavailable = member["status"] == "unavailable" or member.get("directory_unavailable")
     if not who["phone"] and not (who["city"] and who["state"] in _REGIONS.values()):
         return {"status": "no_identity"}
     if not allow_paid:
-        return {"status": "free_miss"}
+        return {"status": "directory_unavailable" if directory_unavailable else "free_miss"}
     result = {"status": "no_key"}
     threshold = config.EMAIL_ENRICH_MIN_CONF if min_conf is None else min_conf
     phone_hit = None
@@ -559,6 +576,10 @@ def resolve(row, *, extra=None, cache=None, min_conf=None, allow_paid=True, allo
         trace.mark("Serper", "no_key")
         if serper_only_paid:
             return result
+    # A directory outage permits independent public-source verification via
+    # Serper, but must not trigger Apollo/Hunter identity matching or guessing.
+    if directory_unavailable or not who["company"]:
+        return {"status": "directory_unavailable" if directory_unavailable else "no_identity"}
     for provider, key in (("Apollo", config.APOLLO_API_KEY), ("Hunter", config.HUNTER_API_KEY)):
         if not key or key == "test-api-key":
             trace.mark(provider, "no_key")
@@ -605,6 +626,8 @@ def enrich_record(row, *, dry_run=False, emit=None, **kwargs):
     if final == "skip" and "saved_fields" in result:
         final = "miss"
     result["email_trace"] = trace.snapshot(final)
+    if result.get('candidates') and result['status'] not in ('hit', 'conflict', 'stopped'):
+        result['email_trace']['candidates'] = result['candidates'][:5]
     if not dry_run and not row.get("id"):
         return {"status": "skip"}
     if dry_run or result["status"] == "stopped" or (result["status"] == "skip" and "saved_fields" not in result):

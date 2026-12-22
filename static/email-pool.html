@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>邮箱中间池</title>
+<style>
+body{font:15px "Segoe UI","Microsoft YaHei",sans-serif;background:#f6f7fb;color:#172033;margin:0}main{max-width:1050px;margin:30px auto;padding:0 20px}section{background:white;border:1px solid #e6e8ef;border-radius:12px;padding:22px;margin:18px 0}a{color:#4f46e5}h1{margin-bottom:8px}p{line-height:1.7;color:#526075}label{display:block;margin:15px 0}input:not([type=checkbox]){display:block;width:100%;box-sizing:border-box;padding:10px;margin-top:7px;border:1px solid #cfd4e0;border-radius:6px}button{padding:9px 16px;background:#4f46e5;color:white;border:0;border-radius:6px;cursor:pointer;margin-right:8px}button:disabled{opacity:.5}table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:10px;border-bottom:1px solid #e6e8ef;overflow-wrap:anywhere}#message{white-space:pre-wrap}#summary{font-weight:600}.scroll{overflow:auto}small{color:#526075}
+</style>
+<main>
+<a href="/">← 返回采集程序</a>
+<h1>邮箱中间池</h1>
+<small>当前页面：支持单条与勾选手动导入</small>
+<p>收集通过记录中的邮箱及对应房源资料。邮箱去重，同一邮箱关联的多套房源全部保留，按对方知识库格式导入。</p>
+<section>
+<form id="settings">
+<label>服务地址<input id="base" type="url" placeholder="https://mail.example.com" autocomplete="off"></label>
+<label>API Key<input id="key" type="password" autocomplete="new-password" placeholder="未配置"><small>已保存时留空可保留原密钥；密钥保存在本机，不会回显。</small></label>
+<label><input id="enabled" type="checkbox"> 启用自动导入知识库</label>
+<p>启用后会将通过记录中的邮箱和房源资料导入对方知识库，并与远端查重。本程序只负责导入，不创建发送任务。关闭后暂停后续自动导入。</p>
+<button type="submit">保存配置</button><span id="saved"></span>
+</form>
+<p id="message" role="status" aria-live="polite"></p>
+</section>
+<section>
+<h2>推送状态</h2>
+<p id="summary">正在加载…</p>
+<p id="collectError" role="status"></p>
+<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<label style="margin:0">查看 <select id="filter"><option value="pending">等待导入</option><option value="blocked">需要处理</option><option value="processing">正在导入</option><option value="submitted">已导入</option><option value="">全部</option></select></label>
+<button id="refresh" type="button">刷新</button><button id="importSelected" type="button" disabled>导入所选（0）</button>
+<button id="retry" type="button">恢复错误项为待导入</button>
+</div>
+<p>“已导入”表示资料已登记到对方知识库。连接失败自动退避重试；认证或数据错误请修复后重试。默认显示待导入邮箱；展开“关联房源”可查看具体资料。手动导入只处理所选邮箱，并在远端查重，不开启自动导入。</p>
+<div class="scroll"><table><thead><tr><th><input id="selectAll" type="checkbox" aria-label="选择本页可导入邮箱"></th><th>邮箱</th><th>关联房源</th><th>状态</th><th>知识库登记</th><th>尝试次数</th><th>异常</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div><div style="margin-top:14px"><button id="prev" type="button">上一页</button><span id="pageInfo"></span> <button id="next" type="button">下一页</button></div>
+</section>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const labels={pending:'等待导入',processing:'正在导入',submitted:'已导入',blocked:'需要处理'};
+const selected=new Set();
+let offset=0,limit=50,currentItems=[],importing=false,refreshVersion=0;
+async function request(path,method='GET',body){
+  const r=await fetch('/api/email-pool'+path,{method,headers:{'Content-Type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});
+  const d=await r.json();if(!r.ok)throw Error(d.detail||'请求失败');return d;
+}
+function message(e){el('message').textContent=e.message||e;}
+function selectable(item){return item.state==='pending'||item.state==='blocked';}
+function updateSelection(){
+  el('importSelected').textContent='导入所选（'+selected.size+'）';
+  el('importSelected').disabled=importing||selected.size===0;
+  const available=currentItems.filter(selectable);
+  el('selectAll').checked=available.length>0&&available.every(item=>selected.has(item.email));
+  el('selectAll').disabled=importing||available.length===0;
+}
+async function loadSettings(){
+  const s=await request('/settings');el('base').value=s.base_url;el('enabled').checked=s.enabled;
+  el('enabled').disabled=s.mode!=='knowledge_only';
+  el('key').placeholder=s.api_key_set?'已配置，留空保留':'未配置';
+  el('saved').textContent=s.mode!=='knowledge_only'?'需重启服务加载仅导入模式':s.enabled?'自动导入已启用':'自动导入已关闭';
+}
+async function refresh(){
+  const version=++refreshVersion;
+  const s=await request('?state='+encodeURIComponent(el('filter').value)+'&offset='+offset+'&limit='+limit);
+  if(version!==refreshVersion)return;
+  if(s.filtered_total>0&&offset>=s.filtered_total){offset=0;return refresh();}
+  currentItems=s.items;
+  const visible=new Set(currentItems.filter(selectable).map(item=>item.email));
+  for(const email of selected)if(!visible.has(email))selected.delete(email);
+  el('summary').textContent=Object.entries(labels).map(([k,v])=>v+' '+(s.counts[k]||0)).join('　')+'　关联房源 '+(s.property_links??'待服务重载');
+  el('collectError').textContent=s.collect_error||'';el('rows').replaceChildren();
+  for(const item of currentItems){
+    const tr=document.createElement('tr');const selectCell=document.createElement('td');
+    const check=document.createElement('input');check.type='checkbox';check.checked=selected.has(item.email);
+    check.disabled=importing||!selectable(item);check.setAttribute('aria-label','选择 '+item.email);
+    check.onchange=()=>{check.checked?selected.add(item.email):selected.delete(item.email);updateSelection();};
+    selectCell.append(check);tr.append(selectCell);
+    const email=document.createElement('td');email.textContent=item.email;tr.append(email);
+    const cell=document.createElement('td');const details=document.createElement('details');
+    const summary=document.createElement('summary');summary.textContent=(item.records||[]).length+' 套房源';details.append(summary);
+    details.open=item.state==='pending';
+    for(const record of item.records||[]){const p=document.createElement('p');p.style.whiteSpace='pre-wrap';p.textContent=[record.address,record.price,record.agent_name,record.phone,record.property_url].filter(Boolean).join('\n');details.append(p);}
+    cell.append(details);tr.append(cell);
+    for(const value of [labels[item.state]||item.state,item.registered?'已登记':'未登记',item.attempts,item.error]){const td=document.createElement('td');td.textContent=String(value);tr.append(td);}
+    const action=document.createElement('td');const button=document.createElement('button');button.type='button';button.textContent='导入';
+    button.disabled=importing||!selectable(item);button.onclick=()=>importBatch([item.email]);action.append(button);tr.append(action);el('rows').append(tr);
+  }
+  if(!currentItems.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=8;td.textContent='当前筛选下没有记录，可切换到“全部”查看。';tr.append(td);el('rows').append(tr);}
+  const total=s.filtered_total??s.items.length;
+  el('pageInfo').textContent='共 '+total+' 条 · 第 '+(Math.floor(offset/limit)+1)+' 页';
+  el('prev').disabled=importing||offset===0;el('next').disabled=importing||offset+limit>=total;
+  updateSelection();
+}
+async function importBatch(emails){
+  if(importing||!emails.length)return;
+  importing=true;el('filter').disabled=true;el('refresh').disabled=true;el('retry').disabled=true;updateSelection();
+  let imported=0;const errors=[];
+  try{
+    await refresh();
+    for(let i=0;i<emails.length;i++){
+      message('正在导入 '+(i+1)+'/'+emails.length+'：'+emails[i]);
+      try{
+        const result=await request('/import-selected','POST',{emails:[emails[i]]});
+        const item=result.items[0];
+        if(item.state==='submitted'){imported++;selected.delete(emails[i]);}
+        else errors.push(emails[i]+'：'+(item.error||labels[item.state]||'未完成'));
+      }catch(e){errors.push(emails[i]+'：'+e.message);}
+      await refresh();
+    }
+    message('已导入 '+imported+'/'+emails.length+' 个邮箱；自动导入设置未改变。'+(errors.length?'\n'+errors.join('\n'):''));
+  }catch(e){message(e);}finally{
+    importing=false;el('filter').disabled=false;el('refresh').disabled=false;el('retry').disabled=false;
+    await refresh().catch(message);
+  }
+}
+el('settings').onsubmit=async e=>{e.preventDefault();const button=e.submitter;button.disabled=true;try{const body={base_url:el('base').value,enabled:el('enabled').checked};if(el('key').value)body.api_key=el('key').value;await request('/settings','PUT',body);el('key').value='';await loadSettings();message('配置已保存并立即生效。');await refresh();}catch(e){message(e);}finally{button.disabled=false;}};
+el('refresh').onclick=()=>refresh().catch(message);
+el('filter').onchange=()=>{offset=0;selected.clear();refresh().catch(message);};
+el('prev').onclick=()=>{offset=Math.max(0,offset-limit);selected.clear();refresh().catch(message);};
+el('next').onclick=()=>{offset+=limit;selected.clear();refresh().catch(message);};
+el('selectAll').onchange=()=>{for(const item of currentItems.filter(selectable))el('selectAll').checked?selected.add(item.email):selected.delete(item.email);refresh().catch(message);};
+el('importSelected').onclick=()=>importBatch([...selected]);
+el('retry').onclick=async()=>{try{const d=await request('/retry','POST',{});message('已恢复 '+d.retried+' 个邮箱，请选择后手动导入，或启用自动导入。');await refresh();}catch(e){message(e);}};
+loadSettings().catch(message);refresh().catch(message);setInterval(()=>refresh().catch(message),5000);
+</script>
+</html>
