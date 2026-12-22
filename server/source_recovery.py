@@ -6,12 +6,21 @@ from email.utils import parsedate_to_datetime
 from threading import Lock
 
 
+class ReadDeferred(RuntimeError):
+    """尚未开始网络读取，将站点内部等待交还调度器。"""
+    def __init__(self, delay):
+        self.delay = max(0.2, float(delay))
+        self.started = False
+        super().__init__("站点请求间隔未到期")
+
+
 @dataclass(frozen=True)
 class Cooling:
     source: str
     resume_at: float
     reason: str
     attempt: int
+    read_started: bool = False
 
 
 @dataclass
@@ -102,6 +111,9 @@ class SourceRecovery:
             state = self._states.get(source)
             return state is None or (state.pause is None and not state.exhausted)
 
+    def read_busy(self, source):
+        return self._scheduler is not None and self._scheduler.read_busy(source)
+
     def failure(self, source):
         with self._lock:
             state = self._states.get(source)
@@ -135,7 +147,8 @@ class SourceRecovery:
             self._schedule(source, state, max(earliest, state.pause.resume_at) if probe else earliest)
 
     def read(self, source, operation, cancelled=lambda: False, on_cooling=lambda pause: None,
-             on_recovered=lambda: None, *, stop_on_block=False):
+             on_recovered=lambda: None, *, stop_on_block=False, prepare_read=None,
+             on_wait=lambda pause: None):
         """yield 冷却信号，恢复后重做本读者的操作。整个任务内不重置已用次数。"""
         notified = 0
         while not cancelled():
@@ -155,12 +168,25 @@ class SourceRecovery:
                 continue
 
             try:
+                if prepare_read is not None:
+                    delay = prepare_read()
+                    if delay > 0:
+                        raise ReadDeferred(delay)
                 result = operation()
                 if result is not None and not isinstance(result, dict):
                     raise TypeError("来源读取结果必须为 dict 或 None")
                 info = result or {}
                 code = info.get("http_status")
                 retry = isinstance(code, int) and code in (403, 429) and not _manual(info)
+            except ReadDeferred as pending:
+                if probe:
+                    with self._lock:
+                        state.probing = False
+                wait = Cooling(source, self._clock() + pending.delay, "站点请求间隔", 0,
+                               read_started=pending.started)
+                on_wait(wait)
+                yield wait
+                continue
             except BaseException:
                 if probe:
                     with self._lock:

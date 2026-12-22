@@ -990,10 +990,15 @@ def update_record(record_id: int, *, price_check=None, expected_record=None, **f
                 if fields.get("notes", old["notes"]) == archive.get("reason"):
                     fields["notes"] = archive.get("previous_notes", "")
     cleared_quality = "quality" in fields and fields["quality"] == {}
-    if (old and fields.get("quality") == {} and "street_export" in old["quality"]
-            and all(k not in fields or fields[k] == old[k] for k in ("address", "listing_url", "screenshots"))):
-        # 人工修正面积或联系方式时保留独立的选图结果，不继承旧核价证据。
-        fields["quality"] = {"street_export": old["quality"]["street_export"]}
+    if (old and isinstance(fields.get("quality"), dict) and "street_export" not in fields["quality"]
+            and isinstance(old["quality"].get("street_export"), dict)
+            and all(k not in fields or fields[k] == old[k] for k in ("address", "source", "listing_url"))):
+        # 重试替换核查证据或人工清空核价时，只保留同一挂牌仍在用的图片选择（含排除）。
+        shots = fields.get("screenshots", old["screenshots"]) or []
+        names = {Path(path).name for path in shots if isinstance(path, str) and path}
+        choices = {name: value for name, value in old["quality"]["street_export"].items() if name in names}
+        if choices:
+            fields["quality"] = {**fields["quality"], "street_export": choices}
     if old and "quality" in fields and old["quality"].get("archived_shots"):
         fields["quality"] = {**(fields["quality"] or {}), "archived_shots": old["quality"]["archived_shots"]}
     if (old and "quality" in fields and old["quality"].get("known_archive")

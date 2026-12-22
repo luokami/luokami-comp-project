@@ -15,7 +15,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from .. import config, deepseek_client, proxy_runtime
 from . import business_check
-from ..addrutil import CITY_STATE_ZIP, same_building
+from ..addrutil import CITY_STATE_ZIP, listing_parts, same_building
 from ..photo_quality import dedupe_photos
 from ..browser import (goto_retry as _goto_retry, interruptible_sleep, new_page,
                        read_with_recovery, safe_close, shot, stop_requested)
@@ -95,7 +95,7 @@ def _is_shared_photo(body: bytes, tag: str) -> bool:
 
 def _strip_unit(address: str) -> str:
     """SOP：街景搜索前去掉房间号 Ste/Suite/Room。"""
-    street = re.sub(r"(?:\b(?:suite|ste|room|rm|unit)\b\.?\s*#?|\s#)\s*[\w-]+", " ",
+    street = re.sub(r"(?:\b(?:suite|ste|room|rm|unit)(?:\b|(?=\d))\.?\s*#?|\s#)\s*[\w-]+", " ",
                     address, flags=re.I).strip(" ,")
     street = re.sub(r"(?:\s*,\s*)+", ", ", street)
     return re.sub(r"(\b\d{5})-\d{4}$", r"\1", street)
@@ -285,9 +285,66 @@ def _crop_clean(path: str) -> str:
 _GOOGLE_LOCK = threading.Lock()
 _GOOGLE_LAST = 0.0
 _GOOGLE_MIN_GAP = 1.5      # 秒；6 工人同时打 Google 容易触发 recaptcha，做全局平滑
+_MAPS_COOLDOWNS = {}       # None 只用于明确的验证码，普通受限视图只影响当前楼址。
+_MAPS_COOLDOWN_SECONDS = {"limited_view": 60, "challenge": 120}
 
 
-def _google_throttle() -> None:
+def _maps_cooldown(address):
+    key = listing_parts(address) or address.casefold()
+    with _GOOGLE_LOCK:
+        now = time.monotonic()
+        for scope in (None, key):
+            saved = _MAPS_COOLDOWNS.get(scope)
+            if saved and saved[0] > now:
+                return dict(saved[1], retry_after_s=math.ceil(saved[0] - now))
+    return None
+
+
+def _maps_failure(access, photos):
+    kind = "验证页" if access["kind"] == "challenge" else "受限视图"
+    return {"status": "suspect", "blocked": True, "screenshot": "", "extra_shots": [],
+            "message": f"Google Maps 访问失败，{kind}，未取得可用室外街景，未进行识图"
+                       f"（{access['retry_after_s']} 秒后可重试）",
+            "maps_access": access, "detail": {}, "photos": photos}
+
+
+def _access_evidence(page):
+    # 在切换到坐标定位前保留原页面。剔除查询字串、标识符、跳转参数及账号信息。
+    url, image = "", None
+    try:
+        parsed = urlsplit(page.url)
+        if parsed.scheme == "https" and parsed.hostname in ("www.google.com", "maps.google.com", "google.com"):
+            route = re.match(r"^/(?:sorry|maps(?:/search|/place|/@)?)(?=/|$)", parsed.path)
+            url = "https://" + parsed.hostname + (route[0] if route else "/")
+        image = page.screenshot(timeout=2000, full_page=False)
+    except Exception:
+        pass
+    return url, image
+
+
+def _mark_restricted(page, address, tag, kind, evidence=None):
+    seconds = _MAPS_COOLDOWN_SECONDS[kind]
+    key = None if kind == "challenge" else (listing_parts(address) or address.casefold())
+    url, image = evidence or _access_evidence(page)
+    access = dict(kind=kind, url=url, screenshot="", retry_after_s=seconds)
+    if isinstance(image, bytes) and image.startswith(b"\x89PNG\r\n\x1a\n"):
+        try:
+            # 诊断图不进入挂牌原图、街景图、AI 或导出列表。
+            prefix = re.sub(r"[^a-zA-Z0-9-]", "-", tag)[:64]
+            path = Path(config.SHOTS_DIR) / f"{prefix}_access_{kind}_{uuid.uuid4().hex}.png"
+            path.write_bytes(image)
+            access["screenshot"] = str(path)
+        except OSError:
+            pass
+    with _GOOGLE_LOCK:
+        now = time.monotonic()
+        for old in [k for k, (until, _) in _MAPS_COOLDOWNS.items() if until <= now]:
+            del _MAPS_COOLDOWNS[old]
+        _MAPS_COOLDOWNS[key] = (now + seconds, access.copy())
+    return access
+
+
+def _google_throttle() -> bool:
     """所有工人共用的 Google Maps 请求最小间隔（不持锁 sleep，避免排队堵死）。"""
     global _GOOGLE_LAST
     with _GOOGLE_LOCK:
@@ -295,6 +352,9 @@ def _google_throttle() -> None:
         _GOOGLE_LAST = max(now, _GOOGLE_LAST + _GOOGLE_MIN_GAP)
         wait = _GOOGLE_LAST - now
     interruptible_sleep(wait)
+    with _GOOGLE_LOCK:
+        challenge = _MAPS_COOLDOWNS.get(None)
+        return not stop_requested() and not (challenge and challenge[0] > time.monotonic())
 
 
 def _google_blocked(page) -> bool:
@@ -308,13 +368,18 @@ def _google_blocked(page) -> bool:
     except Exception:
         return False
     return any(w in text for w in (
-        "i'm not a robot", "unusual traffic", "recaptcha",
-        "our systems have detected unusual traffic",
+        "i'm not a robot", "i’m not a robot", "unusual traffic",
+        "please complete the recaptcha", "please verify you are human",
+        "请完成验证码", "我们的系统检测到您的计算机网络中存在异常流量",
     ))
 
 
 class GoogleMapsLimitedError(RuntimeError):
     """Google 的受限视图没有提供可用全景，不能据此断言地址无街景。"""
+
+    def __init__(self, message="Google Maps 显示受限视图", evidence=None):
+        super().__init__(message)
+        self.evidence = evidence
 
 
 def _google_limited(page) -> bool:
@@ -364,16 +429,21 @@ def _view_near(page, point, pano=""):
     """先读取 Maps 实际落点，不能把请求坐标或预览图的 yaw 当相机姿态。"""
     if stop_requested():
         return None
-    _google_throttle()
+    if _google_throttle() is False or stop_requested():
+        return None
     url = (f"https://www.google.com/maps/@?api=1&hl=en&map_action=pano"
            f"&viewpoint={point[0]:.7f}%2C{point[1]:.7f}")
     _goto_retry(page, url + (f"&pano={pano}" if pano else ""), timeout=18000, wait=2500, retries=0)
     if stop_requested() or _google_blocked(page):
         return None
     if not _panorama(page.url):
+        if _google_limited(page):
+            raise GoogleMapsLimitedError()
         try:
             page.wait_for_url(re.compile(r",[\d.]+a,[\d.]+y,.*!1s[\w-]+!2e0(?:!|[?#]|$)"), timeout=12000)
         except PlaywrightTimeout:
+            if _google_limited(page):
+                raise GoogleMapsLimitedError()
             # 没有覆盖时 Maps 停留在二维地图。只处理等待全景超时，网络异常仍交给上层。
             return None
     view = _panorama(page.url)
@@ -423,7 +493,8 @@ def _open_search_place(page, address, curb):
     if unresolved or len(candidates) != 1 or stop_requested() or _google_blocked(page):
         return None
     url, selected = next(iter(candidates.values()))
-    _google_throttle()
+    if _google_throttle() is False or stop_requested():
+        return None
     _goto_retry(page, url, timeout=25000, wait=2500, retries=0)
     if stop_requested() or _google_blocked(page):
         return None
@@ -451,12 +522,13 @@ def _open_address_view(page, address):
     """从目标地址卡获得建筑坐标，再以独立的全景相机坐标计算朝向。"""
     if stop_requested():
         return None
-    _google_throttle()
+    if _google_throttle() is False or stop_requested():
+        return None
     _goto_retry(page, "https://www.google.com/maps/search/?api=1&hl=en&query=" + quote_plus(address),
                 timeout=30000, wait=3000, retries=0)
     if _google_blocked(page):
         return None
-    limited = _google_limited(page)
+    limited = _access_evidence(page) if _google_limited(page) else None
     pin = None
     curb = None
     curb_loaded = isinstance(page.url, str) and urlsplit(page.url).path.startswith("/maps/search/")
@@ -469,7 +541,7 @@ def _open_address_view(page, address):
         if stop_requested() or _google_blocked(page):
             return None
     try:
-        if pin is None:
+        if pin is None and not (limited and curb_loaded):
             page.wait_for_url(re.compile(r"/place/.*!3d-?[\d.]+!4d"), timeout=22000)
             point = re.search(r"!3d(-?[\d.]+)!4d(-?[\d.]+)", page.url)
             if point and "/place/" in page.url:
@@ -498,12 +570,15 @@ def _open_address_view(page, address):
             aimed = _aim(view, pin)
             if aimed:
                 return aimed
+    except GoogleMapsLimitedError:
+        raise
     except Exception:
         pass
     if stop_requested() or _google_blocked(page):
         return None
     # 提示可能在等待地址详情时才出现，坐标导航前保留这次访问受限的证据。
-    limited = limited or _google_limited(page)
+    if not limited and _google_limited(page):
+        limited = _access_evidence(page)
 
     # 无可用正面预览时优先从门牌所在道路拍摄。最近的全景也可能在后巷或停车场。
     if not curb_loaded:
@@ -516,7 +591,7 @@ def _open_address_view(page, address):
             return aimed
     aimed = _aim(_view_near(page, pin), pin) if pin else None
     if (not aimed and limited and not stop_requested() and not _google_blocked(page)):
-        raise GoogleMapsLimitedError("Google Maps 显示受限视图，未取得可用室外街景，未进行识图")
+        raise GoogleMapsLimitedError(evidence=limited)
     return aimed
 
 
@@ -561,12 +636,15 @@ def _capture_street_views(page, address, tag, *, max_views=3):
     def capture(camera):
         lat, lon, target, pano = camera
         heading = round(target) % 360
-        _google_throttle()
+        if _google_throttle() is False or stop_requested():
+            return None
         url = (f"https://www.google.com/maps/@?api=1&hl=en&map_action=pano&viewpoint={lat}%2C{lon}"
                f"&pano={pano}&heading={heading}&pitch=6&fov={_camera_fov(camera, pin)}")
         _goto_retry(page, url, timeout=18000, wait=2500, retries=0)
         if stop_requested() or _google_blocked(page):
             return None
+        if _google_limited(page):
+            raise GoogleMapsLimitedError()
         # 不点击画布，点击可能沿街移动到另一个拍摄点。
         page.wait_for_function("""() => {
             const text = document.body.innerText;
@@ -582,6 +660,8 @@ def _capture_street_views(page, address, tag, *, max_views=3):
             page.wait_for_timeout(delay)
             if stop_requested() or _google_blocked(page):
                 return None
+            if _google_limited(page):
+                raise GoogleMapsLimitedError()
             actual = _panorama(page.url)
             if (not actual or actual[3] != pano or _metres(actual, camera) > 3
                     or abs((actual[2]-heading+180) % 360-180) > 3):
@@ -605,6 +685,10 @@ def _capture_street_views(page, address, tag, *, max_views=3):
         if side:
             try:
                 camera = _side_view(page, front, pin, side) if pin else None
+            except GoogleMapsLimitedError:
+                if shots:
+                    break
+                raise
             except Exception:
                 camera = None
             if stop_requested() or _google_blocked(page) or time.monotonic() >= deadline:
@@ -613,9 +697,17 @@ def _capture_street_views(page, address, tag, *, max_views=3):
                 camera = front[0], front[1], front[2] + side * 18, front[3]
         try:
             path = capture(camera)
+        except GoogleMapsLimitedError:
+            if shots:
+                break
+            raise
         except Exception as exc:
             if stop_requested() or _google_blocked(page):
                 break
+            if _google_limited(page):
+                if shots:
+                    break
+                raise GoogleMapsLimitedError() from exc
             if not side and not pin:
                 raise
             print(f"[Google Maps] {tag} 朝向 {camera[2]:.0f}° 未完成: {type(exc).__name__}", flush=True)
@@ -635,41 +727,59 @@ grab_listing_photos = _grab_listing_photos
 def capture_address_main(address: str, tag: str = "address"):
     """地址取证仅拍首个对准目标的室外街景，不做房源比对或付费 AI。"""
     from .. import browser
+    street = _strip_unit(address)
+    if pause := _maps_cooldown(street):
+        return _maps_failure(pause, [])
+    if stop_requested():
+        return {"status": "suspect", "message": "街景核查已停止", "screenshot": ""}
     page = browser.new_page_in("edge_profile_address_evidence", standard_edge=True)
     try:
-        photos = _capture_street_views(page, _strip_unit(address), tag, max_views=1)
+        photos = _capture_street_views(page, street, tag, max_views=1)
         if not photos:
+            if not stop_requested() and (_google_blocked(page) or _google_limited(page)):
+                kind = "challenge" if _google_blocked(page) else "limited_view"
+                return _maps_failure(_mark_restricted(page, street, tag, kind), [])
             return {"status": "suspect", "message": "未取得可用室外街景，可能无覆盖或访问受限",
                     "screenshot": ""}
         return {"status": "pass", "message": "已取得面向目标地址的室外街景；拍摄时间以图中标注为准",
                 "screenshot": photos[0]}
     except GoogleMapsLimitedError as exc:
-        return {"status": "suspect", "message": f"Google Maps 访问失败：{exc}", "screenshot": ""}
+        return _maps_failure(_mark_restricted(page, street, tag, "limited_view", exc.evidence), [])
     finally:
         safe_close(page)
 
 
 def _read_maps(address, tag, photos):
     started = time.monotonic()
+    street = _strip_unit(address)
     for attempt in range(2):
         if stop_requested():
             return []
+        if pause := _maps_cooldown(street):
+            return _maps_failure(pause, photos)
         page = new_page()
         try:
             try:
-                shots = _capture_street_views(page, _strip_unit(address), tag)
+                shots = _capture_street_views(page, street, tag)
             except PlaywrightTimeout:
                 shots = []
-            if shots or stop_requested():
-                return shots
+            if stop_requested():
+                return []
             if _google_blocked(page):
-                return {"status": "suspect", "screenshot": "", "extra_shots": [],
-                        "message": "Google Maps 访问失败，出现验证页，停止本轮街景重试",
-                        "detail": {}, "photos": photos}
+                access = _mark_restricted(page, street, tag, "challenge")
+                return shots or _maps_failure(access, photos)
+            if shots:
+                return shots
+            if pause := _maps_cooldown(street):
+                return _maps_failure(pause, photos)
+            if _google_limited(page):
+                return _maps_failure(_mark_restricted(page, street, tag, "limited_view"), photos)
             # 给后续识图留出时间，慢任务不叠加第二轮拍摄。
             if attempt or time.monotonic() - started >= 90:
                 return []
             print(f"[Google Maps] {tag} 首次未取得街景，换新页面重试一次", flush=True)
+        except GoogleMapsLimitedError as exc:
+            return _maps_failure(_mark_restricted(page, street, tag, "limited_view", exc.evidence), photos)
         except Exception as exc:
             return {"status": "suspect", "screenshot": "", "extra_shots": [],
                     "message": f"Google Maps 访问失败: {exc}", "detail": {}, "photos": photos}

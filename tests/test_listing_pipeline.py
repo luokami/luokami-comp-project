@@ -22,6 +22,8 @@ def suite(number, size, monthly, **fields):
 class ListingPipelineTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(pipeline, "SourceQueue", _FastSourceQueue))
+        # 该组仅模拟图像判定。照片数量边界另由 test_pass_photo_gate 验证。
+        self.enterContext(patch.object(pipeline, "_display_photo_count", return_value=3))
         real_reads = pipeline.SourceReads
         self.enterContext(patch.object(pipeline, "SourceReads", side_effect=lambda *a, **kw: real_reads(
             SharedPacing(False), gaps={}, vendor_gaps={}, jitter=0, window_limits={})))
@@ -47,6 +49,7 @@ class ListingPipelineTests(unittest.TestCase):
         pipeline.opencorporates.check_duplicates.return_value = dict(
             passed, message="Found 0 companies ≤ 5，查重通过")
         pipeline.smarty.verify_address.return_value = passed
+        self.enterContext(patch.object(pipeline.loopnet, "read_delay", return_value=0))
         self.lookup = self.enterContext(patch.object(pipeline.cross_lookup, "lookup_contact", return_value={}))
         self.lookup_suites = self.enterContext(patch.object(
             pipeline.crexi, "lookup_suites_by_address", return_value={},
@@ -73,7 +76,7 @@ class ListingPipelineTests(unittest.TestCase):
             runner.run()
         logs = "\n".join(event.get("message", "") for event in runner.history)
         self.assertNotIn("Traceback", logs)
-        fetch.assert_called_once_with(url)
+        fetch.assert_called_once_with(url, **({"_scheduled": True} if source == "loopnet" else {}))
         self.assertEqual(store.get_record(old_id), historical)
         rows = [row for row in store.list_records() if row["id"] != old_id]
         self.assertEqual(len(rows), 1, logs)

@@ -4,6 +4,7 @@
 保留登录态/ Cookie，降低 LoopNet、OpenCorporates 的反爬拦截概率。
 """
 import ctypes
+import os
 import queue
 import re
 import subprocess
@@ -46,6 +47,8 @@ def _start_background_playwright():
     selected = False
     with _driver_lock:
         original = transport.compute_driver_executable
+        previous_owner = os.environ.get("PROPERTY_BROWSER_OWNER_PID")
+        os.environ["PROPERTY_BROWSER_OWNER_PID"] = str(os.getpid())
 
         def command():
             nonlocal selected
@@ -59,6 +62,10 @@ def _start_background_playwright():
             pw = sync_playwright().start()
         finally:
             transport.compute_driver_executable = original
+            if previous_owner is None:
+                os.environ.pop("PROPERTY_BROWSER_OWNER_PID", None)
+            else:
+                os.environ["PROPERTY_BROWSER_OWNER_PID"] = previous_owner
     if not selected:
         pw.stop()
         raise RuntimeError("当前 Playwright 未使用独立桌面启动器，已停止以免弹出浏览器")
@@ -980,17 +987,27 @@ def _aux_loop(q, lane: str):
     """
     _tls.role = "aux"
     _tls.ns = lane
-    while True:
-        job = q.get()
-        if job is None:
-            break
-        fn, box, ev = job
-        try:
-            box["ok"] = fn()
-        except Exception as e:
-            box["err"] = e
-        finally:
-            ev.set()
+    try:
+        while True:
+            try:
+                job = q.get(timeout=60)
+            except queue.Empty:
+                # 空闲辅助浏览器释放进程，线程保留供后续任务复用。
+                close_current()
+                continue
+            if job is None:
+                break
+            fn, box, ev = job
+            try:
+                box["ok"] = fn()
+            except Exception as e:
+                box["err"] = e
+            finally:
+                ev.set()
+                if stop_requested():
+                    close_current()
+    finally:
+        close_current()
 
 
 def _aux_queue(lane: str = ""):

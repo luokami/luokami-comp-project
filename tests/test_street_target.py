@@ -31,6 +31,7 @@ class StreetTargetTests(unittest.TestCase):
                     self.assertEqual(result["status"], "suspect")
 
     def setUp(self):
+        self.enterContext(patch.object(sv, "_MAPS_COOLDOWNS", {}))
         self.page = Mock()
         self.goto = Mock()
         self.shot = Mock(side_effect=lambda page, tag: tag)

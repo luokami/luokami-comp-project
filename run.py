@@ -611,6 +611,8 @@ def api_status():
     latest = next(reversed(RUNNERS.values()), None) if not runner else None
     last_progress = getattr(latest, "source_progress", None)
     return {**_task_snapshot(tid, runner), "task_running": task_running(),
+            "last_pause_reason": getattr(latest, "pause_reason", "") if latest and latest.done else "",
+            "last_remaining_cities": list(getattr(latest, "remaining_cities", ()) or ()) if latest and latest.done else [],
             "last_sources": last_progress.snapshot() if last_progress and latest.done else None,
             "recheck_running": st.get("running", False),
             "recheck_record_id": st.get("record_id"),
@@ -638,6 +640,8 @@ def _task_snapshot(tid, runner):
             "city_index": int(getattr(runner, "city_index", 0) or 0),
             "city_total": int(getattr(runner, "city_total", 0) or 0),
             "city_name": getattr(runner, "city_name", "") or "",
+            "pause_reason": getattr(runner, "pause_reason", "") or "",
+            "remaining_cities": list(getattr(runner, "remaining_cities", ()) or ()),
             "dispatch": dispatch_status() if callable(dispatch_status) else None,
             "source_status": progress.snapshot() if progress else None,
             "workers": {str(k): dict(v) for k, v in dict(getattr(runner, "worker_stats", {}) or {}).items()}}
@@ -1098,6 +1102,29 @@ def api_export(conclusion: str = "通过", sheet: str = "", source: str = "",
 def api_photo_backfill_status():
     """后台补图进度（导出时缺照片的记录在后台补，前端轮询提示用户）。"""
     return excel_export.backfill_status()
+
+
+@app.post("/api/photo-backfill")
+def api_photo_backfill(body: dict):
+    """显式补图；普通导出不会自动启动街景识图。"""
+    allow_streetview = body.get("allow_streetview", False)
+    if type(allow_streetview) is not bool:
+        raise HTTPException(400, "街景核实选项必须为布尔值")
+    ids = body.get("ids")
+    if ids is not None and (not isinstance(ids, list) or not ids
+                           or any(type(i) is not int or not 0 < i < 2**63 for i in ids)):
+        raise HTTPException(400, "请选择有效的物理记录ID")
+    with _task_start_lock:
+        if task_running() or recheck_status().get("running") or address_evidence.running():
+            raise HTTPException(409, "请先暂停当前采集或核查，再补图")
+        records = store.list_records(conclusion="通过")
+        if ids is not None:
+            selected = set(ids)
+            records = [r for r in records if r["id"] in selected]
+        if not records:
+            raise HTTPException(404, "没有可补图的通过记录")
+        started = excel_export.start_photo_backfill_async(records, allow_streetview=allow_streetview)
+    return dict(ok=started, status=excel_export.backfill_status())
 
 
 def _json(obj) -> str:

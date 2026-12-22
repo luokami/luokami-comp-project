@@ -13,6 +13,8 @@ DOMAINS = {"loopnet": "loopnet.com", "cityfeet": "cityfeet.com", "crexi": "crexi
            "commercialcafe": "commercialcafe.com", "commercialsearch": "commercialsearch.com",
            "officespace": "officespace.com", "cbre": "cbre.com"}
 MISSING_IDENTITY = "缺少可核对的原挂牌链接或城市州，不能自动重试"
+_STATE_CODES = frozenset(("AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT "
+                          "NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC").split())
 
 
 def _object(value):
@@ -23,6 +25,27 @@ def _object(value):
         return parsed if isinstance(parsed, dict) else {}
     except (TypeError, ValueError):
         return {}
+
+
+def location_context(row):
+    """优先使用挂牌地址。仅重读原挂牌时可使用与短地址绑定的搜索范围。"""
+    address = row.get("address")
+    if not isinstance(address, str) or not address.strip():
+        return None
+    location = addrutil.CITY_STATE_ZIP.search(address)
+    if location:
+        return location[1], location[2].upper()
+    context = _object(_object(row.get("quality")).get("retry_context"))
+    scope = _object(context.get("search_scope"))
+    if any(not row.get(k) or scope.get(k) != row[k] for k in ("source", "listing_url", "address")):
+        return None
+    city, state = scope.get("city"), scope.get("state")
+    if not isinstance(city, str) or not isinstance(state, str):
+        return None
+    city, state = city.strip(), state.strip().upper()
+    if state not in _STATE_CODES or not re.fullmatch(r"[A-Za-z][A-Za-z .’'-]{0,99}", city):
+        return None
+    return city, state
 
 
 def valid_budget(value):
@@ -127,8 +150,7 @@ def plan(row, budget=None):
                       and link.port in (None, 443))
     except (ValueError, TypeError):
         valid_link = False
-    location = addrutil.CITY_STATE_ZIP.search(row.get("address") or "")
-    if not valid_link or not location:
+    if not valid_link or not location_context(row):
         return dict(out, reason=MISSING_IDENTITY)
     rejection = saved_rejection(row)
     if rejection:
@@ -147,7 +169,8 @@ def plan(row, budget=None):
         return dict(out, reason="预算必须是有限数字，且0≤最低月租<最高月租")
     out.update(eligible=True, requires_budget=selected is None,
                budget=list(selected) if selected is not None else None)
-    if selected is None:
+    # 搜索范围不证明挂牌所在地，短地址必须重新读详情，不能从报价或 Smarty 断点放行。
+    if selected is None or not addrutil.CITY_STATE_ZIP.search(row["address"]):
         return out
     listing = _object(quality.get("listing"))
     base, area = terms.get("base_monthly"), terms.get("area_sf")
@@ -196,6 +219,9 @@ def prepare(row, budget=None):
                     and saved_street.get("status") in ("pass", "suspect")
                     and row.get("step3") == f"{saved_street['status']}：{saved_street.get('message', '')}"):
                 resume["reuse_r3"] = dict(saved_street)
+            if quality.get("photo_incomplete"):
+                # 保留已核实的地址和查重结果，重读街景以补齐图片。
+                resume["reuse_r3"] = None
             if resume["reuse_r3"]:
                 resume["reuse_r3"].setdefault("business", quality.get("business"))
                 # 这里只恢复实际保存的用途证据，不猜测AI未保存的判断。
@@ -203,8 +229,8 @@ def prepare(row, budget=None):
                 resume["reuse_r3"].setdefault("detail", {
                     "listing_use": "office" if (terms.get("office_visual_verified")
                                                   or terms.get("office_status") == "office") else "unknown"})
-    location = addrutil.CITY_STATE_ZIP.search(row["address"])
-    params = dict(city=location[1], state=location[2].upper(), source=row["source"],
+    city, state = location_context(row)
+    params = dict(city=city, state=state, source=row["source"],
                   price_min=decision["budget"][0], price_max=decision["budget"][1],
                   workers=1, target=1, scope="city", _retry_phase=decision["phase"],
                   _retry_ticket=recovery.Ticket(row, resume, explicit=True))

@@ -20,7 +20,7 @@ from .source_recovery import SourceRecovery
 from .source_reads import SourceReads, detail_key
 from .source_queue import SourceQueue
 from .source_progress import SourceProgress, detail_issue
-from .browser import read_with_recovery, ReadDeadlineExceeded
+from .browser import read_with_recovery, ReadDeadlineExceeded, MAX_READ_ATTEMPTS
 from .listing_quality import Evidence, Observations, space_unit, standard_matches
 from .lease_policy import office_use
 from .detail_lane import DetailLane
@@ -51,6 +51,17 @@ STRICT_LISTINGS = {"crexi", "commercialcafe"} | BACKUP_LISTINGS
 
 def feed_of(source: str):
     return FEEDS.get((source or "loopnet").strip().lower()) or FEEDS["loopnet"]
+
+
+def _selected_sources(params):
+    selected = (s.strip().lower() for s in (params.get("source") or "loopnet").split(","))
+    return list(dict.fromkeys(s for s in selected if s in FEEDS)) or ["loopnet"]
+
+
+def _display_photo_count(record):
+    """与导出使用同一套可展示图片规则，待核实角度不改变原核验结果。"""
+    from .excel_export import display_photos
+    return len(display_photos(record))
 
 
 def _valid_monthly(value) -> bool:
@@ -360,12 +371,14 @@ def _detail_addr_better(cur: str, det: str) -> bool:
     """
     if not det or not re.match(r"^\d{1,6}", det):
         return False
-    if not re.search(r"[A-Z]{2}\s+\d{5}", det):
+    if not CITY_STATE_ZIP.search(det):
         return False
-    if re.search(r"\d{5}", cur or ""):  # 卡片已有邮编，不必换
+    current_location = CITY_STATE_ZIP.search(cur or "")
+    if current_location and current_location[3]:  # 门牌号中的五位数字不是邮编。
         return False
     m1, m2 = re.match(r"^\d{1,6}", cur or ""), re.match(r"^\d{1,6}", det)
-    return bool(m1 and m2 and m1.group(0) == m2.group(0))
+    return bool(m1 and m2 and m1.group(0) == m2.group(0)
+                and not _different_building(cur, det))
 
 
 def _manual_candidates(urls: list, source: str = "loopnet", *, fetch_detail=None) -> dict:
@@ -420,12 +433,15 @@ class TaskRunner:
         self._stop_at = 0.0
         self._wid_tls = threading.local()  # 工人编号（emit 前缀用，线程本地）
         self._incomplete_cities = []
+        self.remaining_cities = []
+        self.pause_reason = ""
         # ---- 进度快照（前端进度条 / 工人面板读取，只写不参与判定）----
         self.started_at = 0.0  # 任务开始时间戳（前端算已用时）
         self.approved = 0  # 已通过数（approved 的镜像）
         self.processed = 0  # 已开始处理的候选数
         self.worker_stats: dict = {}  # wid → {addr, last, level, ts, pass}
         self._stats_lock = threading.Lock()
+        self._wait_notices = {}
         self._attempted_ids: set[int] = set()
         self._evidence_entries = {}
         self._save_evidence = False
@@ -552,6 +568,20 @@ class TaskRunner:
         self.source_progress.source_recovered(key)
         self.emit(f"{feed_of(key)[1]} 已恢复，继续读取")
 
+    def _scheduled_wait(self, key, phase, pause):
+        seconds = max(0, math.ceil(pause.resume_at - time.monotonic()))
+        if seconds < 5:
+            return
+        now = time.monotonic()
+        with self._stats_lock:
+            notice = (key, phase)
+            if now - self._wait_notices.get(notice, -math.inf) < 30:
+                return
+            self._wait_notices[notice] = now
+        self.source_progress.cooling(key, phase, pause.reason, seconds)
+        self.emit(f"{feed_of(key)[1]} {phase}：站点限速等待约 {seconds} 秒，"
+                  "候选已挂起，其他工作继续")
+
     def _run_in_detail_lane(self, key: str, fn):
         """多工人模式下，每个站点固定由唯一专属线程和独立浏览器 Profile 读取详情，保持稳定会话。"""
         if not self._detail_pools_enabled:
@@ -642,7 +672,24 @@ class TaskRunner:
         for _, pool in pools:
             pool.close(timeout=max(0, deadline - time.monotonic()))
 
-    def _source_detail(self, key, url, *, defer_busy=False, on_start=None, **kwargs):
+    def _source_detail(self, key, url, *, defer_busy=False, on_start=None, _read_state=None, **kwargs):
+        read_state = _read_state if _read_state is not None else {}
+
+        def fetch_loopnet():
+            # 交回队列不重置网络重放预算，防止恢复代理后反复创建新一轮重试。
+            if read_state.get("attempts", 0) >= MAX_READ_ATTEMPTS:
+                return {"status": "fail", "retryable": False,
+                        "message": "读取重试预算已用尽，当前页面待重试"}
+            try:
+                result = loopnet.fetch_broker_info(url, _scheduled=True, **kwargs)
+            except loopnet.ReadDeferred:
+                raise
+            except BaseException:
+                read_state["attempts"] = read_state.get("attempts", 0) + 1
+                raise
+            read_state["attempts"] = read_state.get("attempts", 0) + 1
+            return result
+
         def _do_fetch():
             # 多工人预算由专属线程向等待方公开；单工人仍使用原同步预算。
             with (ExitStack() if self._detail_pools_enabled else
@@ -651,7 +698,12 @@ class TaskRunner:
                     return read_with_recovery(lambda: feed_of(key)[0].fetch_broker_info(url, **kwargs))
                 if self._loopnet_denied or self.stopped:
                     return {"blocked": True}
-                result = read_with_recovery(lambda: loopnet.fetch_broker_info(url, **kwargs))
+                before = read_state.get("attempts", 0)
+                try:
+                    result = read_with_recovery(fetch_loopnet)
+                except loopnet.ReadDeferred as pending:
+                    pending.started = pending.started or read_state.get("attempts", 0) > before
+                    raise
                 return result
 
         def attempt():
@@ -668,7 +720,9 @@ class TaskRunner:
         reader = self._source_recovery.scheduled(
             key, attempt, lambda: self.stopped, cache_key=detail_key(url),
             on_cooling=lambda pause: self._cooling(key, "详情", pause),
-            on_recovered=lambda: self._source_restored(key))
+            on_recovered=lambda: self._source_restored(key),
+            prepare_read=loopnet.read_delay if key == "loopnet" else None,
+            on_wait=lambda pause: self._scheduled_wait(key, "详情", pause))
         return self._finish_read(reader, defer_busy=defer_busy)
 
     def _finish_read(self, reader, *, defer_busy=False):
@@ -771,6 +825,7 @@ class TaskRunner:
             self.emit(f"城市清单：共 {len(cities)} 个："
                       + "、".join(cities[:12]) + ("…" if len(cities) > 12 else ""))
         self.city_total = len(cities)
+        sources = _selected_sources(p)
         deadline = time.time() + max_hours * 3600
         approved_total = 0
         for i, city in enumerate(cities, 1):
@@ -778,6 +833,12 @@ class TaskRunner:
                 break
             if time.time() > deadline:
                 self.emit(f"已达最长运行时限 {max_hours:g} 小时，停止继续切换城市", "warn")
+                break
+            # failure 只表示本任务已无法再恢复的来源。普通冷却仍由调度器等候。
+            if all(self._source_recovery.failure(key) is not None for key in sources):
+                self.remaining_cities = list(dict.fromkeys(self._incomplete_cities + cities[i - 1:]))
+                self.pause_reason = "所选数据源均受限，本轮无法继续读取"
+                self.current_step = self.pause_reason
                 break
             self.city_index, self.city_name = i, city
             self.emit(f"===== 轮次 {i}/{len(cities)}：{city}, {state}"
@@ -807,6 +868,11 @@ class TaskRunner:
         elif approved_total >= target:
             self.emit(f"轮次目标达成：跑了 {done}/{self.city_total} 个城市，"
                       f"累计通过 {approved_total}/{target}", "pass")
+        elif self.pause_reason:
+            self.emit(f"轮次采集未完成，已暂停切换城市。{self.pause_reason}。"
+                      f"已运行 {done}/{self.city_total} 个城市，累计通过 {approved_total}/{target}。"
+                      f"待续跑 {len(self.remaining_cities)} 个城市（含未开始 {self.city_total - done} 个），"
+                      f"包括 {'、'.join(self.remaining_cities[:8])}。请在访问恢复后重新启动任务。", "warn")
         elif self._incomplete_cities or done < self.city_total:
             pending = "、".join(self._incomplete_cities[:8])
             self.emit(f"轮次采集未完成，已运行 {done}/{self.city_total} 个城市，累计通过 {approved_total}/{target}"
@@ -834,8 +900,7 @@ class TaskRunner:
         default_context = (city, state, budget)
         # 步骤1 数据源：支持单源（"loopnet"）或多源（"loopnet,crexi,commercialsearch"，
         # 前端多选）。多源按页轮询汇入同一条流水线，候选按归一化地址去重。
-        sources = [s.strip().lower() for s in (p.get("source") or "loopnet").split(",") if s.strip()]
-        sources = list(dict.fromkeys(s for s in sources if s in FEEDS)) or ["loopnet"]
+        sources = _selected_sources(p)
         n_workers = max(1, min(int(p.get("workers") or 1), 6))
         with self._stats_lock:
             self._dispatched = 0
@@ -959,17 +1024,45 @@ class TaskRunner:
                     source_key, read, _cancelled,
                     cache_key=None if hasattr(_feed, "search_pages") else ("page", skey, number),
                     on_cooling=lambda pause: self._cooling(source_key, "列表", pause),
-                    on_recovered=restored)
+                    on_recovered=restored,
+                    prepare_read=loopnet.read_delay if source_key == "loopnet" else None,
+                    on_wait=lambda pause: self._scheduled_wait(source_key, "列表", pause))
                 if (result is not None and result.get("status") != "fail" and not result.get("blocked")
                         and source_key not in partial_sources):
                     progress.list_recovered(source_key)
                 return result
 
             def _read_page(number):
+                read_attempts = 0
+
+                def fetch_page():
+                    nonlocal read_attempts
+                    if source_key == "loopnet" and read_attempts >= MAX_READ_ATTEMPTS:
+                        return {"status": "fail", "retryable": False, "candidates": [],
+                                "message": "读取重试预算已用尽，当前页面待重试"}
+                    try:
+                        result = _feed.search_candidates(
+                            city, state, price_min, price_max, limit=per_page,
+                            tag=f"task{self.task_id}", page=number,
+                            **({"_scheduled": True} if source_key == "loopnet" else {}))
+                    except loopnet.ReadDeferred:
+                        raise
+                    except BaseException:
+                        read_attempts += 1
+                        raise
+                    read_attempts += 1
+                    return result
+
+                def read_page_with_recovery():
+                    before = read_attempts
+                    try:
+                        return read_with_recovery(fetch_page)
+                    except loopnet.ReadDeferred as pending:
+                        pending.started = pending.started or read_attempts > before
+                        raise
+
                 for attempt in range(2):
-                    result = yield from _recover_page(number, lambda: read_with_recovery(lambda: _feed.search_candidates(
-                        city, state, price_min, price_max, limit=per_page,
-                        tag=f"task{self.task_id}", page=number)))
+                    result = yield from _recover_page(number, read_page_with_recovery)
                     if result is None:
                         return {"status": "fail", "message": "读取已取消", "candidates": []}
                     if (attempt or self.stopped or approved >= target or not result.get("retryable")
@@ -1490,8 +1583,12 @@ class TaskRunner:
             need_detail = _detail_needed(cand, c_source, c_feed, pstate)
 
             card_price = "" if c_source in BACKUP_LISTINGS and cand.get("price_uncertain") else cand.get("price", "")
+            initial_quality = evidence.snapshot()
+            initial_quality["retry_context"] = {"search_scope": dict(
+                city=city, state=state, source=c_source,
+                listing_url=cand.get("listing_url", ""), address=addr)}
             record_id = queued.row["id"] if queued else store.insert_record({
-                "address": addr, "price": card_price, "quality": evidence.snapshot(),
+                "address": addr, "price": card_price, "quality": initial_quality,
                 "agent": cand.get("agent", ""), "phone": cand.get("phone", ""),
                 "email": cand.get("email", ""), "area": cand.get("area", ""),
                 "listing_url": cand.get("listing_url", ""),
@@ -1556,7 +1653,15 @@ class TaskRunner:
                     info = {}
                 det_addr = (info.get("address") or "").strip()
                 card_unit, det_unit = _suite_no(addr), _suite_no(det_addr)
-                if queued and (not det_addr or not same_building(addr, det_addr)):
+                retry_same_building = same_building(addr, det_addr)
+                if queued and not CITY_STATE_ZIP.search(addr):
+                    # 搜索范围仅用于重读原链接；实际城市州必须来自详情页且与范围相符。
+                    location = CITY_STATE_ZIP.search(det_addr)
+                    retry_same_building = bool(
+                        record_retry.location_context(queued.row) and location
+                        and matches_location(det_addr, city, state)
+                        and same_building(f"{addr}, {location[1]}, {location[2]}", det_addr))
+                if queued and (not det_addr or not retry_same_building):
                     note = "重试未能确认同楼挂牌"
                     store.update_record(record_id, conclusion="不通过", notes=note,
                                         quality=evidence.snapshot(), price_check={"budget": budget, "monthly": []})
@@ -2152,6 +2257,7 @@ class TaskRunner:
                                and not _street_conflict(addr, r3)
                                and _business_clear(r3, office_verified))
             verification = dict(address=check_addr, listing_url=cand.get("listing_url", ""),
+                                maps_access=r3.get("maps_access"),
                                 street=r3 if verified_street else None,
                                 duplicates=r4 if r4["status"] == "pass" and not _company_excess(r4) else None)
             store.update_record(record_id, step3=f"{r3['status']}：{r3['message']}",
@@ -2182,6 +2288,16 @@ class TaskRunner:
                                     phone=cand.get("phone", ""), email=cand.get("email", ""))
             if evidence.conflicts:
                 store.update_record(record_id, conclusion="不通过", notes="；".join(evidence.conflicts))
+                return
+            current = store.get_record(record_id)
+            if not current or self.stopped:
+                return
+            photo_count = _display_photo_count(current)
+            if photo_count < 3:
+                reason = f"图片不足 {photo_count}/3，待补图后再通过"
+                store.update_record(record_id, conclusion="待重试", notes=reason,
+                                    quality=dict(current["quality"], photo_incomplete=True))
+                self.emit(reason, "warn")
                 return
             # 免费来源已查完，只有四步均通过且明确启用计费时才允许最后一次查询。
             if config.PHONE_ENRICH_PAID and config.APOLLO_API_KEY and not self.stopped and not cand.get("phone"):
@@ -2375,7 +2491,8 @@ class TaskRunner:
 
                             try:
                                 info = self._source_detail(worker_source, cand["listing_url"],
-                                                           defer_busy=True, on_start=start_read)
+                                                           defer_busy=True, on_start=start_read,
+                                                           _read_state=cand.setdefault("_read_state", {}))
                             except ReadDeadlineExceeded:
                                 info = {"status": "fail", "unverified_address": True,
                                         "message": "详情补抓超过时间预算，待重试"}

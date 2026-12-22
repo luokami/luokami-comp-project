@@ -77,6 +77,7 @@ class Slot:
     wait: float = 0.2
     shared: bool = False
     cooling: bool = False
+    busy: bool = False
     _extend: Callable[[float], None] | None = field(default=None, repr=False)
 
     def cooldown(self, seconds):
@@ -98,6 +99,10 @@ class SharedPacing:
             with _local_lock:
                 self._states = _local.setdefault(self._directory, {key: _State() for key in _SITES})
 
+    def read_busy(self, source, *, vendor=None):
+        return (self._states[source].lock.locked()
+                or bool(vendor and self._states[vendor].lock.locked()))
+
     @contextmanager
     def try_acquire(self, source, min_gap, *, vendor=None, vendor_gap=0.0):
         state = self._states[source]
@@ -110,10 +115,12 @@ class SharedPacing:
         v_locked = False
         if vstate is not None:
             if not vstate.lock.acquire(blocking=False):
+                slot.busy = True
                 yield slot
                 return
             v_locked = True
         if not state.lock.acquire(blocking=False):
+            slot.busy = True
             if v_locked:
                 vstate.lock.release()
             yield slot
@@ -178,9 +185,11 @@ class SharedPacing:
                         degraded_for(vstate, vkey)
                     else:
                         if vfd is None:
+                            slot.busy = True
                             yield slot
                             return
                     if slot.shared and vfd is None:
+                        slot.busy = True
                         yield slot
                         return
                 try:
@@ -192,9 +201,11 @@ class SharedPacing:
                 else:
                     # 厂商 IO 降级不能覆盖站点文件的明确互斥锁冲突。
                     if fd is None:
+                        slot.busy = True
                         yield slot
                         return
                 if slot.shared and fd is None:
+                    slot.busy = True
                     yield slot
                     return
             now = self._clock()

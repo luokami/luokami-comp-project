@@ -100,12 +100,12 @@ class VisionRuntimeTests(unittest.TestCase):
                              side_effect=lambda original, paths: row.update(screenshots=paths) or True), \
                 patch.object(excel.browser, "close_current"), patch.object(excel, "_bprint") as log, \
                 patch.dict(excel._BACKFILL_STATE, stop=False, ok=0, done=0):
-            excel._backfill_parallel([row])
+            excel._backfill_parallel([row], allow_streetview=True)
             self.assertEqual(excel._BACKFILL_STATE["ok"], 0)
             self.assertEqual(row["screenshots"], [str(self.path)])
             self.assertFalse(excel._needs_photo(row))
             self.assertEqual(excel._image_layout([row])[0][0][1], [])
-            excel._backfill_parallel([row])
+            excel._backfill_parallel([row], allow_streetview=True)
             self.assertIn("ReadTimeout", str(log.call_args_list))
             self.assertNotIn("sample-secret", str(log.call_args_list))
             call.assert_called_once()
