@@ -482,7 +482,9 @@ class SingleSourceStallTests(unittest.TestCase):
                     return False
 
                 self.search.return_value = _page("crexi", *range(101, 101 + workers + 2))
-                with patch.object(pipeline.queue, "Queue", SmallQueue), \
+                # 正常批次不会填满工人之外的队列。显式送入超大批次，仍验证满队列退出。
+                with patch.object(pipeline, "admit_cards", side_effect=lambda group, cards, size: cards), \
+                        patch.object(pipeline.queue, "Queue", SmallQueue), \
                         patch.object(proxy_runtime, "wait_ready", side_effect=ready):
                     thread = threading.Thread(target=runner.run, daemon=True)
                     thread.start()

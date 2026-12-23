@@ -44,7 +44,7 @@ class RenderedPhotoIntegrationTests(unittest.TestCase):
     def test_failed_download_uses_capture_once_and_preserves_http_failure_counts(self):
         paths = self.images()
         page = Mock()
-        page.context.request.get.return_value.status = 403
+        page.context.request.get.return_value.status = 404
         capture = Mock(return_value=paths)
         events = []
         with patch.multiple(sv, new_page=lambda: page, safe_close=Mock(), stop_requested=lambda: False), \
@@ -56,7 +56,7 @@ class RenderedPhotoIntegrationTests(unittest.TestCase):
         self.assertEqual(page.context.request.get.call_count, 3)
         self.assertEqual(events[-1]["valid_count"], 3)
         self.assertEqual(events[-1]["request_count"], 3)
-        self.assertEqual(sum(e.get("stage") == "photo_request" and e.get("error_kind") == "forbidden403"
+        self.assertEqual(sum(e.get("stage") == "photo_request" and e.get("error_kind") == "not_found404"
                              for e in events), 3)
 
     def test_native_and_rendered_same_pixels_do_not_count_twice(self):
@@ -70,7 +70,7 @@ class RenderedPhotoIntegrationTests(unittest.TestCase):
         paths = self.images()
         urls = ["https://cdn.example/a?w=1200", "https://cdn.example/a?w=600", "https://cdn.example/b"]
         page.context.request.get.side_effect = lambda url, **kw: SimpleNamespace(
-            status=200 if url == urls[0] else 403, body=lambda: b"x" * 9000)
+            status=200 if url == urls[0] else 404, body=lambda: b"x" * 9000)
         listing = self.row([])["listing_url"]
         with patch.multiple(sv, new_page=lambda: page, safe_close=Mock(), stop_requested=lambda: False,
                             _save_photo=Mock(return_value=paths[0])), \
@@ -80,7 +80,7 @@ class RenderedPhotoIntegrationTests(unittest.TestCase):
             self.assertEqual(sv.download_photo_urls(urls, "r7", listing, allow_rendered=False), paths[:1])
             capture.assert_not_called()
             self.assertEqual(sv.download_photo_urls(urls, "r7", listing), paths[:2])
-            capture.assert_called_once_with(listing, [urls[2]], "r7", limit=2)
+            capture.assert_called_once_with(listing, [urls[2]], "r7", limit=2, paced=True)
 
     def test_export_labels_the_image_capture(self):
         output = excel_export.export_records([self.row(self.images())], out_path=str(config.DATA_DIR / "captured.xlsx"),

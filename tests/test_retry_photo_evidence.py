@@ -185,6 +185,20 @@ class PhotoRetryPipelineTests(unittest.TestCase):
                 final = store.get_record(rid)
                 self.assertEqual(final["conclusion"], expected, ascii(final["notes"]))
 
+    def test_cached_conflict_prevents_network_and_approval(self):
+        rid = self.case.run_photos(1)["id"]
+        store.update_record(rid, conclusion="核查中")
+        current = store.get_record(rid)
+        runner = pipeline.TaskRunner("offline-photo-retry", dict(price_min=0,price_max=5000))
+        def cached(row, limit, check_info):
+            return ["unexpected"] if check_info(dict(address=row["address"],available_date="Leased")) else []
+        with patch.object(pipeline.local_gallery, "cached_photos", side_effect=cached), patch.object(
+                pipeline.streetview, "grab_listing_photos") as remote:
+            with self.assertRaises(store.ManualReviewPreserved):
+                runner._retry_photo_evidence(current, [], budget=(0,5000))
+            remote.assert_not_called()
+        self.assertEqual(store.get_record(rid)["conclusion"],"不通过")
+
     def test_new_same_suite_conflicts_stop_photo_retry_before_download(self):
         original = store.get_record(self.case.run_photos(1)["id"])
         real_grab = streetview._grab_listing_photos

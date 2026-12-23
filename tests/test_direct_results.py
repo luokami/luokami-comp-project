@@ -58,14 +58,22 @@ class DirectResults(unittest.TestCase):
         self.assertNotIn("phone", old.card)
         self.assertEqual(old.card["agent"], "Avery Reed")
 
-    def test_official_url_provenance_before_address_check(self):
+    def test_suspect_address_does_not_fetch_public_profile(self):
         pipeline.smarty.verify_address.return_value = dict(status="suspect", message="offline")
+        with patch.object(broker_directory, "_read_public_profile") as get:
+            row = fx.ListingPipelineTests.run_listing(self, "commercialsearch",
+                dict(agent="Avery Reed", address=BASE, brokerage="CBRE", spaces=[suite()]))
+            get.assert_not_called()
+        self.assertFalse(row["email"])
+
+    def test_official_url_provenance_after_visual_check(self):
         official = "https://www.cbre.com/people/avery-reed"
         html = "<h1>Avery Reed</h1><div>Birmingham, AL</div><a href='mailto:avery.reed@cbre.com'>Email</a>"
         with patch.object(broker_directory, "_read_public_profile", return_value=html) as get:
             row = fx.ListingPipelineTests.run_listing(self, "commercialsearch",
                 dict(agent="Avery Reed", address=BASE, brokerage="CBRE", spaces=[suite()]))
             get.assert_called_once_with(official)
+        pipeline.streetview.check_street_view.assert_called_once()
         self.assertEqual(row["email"], "avery.reed@cbre.com")
         self.assertEqual(row["quality"]["contacts"]["email"]["url"], official)
 

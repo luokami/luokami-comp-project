@@ -29,9 +29,9 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.hyperlink import Hyperlink
 from PIL import Image as PILImage
 
-from . import config, proxy_runtime, shot_paths, store
+from . import config, local_gallery, proxy_runtime, shot_paths, store
 from . import browser
-from .photo_policy import MIN_APPROVAL_PHOTOS
+from .photo_policy import MIN_APPROVAL_PHOTOS, high_confidence_photo
 from .photo_quality import dedupe_photos
 
 COLUMNS = ["编码", "序号", "地址", "价格", "面积/人数", "中介姓名", "电话",
@@ -94,6 +94,8 @@ _SOURCE_NAMES = {
     "commercialsearch": "CommercialSearch",
     "officespace": "OfficeSpace",
     "cbre": "CBRE",
+    "cimls": "CIMLS",
+    "nai": "NAI NorCal",
 }
 
 
@@ -459,7 +461,8 @@ def _paced_detail(url, recovery, reasons):
     return {}
 
 
-def _backfill_one(r: dict, mode: str, *, recovery=None, reasons=None, allow_streetview=True) -> list:
+def _backfill_one(r: dict, mode: str, *, recovery=None, reasons=None, allow_streetview=True,
+                  network_ready=None) -> list:
     """按 mode 抓一条记录的展示图：source=数据源原图，streetview=街景兜底。"""
     from .steps import streetview
 
@@ -471,11 +474,24 @@ def _backfill_one(r: dict, mode: str, *, recovery=None, reasons=None, allow_stre
         if not url:
             reasons.append("缺少挂牌网址")
             return []
-        # CBRE 写死走 Google 街景（2026-12-01 用户指定）：CBRE 详情页抓图
-        # 不稳定（mediaassets.cbre.com 跨源限制），不再浪费时间去试
+        # 已取得的同挂牌原图优先，显式补图也不为 CBRE 重新访问网页或跨源图片。
         src = (r.get("source") or "").strip().lower()
+        quality = r.get("quality") or {}
+        if any(quality.get(k) for k in ("shared_gallery", "building_source", "is_campus")):
+            reasons.append("共享图集未确认归属")
+            return []
+        if r.get("conclusion") == "通过":
+            gap = _MIN_PHOTOS - len(qualifying_photos(r))
+            if gap <= 0 or high_confidence_photo(r) or _manual_shortage_photo(r):
+                return []
+            cached = local_gallery.cached_photos(r, limit=gap)
+            if cached:
+                reasons.append(f"已复用 {len(cached)} 张本地来源图")
+                return cached
         if src == "cbre" or "cbre.com" in url.lower():
-            reasons.append("CBRE 仅使用街景")
+            reasons.append("CBRE 暂无新增本地来源图，未重复请求")
+            return []
+        if network_ready and not network_ready(reasons):
             return []
         try:
             options = {"fetch_detail": lambda u: _paced_detail(u, recovery, reasons)} if recovery else {}
@@ -487,7 +503,7 @@ def _backfill_one(r: dict, mode: str, *, recovery=None, reasons=None, allow_stre
     if not addr:
         return []
     # 从新电脑首次导出时也先核对来源。未经证实的街景只写入复核区。
-    photos = _backfill_one(r, "source", recovery=recovery, reasons=reasons)
+    photos = _backfill_one(r, "source", recovery=recovery, reasons=reasons, network_ready=network_ready)
     quality = r.get("quality") or {}
     if r.get("conclusion") == "通过":
         existing = qualifying_photos(r)
@@ -516,11 +532,13 @@ def _backfill_one(r: dict, mode: str, *, recovery=None, reasons=None, allow_stre
         refs = photos
     if not allow_streetview or _has_street_history(r):
         return photos
+    if network_ready and not network_ready(reasons):
+        return photos
     try:
         result = streetview.check_street_view(
             addr, tag=tag, photos=refs,
             require_original=(r.get("source") or "").lower() not in ("", "cbre"),
-            shared_gallery=bool(quality.get("shared_gallery") or quality.get("building_source")))
+            shared_gallery=bool(quality.get("shared_gallery") or quality.get("building_source") or quality.get("is_campus")))
         if result["status"] != "pass":
             reasons.append("街景未能核实")
             _bprint(f"  [街景] #{rid} {result.get('message', '未能确认目标建筑')}")
@@ -546,13 +564,24 @@ def _has_street_history(record):
         is_street_photo(Path(p).name) for p in record.get("screenshots") or [] if p)
 
 
+def _manual_shortage_photo(record, embedded=None):
+    review = (record.get("quality") or {}).get("manual_street") or {}
+    if not record.get("reviewed") or review.get("photo_shortage_confirmed") is not True:
+        return False
+    selected = review.get("selected") or []
+    return any(Path(p).name in selected and is_street_photo(Path(p).name)
+               and (embedded is None or str(p) in embedded) for p in qualifying_photos(record))
+
+
 def _needs_photo(record):
     if record.get("conclusion") == "通过":
-        if len(display_photos(record)) >= _MIN_PHOTOS:
+        if len(display_photos(record)) >= _MIN_PHOTOS or high_confidence_photo(record) or _manual_shortage_photo(record):
             return False
         if _has_street_history(record):
             url = (record.get("listing_url") or "").strip().lower()
-            return bool(url and "cbre.com" not in url and (record.get("source") or "").strip().lower() != "cbre")
+            if "cbre.com" in url or (record.get("source") or "").strip().lower() == "cbre":
+                return bool(local_gallery.urls(record))
+            return bool(url)
         return True
     # 尚待人工确认的街景不算展示图，也不要每次导出都重新调用付费识图。
     return not _has_photo(record) and not any(
@@ -570,7 +599,7 @@ def _cancelled():
     return _BACKFILL_STATE["stop"] or _collection_running()
 
 
-def _backfill_parallel(records: list, *, allow_streetview=False) -> None:
+def _backfill_parallel(records: list, *, allow_streetview=False, network_ready=None) -> None:
     """沿用原入口，单工人逐条补图，不与主任务争用浏览器。"""
     from .source_reads import SourceReads
     from .source_recovery import SourceRecovery
@@ -597,7 +626,7 @@ def _backfill_parallel(records: list, *, allow_streetview=False) -> None:
                     before = count = len(qualifying_photos(current))
                     if _needs_photo(current) and not _cancelled():
                         paths = _backfill_one(current, "streetview", recovery=recovery, reasons=reasons,
-                                              allow_streetview=allow_streetview)
+                                              allow_streetview=allow_streetview, network_ready=network_ready)
                         if paths:
                             if store.save_photo_backfill(current, paths):
                                 count = len(qualifying_photos(store.get_record(rid)))
@@ -617,16 +646,31 @@ def _backfill_parallel(records: list, *, allow_streetview=False) -> None:
 
 def _backfill_worker(records: list, *, allow_streetview=False) -> None:
     """默认仅补原图，只有明确发起街景核实的批次才允许识图。"""
+    ready = None
+
+    def network_ready(reasons):
+        nonlocal ready
+        if _cancelled():
+            return False
+        if ready is None:
+            try:
+                ready = bool(proxy_runtime.check_once())
+            except Exception:
+                ready = False
+            if not ready:
+                _bprint("[导出兜底] 网络不可用，继续复用本地图片")
+        if not ready:
+            reasons.append("网络不可用，仅复用本地图片")
+        return ready and not _cancelled()
+
     try:
         if _cancelled():
             return
-        if not proxy_runtime.check_once():
-            _bprint("[导出兜底] 未找到可用网络路径，本次跳过后台补图，已有图片照常导出")
-            return
-        if _cancelled():
+        # 只有通过记录可从来源缓存补图；其他批次保留原有网络预检。
+        if not any(r.get("conclusion") == "通过" for r in records) and not network_ready([]):
             return
         browser.reset_stop()
-        _backfill_parallel(records, allow_streetview=allow_streetview)
+        _backfill_parallel(records, allow_streetview=allow_streetview, network_ready=network_ready)
     finally:
         _bprint(f"[导出兜底] 后台补图结束（新增合格图的记录 {_BACKFILL_STATE['ok']}"
                 f"/{_BACKFILL_STATE['total']}），下次导出直接用现成图。")
@@ -650,12 +694,14 @@ def start_photo_backfill_async(records: list, *, allow_streetview=False) -> bool
     return True
 
 
-def _image_note(record, report, counts, pending, other=0, shown_pending=0):
+def _image_note(record, report, counts, pending, other=0, shown_pending=0, confident=False, manual=False):
     sm, ph, oc = counts
     lines = [f"主表 {sm + ph + oc + other} 张，其中房源照片 {ph} 张"]
     if record.get("conclusion") == "通过" and ph - shown_pending < _MIN_PHOTOS:
         label = "展示不足" if ph < _MIN_PHOTOS else "展示已齐"
-        lines.insert(0, f"{label} {ph}/{_MIN_PHOTOS}，缺{max(0, _MIN_PHOTOS - ph)}张")
+        lines.insert(0, "人工勾选街景已确认同楼，无需补足三张" if manual else
+                     "高置信同楼街景已核实，符合单张准入条件" if confident
+                     else f"{label} {ph}/{_MIN_PHOTOS}，缺{max(0, _MIN_PHOTOS - ph)}张")
         lines.insert(1, f"原图及已核实街景 {ph - shown_pending} 张，待核实街景 {shown_pending} 张")
     if other:
         lines.append(f"其他截图 {other} 张，不计入房源照片")
@@ -683,7 +729,8 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
     deferred = allow_backfill and _collection_running()
     missing = [r for r in records if allow_backfill and not deferred
                and (r.get("address") or "").strip() and (r.get("listing_url") or "").strip()
-               and (r.get("source") or "").lower() != "cbre" and _needs_photo(r)]
+               and ((r.get("source") or "").lower() != "cbre"
+                    or (r.get("conclusion") == "通过" and local_gallery.urls(r))) and _needs_photo(r)]
     if missing:
         # 先复用库里现成的：上次后台补图可能刚写完
         fresh = {r["id"]: r for r in store.list_records()}
@@ -753,11 +800,14 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
         report = reports[i - 1]
         n_sm = sum(_embed(ws, sm_start + k, row, p) for k, p in enumerate(smarty))
         n_ph = 0
+        embedded = set()
         shown_pending = 0
         for k, p in enumerate(photos):
             if not _embed(ws, ph_start + k, row, p):
                 continue
             n_ph += 1
+            if p not in report.shown_pending:
+                embedded.add(str(p))
             name = Path(p).name.lower()
             choices = (r.get("quality") or {}).get("street_export") or {}
             if re.fullmatch(r"r\d+_photo_rendered\d+\.(?:png|jpe?g|webp)", name):
@@ -785,9 +835,11 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
         pending = 0
         if not photos:
             ws.cell(row, ph_start, "无有效入选图").alignment = left
-        note = _image_note(r, report, (n_sm, n_ph, n_oc), pending, n_other, shown_pending)
         qualified = n_ph - shown_pending
-        short = r.get("conclusion") == "通过" and qualified < _MIN_PHOTOS
+        confident = 0 < qualified < _MIN_PHOTOS and high_confidence_photo(r) in embedded
+        manual = 0 < qualified < _MIN_PHOTOS and _manual_shortage_photo(r, embedded)
+        note = _image_note(r, report, (n_sm, n_ph, n_oc), pending, n_other, shown_pending, confident, manual)
+        short = r.get("conclusion") == "通过" and qualified < _MIN_PHOTOS and not (confident or manual)
         if short:
             if deferred and n_ph < _MIN_PHOTOS:
                 note += "\n采集运行中，补图已暂缓，请结束后重新导出"

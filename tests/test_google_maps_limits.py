@@ -29,6 +29,48 @@ class MapsLimitsTests(unittest.TestCase):
         self.enterContext(patch.object(sv, "stop_requested", return_value=False))
         self.enterContext(patch.object(sv, "read_with_recovery", side_effect=lambda fn: fn()))
 
+    def test_closed_connection_gets_one_fresh_page_after_close(self):
+        self.page.evaluate.return_value = "Google Maps"
+        error = RuntimeError("net::ERR_CONNECTION_CLOSED secret")
+        with patch.object(sv, "_capture_street_views", side_effect=[error, ["front.png"]]), \
+                patch.object(sv, "interruptible_sleep") as sleep:
+            sleep.side_effect = lambda delay: self.close.assert_called_once()
+            self.assertEqual(sv._read_maps_serial(self.address, "r2751", []), ["front.png"])
+            sleep.assert_called_once_with(5)
+        self.assertEqual(self.open.call_count, 2)
+        self.assertEqual(self.close.call_count, 2)
+
+    def test_closed_twice_is_technical_and_redacted(self):
+        self.page.evaluate.return_value = "Google Maps"
+        with patch.object(sv, "_capture_street_views", side_effect=RuntimeError("ERR_CONNECTION_CLOSED secret")), \
+                patch.object(sv, "interruptible_sleep"):
+            result = sv._read_maps_serial(self.address, "r2751", [])
+        self.assertEqual(self.open.call_count, 2)
+        self.assertEqual(result["maps_access"]["kind"], "capture_error")
+        self.assertIn("ERR_CONNECTION_CLOSED", result["message"])
+        self.assertNotIn("secret", str(result))
+
+    def test_closed_does_not_retry_limited_page(self):
+        with patch.object(sv, "_capture_street_views", side_effect=RuntimeError("ERR_CONNECTION_CLOSED")), \
+                patch.object(sv, "interruptible_sleep") as sleep:
+            result = sv._read_maps_serial(self.address, "r2751", [])
+        self.assertEqual(result["maps_access"]["kind"], "limited_view")
+        self.open.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_small_remaining_budget_suppresses_retry(self):
+        self.page.evaluate.return_value = "Google Maps"
+        for error, kind in [(RuntimeError("ERR_CONNECTION_CLOSED"), "capture_error"),
+                            (sv.PlaywrightTimeout("timeout"), "capture_timeout")]:
+            self.open.reset_mock()
+            with patch.object(sv, "_worker_deadline", sv.time.monotonic()+30), \
+                    patch.object(sv, "_capture_street_views", side_effect=error), \
+                    patch.object(sv, "interruptible_sleep") as sleep:
+                result = sv._read_maps_serial(self.address, "r2149", [])
+            self.assertEqual(result["maps_access"]["kind"], kind)
+            self.open.assert_called_once()
+            sleep.assert_not_called()
+
     def test_limited_diagnostic_is_not_an_ai_photo_and_survives_cooldown(self):
         with patch.object(sv, "_capture_street_views", return_value=[]), \
                 patch.object(sv.deepseek_client, "compare_images") as compare:
@@ -239,6 +281,19 @@ class MapsLimitsTests(unittest.TestCase):
                 sv._view_near(self.page, (35, -118))
         self.assertEqual(go.call_count, 1)
         self.page.wait_for_url.assert_not_called()
+
+    def test_canvas_timeouts_without_images_are_technical(self):
+        self.page.evaluate.return_value = "Google Street View"
+        self.page.wait_for_function.side_effect = sv.PlaywrightTimeout("canvas")
+        with (
+            patch.object(sv, "_open_address_view", return_value=(35, -118, 0, "main", (35.0002, -118))),
+            patch.object(sv, "_google_throttle", return_value=True),
+            patch.object(sv, "_goto_retry"),
+            patch.object(sv, "_side_view", return_value=None),
+        ):
+            result = sv._read_maps_serial(self.address, "r2149", [])
+        self.assertEqual(result["maps_access"]["kind"], "capture_timeout")
+        self.assertEqual(self.open.call_count, 2)
 
     def test_partial_views_register_restriction_once_and_stop_other_addresses(self):
         self.page.url = "https://www.google.com/maps/@35,-118,3a,90y,0h,96t/data=!1smain!2e0!6s"

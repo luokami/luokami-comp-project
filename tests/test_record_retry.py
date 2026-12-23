@@ -84,6 +84,61 @@ class RecordRetryTests(unittest.TestCase):
         self.assertIsNone(params["_retry_ticket"].resume)
         self.assertEqual(store.get_record(other["id"]), other)
 
+    def duplicate_pair(self, n=101, other_unit="100"):
+        old = self.create(n, conclusion="不通过")
+        pending = self.create(n + 1)
+        address = f"{n} Main St, Caldwell, ID 83605"
+        store.update_record(old["id"], address=address, quality={"unit": other_unit}, price_check={})
+        store.update_record(pending["id"], address=address, quality={"unit": "100"}, price_check={})
+        return store.get_record(old["id"]), store.get_record(pending["id"])
+
+    def test_merge_only_after_pass(self):
+        old, row = self.duplicate_pair()
+        decision = {}
+        self.assertTrue(store.claim_recovery(row, set(), BUDGET, explicit=True, decision=decision))
+        self.assertEqual(store.get_record(old["id"]), old)
+        store.update_record(row["id"], step3="pass：核验通过", step4="pass：查重通过",
+                            screenshots=[str(store.config.SHOTS_DIR / f"r{row['id']}_photo1.png")])
+        self.assertEqual(store.finalize_automatic_pass(row["id"], row["address"], retry=decision), old["id"])
+        passed = store.get_record(old["id"])
+        self.assertEqual(passed["conclusion"], "通过")
+        self.assertEqual(passed["price_history"][-1]["conclusion"], "不通过")
+        self.assertEqual(passed["listing_url"], row["listing_url"])
+        self.assertEqual(len(passed["screenshots"]), 1)
+        self.assertEqual(passed["step3"], "pass：核验通过")
+        self.assertEqual(store.get_record(row["id"])["conclusion"], "已收录")
+
+    def test_retry_stops_for_manual_and_passed(self):
+        old, row = self.duplicate_pair()
+        for fields in (dict(price_check={"manual": True}), dict(conclusion="通过"),
+                       dict(conclusion="核查中"), dict(conclusion="待人工")):
+            store.update_record(old["id"], **fields)
+            self.assertIn(f"#{old['id']}", store.retry_skip_reason(row))
+            self.assertFalse(store.claim_recovery(row, set(), BUDGET, explicit=True, decision={}))
+
+    def test_merge_rechecks_edit(self):
+        old, row = self.duplicate_pair()
+        decision = {}
+        self.assertTrue(store.claim_recovery(row, set(), BUDGET, explicit=True, decision=decision))
+        store.update_record(old["id"], notes="人工保留")
+        self.assertIsNone(store.finalize_automatic_pass(row["id"], row["address"], retry=decision))
+        self.assertEqual(store.get_record(old["id"])["notes"], "人工保留")
+
+    def test_distinct_suite_not_archived(self):
+        old, row = self.duplicate_pair(other_unit="200")
+        store.finalize_automatic_pass(old["id"], old["address"])
+        self.assertEqual(store.get_record(row["id"])["conclusion"], "待重试")
+        self.assertFalse(store.retry_skip_reason(row))
+        self.assertFalse(store.is_known_address(store.retry_address(row)))
+
+    def test_concurrent_pass_reorders_failed_list(self):
+        pairs = [self.duplicate_pair(n) for n in (101, 201)]
+        decisions = [{}, {}]
+        for (_, row), decision in zip(pairs, decisions):
+            self.assertTrue(store.claim_recovery(row, set(), BUDGET, explicit=True, decision=decision))
+        for (old, row), decision in zip(pairs, decisions):
+            self.assertEqual(store.finalize_automatic_pass(row["id"], row["address"], retry=decision), old["id"])
+
     def test_legacy_budget_is_required_and_never_guessed(self):
         row = self.create(budget=None)
         url, version = self.endpoint(row), self.version(row)
@@ -219,6 +274,51 @@ class RecordRetryTests(unittest.TestCase):
                 self.assertEqual(after["conclusion"], "通过")
                 self.assertEqual(after["step2"], row["step2"])
                 self.assertEqual(after["price_history"][-1]["conclusion"], "待重试")
+
+    def test_stop_after_last_check_still_finishes_only_completed_records(self):
+        for n, count, photos, expected in ((310, 0, 3, "通过"), (311, None, 3, "待重试"),
+                                            (312, 1, 2, "待重试"), (313, 6, 3, "不通过")):
+            row = self.verified(n)
+            runner = pipeline.TaskRunner("stop-finish", record_retry.prepare(row)["params"])
+            def finish(*args, **kwargs):
+                runner.stopped = True
+                if count is None:
+                    return dict(status="suspect", message="查重超时", screenshot="")
+                return dict(status="pass" if count <= 5 else "fail",
+                            message=f"Found {count} companies", screenshot="")
+            with patch.object(pipeline.opencorporates, "check_duplicates", side_effect=finish) as oc, \
+                    patch.object(pipeline, "_approval_photo_count", return_value=photos), \
+                    patch.object(pipeline.email_enrich, "after_pass") as email:
+                runner.run()
+            oc.assert_called_once()
+            email.assert_not_called()
+            pipeline.streetview.check_street_view.assert_not_called()
+            pipeline.smarty.verify_address.assert_not_called()
+            self.assertEqual(store.get_record(row["id"])["conclusion"], expected, str(runner.history)[-900:])
+            self.assertEqual(store.is_known_address(row["address"]), expected == "通过")
+            self.assertEqual(runner.approved, int(expected == "通过"))
+
+    def test_bound_results_reuse_only_matching_steps(self):
+        row = self.verified(321, step4="pass：Found 0 companies")
+        evidence = dict(address=row["address"], listing_url=row["listing_url"],
+                        street=dict(status="pass", message="同楼办公"),
+                        duplicates=dict(status="pass", message="Found 0 companies"))
+        row["quality"]["verification"] = evidence
+        for key, value in (("address", "different"), ("listing_url", "different"),
+                           ("duplicates", None), ("street", None)):
+            row["quality"]["verification"] = dict(evidence, **{key: value})
+            resume = record_retry.prepare(row)["ticket"].resume
+            self.assertEqual(bool(resume["reuse_r3"]), key == "duplicates")
+            self.assertEqual(bool(resume["reuse_r4"]), key == "street")
+        for malformed in ({}, None, "invalid"):
+            row["quality"]["verification"] = malformed
+            resume = record_retry.prepare(row)["ticket"].resume
+            self.assertIsNone(resume["reuse_r3"])
+            self.assertIsNone(resume["reuse_r4"])
+        row["quality"]["verification"] = evidence
+        for key in ("step3", "step4"):
+            resume = record_retry.prepare(dict(row, **{key:row[key] + "（已修改）"}))["ticket"].resume
+            self.assertIsNone(resume["reuse_r" + key[-1]])
 
     def test_invalid_or_conflicting_checkpoint_never_skips_verification(self):
         row = self.verified()

@@ -19,7 +19,8 @@ import time
 from urllib.parse import urlsplit, parse_qs, quote
 from copy import deepcopy
 
-from .. import browser, proxy_runtime
+from .. import loaded_photos, browser, card_capture, proxy_runtime
+from ..source_progress import detail_exception
 from ..addrutil import CITY_STATE_ZIP, matches_location
 from ..terms_quality import is_fee_label, offer_conditions, raw_quote, rent_part
 from .contact_quality import _phone_key, extract_profile_url
@@ -89,7 +90,10 @@ _CARDS_JS = r"""
             for (let i = 0; i < 6 && el; i++) el = el.parentElement;
             card = el || a;
         }
-        out.push({url: href, text: (card.innerText || "").slice(0, 500)});
+        // 旧版六层容器可能覆盖好几套房。仅在链接确实唯一时允许原文补录。
+        const mixed = [...card.querySelectorAll("a[href*='/lease/properties/']")]
+            .some(other => other.href.split("?")[0] !== href);
+        out.push({url: href, text: (card.innerText || "").slice(0, 500), mixed});
         if (out.length >= 80) break;
     }
     return out;
@@ -815,7 +819,7 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
             if cards:
                 break
             pg.wait_for_timeout(2000)
-        shot_path = browser.shot(pg, f"{tag}_crexi")
+        shot_path = card_capture.shot(browser.shot, pg, f"{tag}_crexi")
         body = pg.evaluate("() => document.body.innerText")
         low = (body or "").lower()
         if any(k in low for k in _BLOCK_KEYWORDS):
@@ -836,6 +840,7 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
                     "total_pages": max(page_no - 1, 0), "not_found": True}
         cards = pg.evaluate(_CARDS_JS) or []
         total_pages = _parse_total_pages(pg) if cards else 0
+        page_verified = parse_qs(urlsplit(pg.url).query).get("page", ["1"]) == [str(page_no)]
     except Exception as e:
         browser.note_navigation_error(e)
         return {"status": "fail", "retryable": "timeout" in type(e).__name__.lower(),
@@ -846,11 +851,15 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
             browser.safe_close(pg)
 
     candidates, seen = [], set()
+    skipped = []
     outside = 0
     for c in cards:
         parsed = _parse_card_text(c.get("text", ""))
         addr = parsed["address"]
         if not addr:
+            if page_verified and not c.get("mixed") and _listing_id(c.get("url")):
+                skipped.append(c["url"])
+                card_capture.missing(c["url"], c)
             continue
         if CITY_STATE_ZIP.search(addr) and not matches_location(addr, city, state):
             outside += 1
@@ -881,6 +890,7 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
         return {"status": "warn", "message": f"Crexi 第 {page_no} 页仅有异地挂牌，排除 {outside} 条",
                 "filtered": True, "candidates": [], "screenshot": shot_path or "", "total_pages": total_pages}
     return {"status": "pass" if candidates else "fail", "message": msg, "retryable": not candidates,
+            **card_capture.missing_fields(skipped, address_only=not candidates),
             "candidates": candidates, "screenshot": shot_path or "",
             "total_pages": total_pages if candidates else 0}
 
@@ -1310,6 +1320,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         return incomplete("返回挂牌与总数不符")
     outside = 0
     candidates, seen = [], set()
+    skipped = []
     for it in items:
         if not isinstance(it, dict) or not isinstance(it.get("address"), list):
             return incomplete("挂牌或地址结构异常")
@@ -1323,6 +1334,16 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         c = _candidate_from_item(it)
         addr = c["address"]
         if not addr:
+            link = c["listing_url"]
+            if _listing_id(link) and len(addrs) == 1 and isinstance(addrs[0], dict):
+                # 接口没有截图，仅保留本挂牌地址原字段，不能使用搜索条件填补缺项。
+                raw = addrs[0]
+                lines = [raw.get(field) for field in ("streetAddress", "address1", "address", "city",
+                                                       "stateCode", "zipCode", "zip")]
+                text = "\n".join(dict.fromkeys(v.strip() for v in lines if isinstance(v, str) and v.strip()))
+                if text:
+                    skipped.append(link)
+                    card_capture.missing(link, {"url": link, "text": text})
             continue
         if CITY_STATE_ZIP.search(addr) and not matches_location(addr, city, state):
             outside += 1
@@ -1336,12 +1357,14 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             break
 
     if not candidates and outside != len(items):
-        return incomplete("未解析到有效地址")
+        return {**incomplete("未解析到有效地址"),
+                **card_capture.missing_fields(skipped, address_only=True)}
 
     tested = sum(1 for c in candidates if any(s.get("monthly") for s in c["spaces"]))
     msg = (f"Crexi 接口第 {page_no}/{total_pages or '?'} 页采集到 {len(candidates)} 个候选"
            f"（该条件共 {total or '?'} 条房源；其中 {tested} 个自带月租，可直接判价）")
     return {"status": "pass", "filtered": not candidates, "message": msg, "candidates": candidates,
+            **card_capture.missing_fields(skipped),
             "screenshot": "", "total_pages": total_pages}
 
 
@@ -1405,11 +1428,13 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
     expected = _listing_id(listing_url)
     if not expected:
         # 无法核实挂牌 ID，不能把取详情失败当成房东未公开报价。
-        return {**info, "status": "fail"}
+        return {**info, "status": "fail", "detail_stage": "挂牌编号", "detail_error": "编号缺失"}
     empty = info.copy()
     pg = None
+    stage = "新建页面"
     try:
         pg = browser.new_page()
+        stage = "导航"
         # 不再固定空等：实测价格/套间表约 2.4s 就绪，改为"等元素出现即走"。
         # 慢代理/慢网络下页面渲染和 Cloudflare 过渡页都要更久：最多等 ~22s，
         # 期间若卡在 "just a moment" 过渡页，等待它自己放行后再继续等元素。
@@ -1420,6 +1445,7 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
                     "blocked": bool(error.get("blocked")), "gone": bool(error.get("not_found"))}
         # 只等「套间表」元素：价格元素先出现时套间/经纪人还没渲染完（实测会解析出空中介、
         # 价格里混进 "| 507 days on market"），所以以 space 为准，等到就走
+        stage = "套间等待"
         for attempt in range(22):
             try:
                 title = str(pg.title() or "").lower()
@@ -1441,13 +1467,14 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
                              title + "\n" + body[:600], re.I):
                     return {**info, "gone": True}
                 ready = pg.evaluate("() => document.querySelectorAll('[data-cy=space]').length")
-            except Exception:
+            except Exception as exc:
                 if attempt == 21:
-                    return {**info, "status": "fail"}
+                    return {**info, "status": "fail", **detail_exception(stage, exc)}
                 ready = 0
             if ready:
                 break
             pg.wait_for_timeout(1000)
+        stage = "挂牌解析"
         cand = _detail_candidate(pg, listing_url)
         # 慢连接下套间占位元素可能先于挂牌正文出现。复用当前页，不发起第二次导航。
         for _ in range(6):
@@ -1465,6 +1492,7 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
             title = str(pg.title() or "")
             error = check_access("Crexi", None, title, body if isinstance(body, str) else "")
             return {**empty, **(error or {"status": "fail", "retryable": True,
+                                         "detail_stage": stage, "detail_error": "正文未就绪",
                                          "message": "Crexi 详情正文未加载完成，待重试"})}
         if screenshot:
             info["screenshot"] = browser.shot(pg, "manual_crexi", pending_fonts=True)
@@ -1474,6 +1502,7 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
                   "use_type", "available_date", "contact_form", "contact_hidden", "contact_action", "term_conflicts"):
             info[k] = cand.get(k, "")
         info["spaces"] = cand.get("spaces") or []
+        stage = "联系方式"
         supplement_phone(pg, listing_url, info)
         if info["agent"] and not info.get("identity_conflict"):
             info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
@@ -1484,13 +1513,16 @@ def fetch_broker_info(listing_url: str, *, screenshot=False) -> dict:
             pg.wait_for_timeout(800)
         except Exception:
             pass
+        stage = "房源图片"
         info["photo_urls"] = _photo_urls(pg, expected_id=expected)
+        stage = "挂牌复核"
         # 懒加载和滚动可能使整页换成别的挂牌，此时不能沿用已解析的任何字段。
         if _listing_id(pg.url) != expected:
             return {**empty, "gone": True}
+        loaded_photos.expect(pg, info)
     except Exception as exc:
         browser.note_navigation_error(exc)
-        return {**empty, "status": "fail"}
+        return {**empty, "status": "fail", **detail_exception(stage, exc)}
     finally:
         if pg is not None:
             browser.safe_close(pg)

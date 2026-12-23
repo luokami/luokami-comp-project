@@ -1,10 +1,72 @@
 """列表按来源并行，浏览器、分页生成器的创建、读取和关闭均在同一线程。"""
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED, Future
 from contextlib import ExitStack, closing
-from threading import BoundedSemaphore, Event, Lock
+from threading import Event, Lock
 import time
 
 from .source_recovery import Cooling
+
+
+class CandidatePage(list):
+    """先用整页核对重复房源，派发线程将溢出的优选卡片交还原来源。"""
+    def __init__(self, cards):
+        super().__init__(cards)
+        self.remaining = []
+
+
+def admit_cards(group, cards, size):
+    # 来源生成器在 yield 处挂起，直到本轮派发完毕才会恢复。
+    counts = {}
+    for card in cards:
+        key = card["source"]
+        counts[key] = counts.get(key, 0) + 1
+        if counts[key] <= size:
+            yield card
+        else:
+            group[key].remaining.append(card)
+
+
+def page_batches(source, cards, outstanding, cancelled, *, size, failed=lambda _: False):
+    """同站上一批清空后才给出下一批，等待时将列表线程让给其他站点。"""
+    if cancelled() or failed(source):
+        return False
+    page = CandidatePage(cards)
+    yield page
+    rest = page.remaining
+    for start in range(0, len(rest), size):
+        while not cancelled() and outstanding(source):
+            yield Cooling(source, time.monotonic() + 0.5, "候选充足", 0)
+        if cancelled() or failed(source):
+            return False
+        yield CandidatePage(rest[start:start + size])
+    return True
+
+
+class _PagePriority:
+    """连续三页没有新候选时让出一轮。只在可读来源间调度，不改变站点冷却。"""
+    def __init__(self):
+        self.empty = {}
+        self.yielded = set()
+        self.last = {}
+        self.turn = 0
+
+    def observe(self, key, batch):
+        if batch is not None:
+            self.empty[key] = 0 if batch else self.empty.get(key, 0) + 1
+            self.yielded.discard(key)
+
+    def select(self, ready, slots):
+        # 同级按上次读取顺序轮转。只给本来能分到名额的低优先级来源记一次让行。
+        ordered = sorted(ready, key=lambda key: self.last.get(key, 0))
+        if any(self.empty.get(key, 0) < 3 for key in ordered):
+            defer = {key for key in ordered if self.empty.get(key, 0) >= 3 and key not in self.yielded}
+            self.yielded.update(defer.intersection(ordered[:slots]))
+            ordered = [key for key in ordered if key not in defer]
+        chosen = ordered[:slots]
+        for key in chosen:
+            self.turn += 1
+            self.last[key] = self.turn
+        return chosen
 
 
 def _eligible(live, cooling, cancelled, clock, pause, recovery):
@@ -12,7 +74,8 @@ def _eligible(live, cooling, cancelled, clock, pause, recovery):
     while not cancelled():
         now = clock()
         due = [s for s in live if (cooling.get(s, 0) <= now
-                                  or (recovery is not None and recovery.failure(s) is not None))]
+                                  or (recovery is not None and recovery.failure(s) is not None
+                                      and not getattr(recovery, "background", False)))]
         if due:
             return due
         pause(min(0.2, max(0, min(cooling[s] for s in live) - now)))
@@ -23,10 +86,12 @@ def serial_batches(sources, stream, sessions, cancelled, activity, failure,
                    *, clock=time.monotonic, pause=time.sleep, recovery=None):
     live = {s: stream(s, sessions) for s in sources}
     cooling = {}
+    priority = _PagePriority()
     try:
         while live and not cancelled():
             results = {}
             waiting = _eligible(list(live), cooling, cancelled, clock, pause, recovery)
+            waiting = priority.select(waiting, len(waiting))
             gate = Round(len(waiting))
             while waiting and not cancelled():
                 group = {}
@@ -43,13 +108,14 @@ def serial_batches(sources, stream, sessions, cancelled, activity, failure,
                         activity(key, False)
                     if isinstance(result, Cooling):
                         cooling[key] = result.resume_at
-                        if gate.holds(result, clock):
+                        if result.reason not in ("后台检测等待", "候选充足") and gate.holds(result, clock):
                             continue
                         results[key] = result
                         waiting.remove(key)
                         gate.finished(None)
                         continue
                     cooling.pop(key, None)
+                    priority.observe(key, result)
                     results[key] = group[key] = result
                     waiting.remove(key)
                     gate.finished(None)
@@ -87,10 +153,26 @@ class Round:
                 self.ready.set()
 
 
+class BatchReady:
+    """只给在途卡片短暂的交叉核对时间。慢页、满队列均不会阻止核验。"""
+    def __init__(self, pending, grace=0.8):
+        self._pending = tuple(pending)
+        self._until = time.monotonic() + grace
+
+    def is_set(self):
+        return time.monotonic() >= self._until or all(item.done() for item in self._pending)
+
+    def wait(self, timeout=None):
+        if not self.is_set():
+            left = max(0, self._until - time.monotonic())
+            wait(self._pending, timeout=left if timeout is None else min(left, timeout))
+        return self.is_set()
+
+
 def parallel_batches(sources, limit, stream, cancelled, activity, failure, close_browser, start_round,
-                     *, clock=time.monotonic, pause=time.sleep, recovery=None):
-    """每站最多一个在读批次。互补站点合并后再派发，其他站点按返回顺序派发。"""
-    slots = BoundedSemaphore(limit)
+                     *, clock=time.monotonic, pause=time.sleep, recovery=None, can_read=None):
+    """每站最多读取一页，先返回的先派发，各站独立补货。"""
+    priority = _PagePriority()
     shutdown = Event()
     partners = {"cityfeet": "loopnet", "commercialsearch": "commercialcafe"}
     partners.update({v: k for k, v in partners.items()})
@@ -100,14 +182,13 @@ def parallel_batches(sources, limit, stream, cancelled, activity, failure, close
     readers = {key: sessions[key].enter_context(closing(stream(key, sessions[key]))) for key in sources}
 
     def read(key):
-        with slots:
-            if shutdown.is_set() or cancelled():
-                return None
-            activity(key, True)
-            try:
-                return next(readers[key], None)
-            finally:
-                activity(key, False)
+        if shutdown.is_set() or cancelled():
+            return None
+        activity(key, True)
+        try:
+            return next(readers[key], None)
+        finally:
+            activity(key, False)
 
     def close(key):
         try:
@@ -117,59 +198,75 @@ def parallel_batches(sources, limit, stream, cancelled, activity, failure, close
 
     try:
         live = list(sources)
-        cooling = {}
+        cooling, pending, buffered = {}, {}, {}
+        # 独立完成信号不持有整页图片。短暂退避后仍可在同一核对窗口内补齐证据。
+        signals = {}
+        start_round()
         while live and not cancelled():
-            waiting = _eligible(live, cooling, cancelled, clock, pause, recovery)
-            if not waiting:
+            now = clock()
+            ready = []
+            for key in live:
+                if key in pending or key in buffered:
+                    continue
+                if cooling.get(key, 0) > now and not (recovery and recovery.failure(key)
+                        and not getattr(recovery, "background", False)):
+                    continue
+                if can_read is not None and not can_read(key):
+                    if key in signals:
+                        signals.pop(key).set_result(None)
+                    continue
+                ready.append(key)
+                # 已可读但尚未取得线程名额的页面也属于本轮交叉核对。
+                signals.setdefault(key, Future())
+            # 提交前分配名额，避免已经排队的低优先级读取挡住其他来源。
+            for key in priority.select(ready, limit - len(pending)):
+                pending[key] = pools[key].submit(read, key)
+            queued = set(ready).difference(pending)
+
+            # 等待互补来源短暂汇合，排队和读取共用一个窗口，冷却不延长等待。
+            if pending:
+                wait(tuple(pending.values()), timeout=0.05 if buffered else 0.15,
+                     return_when=FIRST_COMPLETED)
+            elif not buffered:
+                due = [at for at in cooling.values() if at > now]
+                pause(min(0.15, min(due) - now) if due else 0.1)
+                continue
+            if cancelled():
                 return
-            start_round()
-            gate = Round(len(waiting))
-            results = {}
-            round_sources = set(waiting)
-            emitted = set()
-
-            def finished(future, gate=gate):
-                # 冷却来源移到后续轮次，不能扣住本轮已经读取的其他来源。
-                if not future.cancelled() and future.exception() is None:
+            for key, future in list(pending.items()):
+                if not future.done():
+                    continue
+                del pending[key]
+                try:
                     result = future.result()
-                    if isinstance(result, Cooling) and gate.holds(result, clock):
-                        return
-                gate.finished(future)
-
-            while waiting and not cancelled():
-                eligible = _eligible(waiting, cooling, cancelled, clock, pause, recovery)
-                if not eligible:
-                    return
-                pending = {}
-                for key in eligible:
-                    future = pools[key].submit(read, key)
-                    future.add_done_callback(finished)
-                    pending[future] = key
-                for future in as_completed(pending):
-                    if cancelled():
-                        return
-                    key = pending[future]
-                    try:
-                        results[key] = future.result()
-                    except Exception as exc:
-                        failure(key, f"读取异常（{type(exc).__name__}），其他源继续")
-                        results[key] = None
-                    if isinstance(results[key], Cooling):
-                        cooling[key] = results[key].resume_at
-                        if not gate.holds(results[key], clock):
-                            waiting.remove(key)
-                    else:
-                        cooling.pop(key, None)
-                        waiting.remove(key)
-                    partner = partners.get(key)
-                    if partner in round_sources and partner not in results:
-                        continue
-                    group = {s: results[s] for s in live if s in results and s in (key, partner) and s not in emitted
-                             and not isinstance(results[s], Cooling)}
-                    if group:
-                        emitted.update(group)
-                        yield group, gate.ready
-            live = [s for s in live if s not in results or results[s] is not None]
+                except Exception as exc:
+                    failure(key, f"读取异常（{type(exc).__name__}），其他源继续")
+                    result = None
+                if not isinstance(result, Cooling) or result.resume_at - clock() > 0.8:
+                    signals.pop(key).set_result(None)
+                if isinstance(result, Cooling):
+                    cooling[key] = result.resume_at
+                    continue
+                cooling.pop(key, None)
+                priority.observe(key, result)
+                buffered[key] = (result, time.monotonic())
+            for key in list(buffered):
+                if key not in buffered:
+                    continue
+                batch, received = buffered[key]
+                partner = partners.get(key)
+                if batch and (partner in pending or partner in queued) and time.monotonic() - received < 0.35:
+                    continue
+                group = {k: buffered.pop(k)[0] for k in live if k in (key, partner) and k in buffered}
+                for k, value in group.items():
+                    if value is None:
+                        live.remove(k)
+                # 退避结束后留少量解析时间，但慢页最多占用 0.8 秒的核对窗口。
+                grace = 0.8
+                if signals and not pending and not queued:
+                    remaining = max(cooling[k] for k in signals) - clock()
+                    grace = min(0.8, max(0.4, remaining + 0.15))
+                yield group, BatchReady(signals.values(), grace=grace)
     finally:
         shutdown.set()
         cleanups = {k: pool.submit(close, k) for k, pool in pools.items()}

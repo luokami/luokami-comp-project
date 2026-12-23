@@ -7,14 +7,17 @@ import re
 from threading import Lock
 import time
 
+from .browser import NetworkRecoveryFailed
 from .shared_pacing import SharedPacing, VENDOR_OF
 from .source_recovery import Cooling, ReadDeferred, _retry_after
 
 # 限制开始频率。页面本身的加载耗时计入间隔，LoopNet 内部的慢速策略继续生效。
-_GAPS = {"loopnet": 12.0, "cityfeet": 6.0, "crexi": 5.0, "commercialcafe": 5.0,
-         "commercialsearch": 5.0, "officespace": 2.0, "cbre": 4.0}
+_GAPS = {"loopnet": 15.0, "cityfeet": 7.5, "crexi": 6.25, "commercialcafe": 6.25,
+         "commercialsearch": 6.25, "officespace": 2.5, "cbre": 5.0,
+         "cimls": 5.0, "nai": 5.0}
 # 同风控厂商最小起始间隔（CoStar=LoopNet+CityFeet，Yardi=CommercialCafe+CommercialSearch）。
-_VENDOR_GAPS = {"costar": 5.0, "yardi": 4.5}
+_VENDOR_GAPS = {"costar": 6.25, "yardi": 5.625}
+NETWORK_PAUSE_SECONDS = 60
 # 10 分钟滑动窗口软配额：(window_seconds, max_requests)。
 _WINDOW_LIMITS = {
     "costar": (600.0, 30),
@@ -22,12 +25,16 @@ _WINDOW_LIMITS = {
     "crexi": (600.0, 36),
     "cbre": (600.0, 36),
     "officespace": (600.0, 60),
+    "cimls": (600.0, 36),
+    "nai": (600.0, 36),
 }
 
 
-def detail_key(url):
+def detail_key(url, revision=None):
     # 保留主机、路径大小写和查询参数；不能用楼栋归一地址合并不同挂牌。
-    return ("detail", url.strip()) if url and url.strip() else None
+    if not url or not url.strip():
+        return None
+    return ("detail", url.strip(), revision) if revision else ("detail", url.strip())
 
 
 class SourceReads:
@@ -90,6 +97,17 @@ class SourceReads:
             hits.append(now)
             return 0.0
 
+    def observe_cards(self, source, cards):
+        """挂牌变化立即清理内存旧版，避免价格改回原值时复用旧详情。"""
+        revisions = {c["listing_url"].strip(): c["_revision"] for c in cards
+                     if c.get("_revision") and c.get("listing_url")}
+        with self._lock:
+            for key in list(self._cache):
+                name, item = key
+                if (name == source and item[0] == "detail" and item[1] in revisions
+                        and item != detail_key(item[1], revisions[item[1]])):
+                    del self._cache[key]
+
     def _get(self, key):
         with self._lock:
             entry = self._cache.get(key)
@@ -120,6 +138,9 @@ class SourceReads:
         if page:
             if result.get("status") != "pass" or not result.get("candidates"):
                 return
+            if result.get("skipped_count") or any(c.get("_loopnet_card") or c.get("_screen_card") or c.get("_listing_card_photo") for c in result["candidates"]
+                                                   if isinstance(c, dict)):
+                return  # 缺地址页需要重新读取；列表图只在派发队列中短暂保存。
         elif key[1][0] == "profile":
             if not result.get("agent") or not (result.get("phone") or result.get("email")):
                 return
@@ -130,7 +151,7 @@ class SourceReads:
                 return  # 不把一次图库缺失带入后续补抓。
             if self._persistent_cache is not None:
                 try:
-                    self._persistent_cache.save(key[0], key[1][1], result)
+                    self._persistent_cache.save(key[0], key[1][1], result, *key[1][2:])
                 except Exception:
                     pass  # 外部缓存故障不能丢掉已经取得的原始详情。
         try:
@@ -156,7 +177,9 @@ class SourceReads:
         except Exception as exc:
             if not isinstance(exc, ReadDeferred) or exc.started:
                 error = {"status": "fail", "error_type": type(exc).__name__}
-                if code := re.search(r"net::(ERR_[A-Z_]+)\b", str(exc)):
+                if isinstance(exc, NetworkRecoveryFailed):
+                    error.update(error_type="NetworkError", network_code=exc.network_code)
+                elif code := re.search(r"net::(ERR_[A-Z_]+)\b", str(exc)):
                     error["network_code"] = code[1]
                 self._observe(source, cache_key, error, round((self._clock() - started) * 1000), False)
             raise
@@ -182,7 +205,7 @@ class SourceReads:
                 if hit is None and check_disk:
                     check_disk = False
                     try:
-                        hit = self._persistent_cache.get(source, cache_key[1])
+                        hit = self._persistent_cache.get(source, *cache_key[1:])
                     except Exception:
                         pass  # 仅把持久层故障当未命中，保留实际读取的异常。
                 if hit is not None:
@@ -270,6 +293,11 @@ class SourceReads:
                                 finally:
                                     with self._lock:
                                         self._active.discard(bucket)
+                            except NetworkRecoveryFailed:
+                                # 只暂停产生连接错误的站点，不消耗 HTTP 拒绝重试次数。
+                                if not cancelled():
+                                    slot.cooldown(NETWORK_PAUSE_SECONDS)
+                                raise
                             except StopIteration as done:
                                 result = done.value
                                 if result and (result.get("http_status") in (403, 429) or result.get("blocked")):

@@ -3,6 +3,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -150,11 +151,33 @@ def _failure(kind, photos, message):
                 message=f"Google Maps 访问失败，{message}，未进行识图")
 
 
+def _log_phases(tag, packet, started, kind):
+    end = round(time.monotonic() - started, 3)
+    phases = [["startup", 0], *packet.get("phases", []), ["end", end]]
+    result = packet.get("result")
+    outcome = kind or ((result.get("maps_access") or {}).get("kind") or result.get("status")
+                       if isinstance(result, dict) else "ok" if result else "empty")
+    error = next((code for code in proxy_runtime._NETWORK_ERRORS
+                  if isinstance(result, dict) and code in result.get("message", "")), None)
+    restriction = (packet.get("cooldown") or {}).get("kind")
+    event = dict(ts=time.time(), record=tag if re.fullmatch(r"r[0-9]+", str(tag)) else "",
+                 restriction=restriction if restriction in ("challenge", "limited_view") else None,
+                 total_s=end, outcome=outcome, error=error, shots=len(packet.get("shots", [])),
+                 stages=[dict(name=name, start_s=t, duration_s=round(stop-t, 3))
+                         for (name, t), (_, stop) in zip(phases, phases[1:])])
+    try:
+        with (config.DATA_DIR / "maps_timings.jsonl").open("a", encoding="utf8") as log:
+            log.write(json.dumps(event) + "\n")
+    except OSError:
+        pass
+
+
 def capture(address, tag, photos, *, max_views=3, timeout=90, cancelled=lambda: False, progress=None):
     """返回 (串行采图结果, 受限事件)。超时保留已验收的图，取消不交给 AI。"""
     errors = {"stopped": "街景采图已取消", "capture_timeout": f"街景采图超过 {timeout:g} 秒",
               "capture_error": "街景采图进程未正常完成"}
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     if cancelled() or timeout <= 0:
         kind = "capture_timeout" if timeout <= 0 else "stopped"
         return _failure(kind, photos, errors[kind]), None
@@ -169,7 +192,7 @@ def capture(address, tag, photos, *, max_views=3, timeout=90, cancelled=lambda: 
         with tempfile.TemporaryDirectory(prefix="maps-capture-", dir=config.DATA_DIR,
                                          ignore_cleanup_errors=True) as directory:
             output = Path(directory) / "result.json"
-            request = dict(address=address, tag=tag, photos=photos, route=route, max_views=max_views,
+            request = dict(started=started, deadline=deadline, address=address, tag=tag, photos=photos, route=route, max_views=max_views,
                            shots_dir=str(Path(config.SHOTS_DIR).resolve()),
                            profile_dir=str(Path(config.CHROME_PROFILE_DIR).resolve()))
             kind = _run(output, request, deadline, cancelled, progress)
@@ -181,6 +204,7 @@ def capture(address, tag, photos, *, max_views=3, timeout=90, cancelled=lambda: 
         kind = kind or "capture_error"
     if kind != "stopped" and cancelled():
         kind = "stopped"
+    _log_phases(tag, packet, started, kind)
     cooldown = packet.get("cooldown")
     result = packet.get("result")
     if kind == "capture_timeout" and packet.get("shots"):

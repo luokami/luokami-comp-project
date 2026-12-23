@@ -176,10 +176,10 @@ class Evidence:
             info = dict(info, agent=c["agent"])
         self.merge(info, "挂牌详情", external=False)
 
-    def supplement_public(self, detail, cache, stopped):
-        from . import email_enrich
+    def prepare_contact(self, detail):
+        """只在本地核对经纪人身份，保留断点重试时补联需要的证据。"""
         c = self.card
-        if (stopped() or self.broker_context.get("identity_conflict") or not c.get("agent")
+        if (self.broker_context.get("identity_conflict") or not c.get("agent")
                 or (c.get("phone") and c.get("email"))):
             return
         query = dict(c)
@@ -202,6 +202,24 @@ class Evidence:
                     query[k] = detail[k]
         self.broker_context = {k: query[k] for k in ("agent", "brokerage", "broker_url", "company", "broker_license")
                                if query.get(k)}
+        if query.get("profile_url"):
+            from .steps.contact_quality import _profile_url, _site
+            try:
+                profile = _profile_url(query["profile_url"], _site(c.get("listing_url") or ""))
+            except (AttributeError, TypeError, ValueError):
+                profile = ""
+            if profile:
+                self.broker_context["profile_url"] = profile
+        return query
+
+    def supplement_public(self, detail, cache, stopped):
+        from . import email_enrich
+        if stopped():
+            return
+        query = self.prepare_contact(detail)
+        if not query:
+            return
+        c = self.card
         if not (query.get("source") == "cbre" or any(query.get(k) for k in
                 ("brokerage", "broker_url", "profile_url", "company")) or re.search(r"[（(]", c["agent"])):
             return
@@ -221,6 +239,8 @@ class Evidence:
                 query.update(phone=c.get("phone", ""), email=c.get("email", ""))
             elif member["status"] == "unavailable":
                 self.attempts.append("协会名录暂不可用")
+            if stopped():
+                return
             found = broker_directory.lookup_broker(query, cache=cache)
             if broker_directory.phone_conflict(query, found):
                 self.broker_context["identity_conflict"] = True

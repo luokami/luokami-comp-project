@@ -20,7 +20,7 @@ class ListingPhotoCaptureTests(unittest.TestCase):
         self.page.locator.side_effect = lambda name: self.body if name == "body" else self.images
         self.images.all.return_value = []
         self.response = SimpleNamespace(status=200, url=URL, headers={})
-        self.slot = SimpleNamespace(acquired=True)
+        self.slot = SimpleNamespace(acquired=True, cooling=True, cooldown=Mock())
         pacing = Mock()
         pacing.try_acquire.side_effect = lambda *a, **kw: nullcontext(self.slot)
         self.enterContext(patch.object(capture, "SharedPacing", return_value=pacing))
@@ -51,7 +51,8 @@ class ListingPhotoCaptureTests(unittest.TestCase):
 
     def test_http_denial_and_visible_challenge_never_capture(self):
         self.response.status = 403
-        self.assertEqual(capture.capture_listing_photos(URL, ASSETS, "r7"), [])
+        self.assertEqual(capture.capture_listing_photos(URL, ASSETS, "r7", paced=True), [])
+        self.slot.cooldown.assert_called_once_with(180)
         self.response.status = 200
         self.body.inner_text.return_value = "Verify you are human"
         self.assertEqual(capture.capture_listing_photos(URL, ASSETS, "r7"), [])

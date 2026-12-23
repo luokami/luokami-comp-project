@@ -17,10 +17,11 @@
   GET  /api/export?conclusion=导出核查结果 Excel（默认"通过"，12 列内嵌截图）
 """
 import asyncio
+import re
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -29,8 +30,8 @@ from fastapi import FastAPI, Header, HTTPException, UploadFile, File
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from server import store
-from server import email_pool
+from server import store, task_start_guard
+from server import email_pool, blind_review, manual_street
 from server import excel_export
 from server.image_cache import screenshot_response
 from server import address_evidence, batch_retry, proxy_runtime, record_retry
@@ -53,7 +54,8 @@ async def lifespan(app):
 
 app = FastAPI(title="地址核查自动化", lifespan=lifespan)
 app.include_router(email_pool.router)
-_task_start_lock = threading.Lock()
+app.include_router(blind_review.router)
+_task_start_lock = task_start_guard.start_lock
 
 
 # ---------- 页面 ----------
@@ -64,6 +66,12 @@ def index():
 
 
 # ---------- 核查记录 ----------
+
+@app.get("/api/sources")
+def api_sources():
+    """页面只显示当前运行进程已加载的来源，更新代码不影响正在进行的任务。"""
+    return {"sources": [{"key": key, "label": label, "domain": domain}
+                        for key, (_, label, domain) in FEEDS.items()]}
 
 _EDITABLE_FIELDS = ("address", "price", "area", "agent", "phone", "email", "listing_url", "notes")
 _CONCLUSIONS = ("通过", "不通过", "待重试", "核查中")
@@ -77,10 +85,75 @@ def _record_presentation(row):
 
 @app.get("/api/records")
 def api_records(conclusion: str = "", keyword: str = "", source: str = "",
-                date: str = "", direct_only: bool = False):
+                date: str = "", direct_only: bool = False, visible: int = 0, offset: int = 0):
     rows = store.list_records(conclusion=conclusion.strip(), keyword=keyword.strip(),
-                              source=source.strip().lower(), date=date.strip(), direct_only=direct_only, include_trace=True)
-    return [_record_presentation(row) for row in rows]
+                              source=source.strip().lower(), date=date.strip(), direct_only=direct_only,
+                              include_trace=True, visible=visible, offset=offset)
+    for row in rows:
+        if "screenshots" in row:
+            _record_presentation(row)
+        elif row["conclusion"] == "通过":
+            row["direct_links"] = direct_links(row["agent"], row["phone"], row["email"])
+    return rows
+
+
+_STREET_SUSPECT = re.compile(r"AI\s*判定\s*[=＝:：]\s*suspect(?![a-z0-9_])", re.I)
+_WEAK_STREET = re.compile(r"街景证据不足|无法确认同楼|不能确认同楼|街景未核实门牌|无可核实的挂牌原图|低置信|置信度(?:过低|较低|不足|低于)")
+
+
+def _street_review_reason(row):
+    if manual_street.photo_shortage(row):
+        return "shortage"
+    step = (row["step3"] or "").strip()
+    note = (row["notes"] or "").strip()
+    if row["conclusion"] != "不通过" or re.search(r"调用失败|连接失败|访问失败|技术问题|超时|未配置|未取得可用室外街景", step + note):
+        return ""
+    if re.search(r"门牌与目标地址不一致|查重公司数超标|明确为非独立办公|首层有营业铺面|街景与房源外观有冲突", step + note):
+        return ""
+    if note in (manual_street.USE_INCOMPLETE, manual_street.USE_UNVERIFIED):
+        if not manual_street.use_pending(row):
+            return ""
+        return "use_pending" if note == manual_street.USE_INCOMPLETE else "use"
+    if "仍缺独立办公室用途" in note:
+        return ""
+    # 历史记录可能只保存了文字结论。不能用经营核查分数代替同楼置信度。
+    if note and not (re.search(r"街景|同楼|楼体|挂牌原图", note) or
+                     (step and re.match(r"^(?:AI 判定|低置信|置信度)", note))):
+        return ""
+    if note and not (_WEAK_STREET.search(note) or _STREET_SUSPECT.search(note)):
+        return ""
+    if _STREET_SUSPECT.search(step) or _STREET_SUSPECT.search(note):
+        return "ai"
+    if re.search(r"低置信|置信度(?:过低|较低|不足|低于)", step + note):
+        return "ai"
+    return "missing" if _WEAK_STREET.search(step + note) else ""
+
+
+@app.get("/api/records/street-suspects")
+@app.get("/api/records/street-suspects/rejected")
+def api_street_suspects():
+    """列出未人工判定的街景存疑记录及同楼已匹配但缺图的待重试记录。"""
+    with closing(store._con()) as con:
+        rows = con.execute("""SELECT id,created_at,source,address,conclusion,step3,notes,step4,
+                              CASE WHEN notes IN (?, ?) THEN quality END AS quality
+                              FROM records WHERE (conclusion='不通过' OR
+                              (conclusion='待重试' AND notes LIKE '合格图片不足%')) AND COALESCE(reviewed,0)=0
+                              AND (step3!='' OR notes!='')
+                              ORDER BY created_at DESC, id DESC""",
+                           (manual_street.USE_INCOMPLETE, manual_street.USE_UNVERIFIED))
+        result = []
+        for raw in rows:
+            row = dict(raw)
+            if reason := _street_review_reason(row):
+                if reason in ("ai", "missing"):
+                    row["quality"] = con.execute("SELECT quality FROM records WHERE id=?", (row["id"],)).fetchone()[0]
+                    if manual_street.use_pending(row):
+                        row["street_reason"] = reason
+                        reason = "use"
+                row.pop("quality")
+                row.pop("step4")
+                result.append(dict(row, review_reason=reason))
+        return result
 
 
 @app.get("/api/records/dates")
@@ -416,7 +489,49 @@ def api_record_get(record_id: int):
     row = store.get_record(record_id, include_trace=True)
     if row is None:
         raise HTTPException(404, "记录不存在")
+    if not row.get("reviewed") and _street_review_reason(row):
+        row["street_review_revision"] = manual_street.revision(row)
+        row["street_can_reject"] = True
+        row["street_review_blocker"] = manual_street.blocker(row)
+        from server.shot_paths import other_listing_photos
+        with closing(store._con()) as con:
+            row["other_listing_photos"] = other_listing_photos(con, row, store.config.SHOTS_DIR)
     return _record_presentation(row)
+
+
+@app.post("/api/records/{record_id}/approve-street")
+def api_approve_street(record_id: int, body: dict):
+    return _decide_street(record_id, body, approve=True)
+
+
+@app.post("/api/records/{record_id}/reject-street")
+def api_reject_street(record_id: int, body: dict):
+    return _decide_street(record_id, body, approve=False)
+
+
+def _decide_street(record_id, body, *, approve):
+    with _task_start_lock:
+        if task_start_guard.legacy_running():
+            raise HTTPException(409, "历史专项复核正在运行，请稍后再确认")
+        current = store.get_record(record_id)
+        if (not current or current.get("reviewed") or not _street_review_reason(current)
+                or body.get("revision") != manual_street.revision(current)):
+            raise HTTPException(409, "记录已变化或不属于街景存疑列表，请刷新")
+        if body.get("confirmed") is not True:
+            raise HTTPException(400, "请确认所选街景属于目标楼，且未发现首层营业铺面" if approve else "请确认人工不通过")
+        try:
+            if not approve:
+                store.reject_street_review(current)
+                return {"ok": True, "id": record_id, "conclusion": "不通过"}
+            quality, message = manual_street.prepare(
+                current, body.get("views"), independent_office=body.get("independent_office"),
+                no_storefront=body.get("no_storefront"))
+            store.approve_street_review(current, quality, message)
+        except store.ManualReviewPreserved as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, str(exc) if isinstance(exc, ValueError) else "图片读取失败") from exc
+    return {"ok": True, "id": record_id, "conclusion": "通过"}
 
 
 @app.get("/api/records/{record_id}/retry")
@@ -456,6 +571,43 @@ def api_retries(body: dict):
         start_task(tid, params)
         return dict(ok=True, task_id=tid, accepted=accepted, skipped=skipped,
                     workers=params["workers"], target=params["target"])
+
+
+@app.post("/api/legacy-reviews/plan")
+def api_legacy_reviews_plan(body: dict):
+    """显式历史完整复核预览；不领取、不请求外部证据、不写入记录。"""
+    from server import legacy_review
+    try:
+        return legacy_review.plan(body.get("ids"), [body.get("price_min"), body.get("price_max")])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _check_legacy_available():
+    _check_retry_available()
+    if (excel_export.backfill_status().get("running")
+            or _addr_correct_snapshot().get("running") or blind_review._busy.locked()):
+        raise HTTPException(409, "补图、地址纠正或图片复核仍在运行，请全部空闲后再开始历史复核")
+
+
+@app.post("/api/legacy-reviews")
+def api_legacy_reviews(body: dict):
+    """仅服务器验证后的历史快照进入完整流程，复用主任务互斥锁。"""
+    from server import legacy_review
+    with _task_start_lock:
+        _check_legacy_available()
+        try:
+            params, accepted, skipped = legacy_review.prepare(
+                body.get("items"), [body.get("price_min"), body.get("price_max")])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not accepted:
+            return JSONResponse(status_code=409, content=dict(
+                ok=False, detail="没有可完整复核的历史记录", accepted=[], skipped=skipped))
+        tid = uuid.uuid4().hex[:8]
+        start_task(tid, params)
+        return dict(ok=True, task_id=tid, accepted=accepted, skipped=skipped,
+                    workers=params["workers"], target=params["target"], mode="legacy_full_review")
 
 
 @app.post("/api/records/{record_id}/retry")
@@ -648,7 +800,15 @@ def _task_snapshot(tid, runner):
     p = (getattr(runner, "params", None) or {}) if runner else {}
     dispatch_status = getattr(runner, "dispatch_status", None)
     progress = getattr(runner, "source_progress", None)
+    dispatch = dispatch_status() if callable(dispatch_status) else None
+    workers = {str(k): dict(v) for k, v in dict(getattr(runner, "worker_stats", {}) or {}).items()}
+    if dispatch and dispatch.get("wait_summary") and not runner.done and not runner.stopped:
+        for wid in range(1, int(p.get("workers") or 0) + 1):
+            workers.setdefault(str(wid), {})["waiting_reason"] = (
+                "" if wid in dispatch["busy"] else dispatch["wait_summary"])
     return {"task_id": tid, "stopped": bool(getattr(runner, "stopped", False)),
+            "schedule_id": p.get("schedule_id", ""), "stop_at": p.get("stop_at"),
+            "deadline_stopped": bool(getattr(runner, "deadline_stopped", False)),
             "current_step": getattr(runner, "current_step", "") or "",
             # ---- 进度面板用：时间 + 计数 + 每个工人的实时状态 ----
             "started_at": getattr(runner, "started_at", 0.0) or 0.0,
@@ -666,11 +826,11 @@ def _task_snapshot(tid, runner):
             "city_name": getattr(runner, "city_name", "") or "",
             "pause_reason": getattr(runner, "pause_reason", "") or "",
             "remaining_cities": list(getattr(runner, "remaining_cities", ()) or ()),
-            "dispatch": dispatch_status() if callable(dispatch_status) else None,
+            "dispatch": dispatch,
             "source_status": progress.snapshot() if progress else None,
             "collection_health": runner.collection_health() if runner and callable(
                 getattr(runner, "collection_health", None)) else None,
-            "workers": {str(k): dict(v) for k, v in dict(getattr(runner, "worker_stats", {}) or {}).items()}}
+            "workers": workers}
 
 
 @app.post("/api/records/{record_id}/recheck34")
@@ -771,16 +931,20 @@ def _addr_correct_worker() -> None:
 @app.post("/api/history/correct-addresses")
 def api_history_correct_addresses():
     """启动一键纠正核查成功（通过）记录地址（后台任务，立即返回进度句柄）。"""
-    with _addr_correct_lock:
-        if _addr_correct_job["running"]:
-            raise HTTPException(409, "地址纠正任务正在运行")
-        _addr_correct_job.update({
-            "running": True, "finished": False, "stop": False,
-            "total": 0, "done": 0, "corrected": 0, "cached": 0, "failed": 0,
-            "error": "", "samples": [],
-        })
-        threading.Thread(target=_addr_correct_worker, daemon=True,
-                         name="address-correct").start()
+    with _task_start_lock:
+        if task_start_guard.legacy_running():
+            raise HTTPException(409, "历史专项复核正在运行，请结束后再纠正地址")
+        with _addr_correct_lock:
+            if _addr_correct_job["running"]:
+                raise HTTPException(409, "地址纠正任务正在运行")
+            _addr_correct_job.update({
+                "running": True, "finished": False, "stop": False,
+                "total": 0, "done": 0, "corrected": 0, "cached": 0, "failed": 0,
+                "error": "", "samples": [],
+            })
+    # Publish the busy flag atomically with admission; launch outside both locks.
+    threading.Thread(target=_addr_correct_worker, daemon=True,
+                     name="address-correct").start()
     return _addr_correct_snapshot()
 
 
@@ -950,6 +1114,22 @@ def api_known_export():
 
 # ---------- 任务 ----------
 
+def _scheduled_stop(task_id, deadline):
+    # 独立于外部调度器，按墙上时间检查，电脑从睡眠恢复也不会继续跑完整时段。
+    while True:
+        with _task_start_lock:
+            runner = RUNNERS.get(task_id)
+            if runner is None or runner.done or runner.stopped:
+                return
+            left = deadline - time.time()
+            if left <= 0:
+                runner.deadline_stopped = True
+                runner.emit("本段采集已到计划停止时间，正在安全收尾")
+                runner.stop()
+                return
+        time.sleep(min(10, left))
+
+
 @app.post("/api/tasks")
 def api_task_start(body: dict):
     # 数据源支持多选："loopnet" 或 "loopnet,crexi,..."（流水线按页轮询汇流）
@@ -987,6 +1167,20 @@ def api_task_start(body: dict):
         "cities": cities_in,
         "max_hours": min(max(float(body.get("max_hours") or 24), 0.5), 240),
     }
+    if "stop_at" in body:
+        deadline = body["stop_at"]
+        schedule_id = body.get("schedule_id")
+        if (type(deadline) not in (int, float) or not time.time() < deadline <= time.time() + 86400
+                or not isinstance(schedule_id, str) or len(schedule_id) != 32
+                or any(c not in "0123456789abcdef" for c in schedule_id)):
+            raise HTTPException(400, "请检查计划编号和停止时间")
+        params.update(stop_at=deadline, schedule_id=schedule_id)
+        group = body.get("recovery_group")
+        if isinstance(group, str) and len(group) == 32 and all(c in "0123456789abcdef" for c in group):
+            params["recovery_group"] = group
+            holds = body.get("verification_holds")
+            if isinstance(holds, list):
+                params["verification_holds"] = [k for k in sel if k in holds]
     if scope == "state":
         if not params["state"]:
             raise HTTPException(400, "多城市轮次请选择州")
@@ -1001,6 +1195,9 @@ def api_task_start(body: dict):
         if task_running():
             raise HTTPException(409, "已有任务正在运行，请等待完成或停止后再启动")
         start_task(task_id, params)
+        if "stop_at" in params:
+            threading.Thread(target=_scheduled_stop, args=(task_id, params["stop_at"]),
+                             name=f"stop-{task_id}", daemon=True).start()
     return {"task_id": task_id}
 
 

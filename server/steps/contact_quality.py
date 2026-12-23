@@ -8,9 +8,10 @@ from urllib.parse import unquote, urlsplit
 import httpx
 
 from .. import proxy_runtime
+from ..feed_sites import source_of_url
 
 
-_SITES = {"crexi", "commercialcafe", "commercialsearch", "loopnet", "cityfeet", "officespace", "cbre"}
+_SITES = {"crexi", "commercialcafe", "commercialsearch", "loopnet", "cityfeet", "officespace", "cbre", "cimls"}
 _PLATFORM_PHONES = {"8882730423"}  # Crexi 公共转接号，见 crexi._PLATFORM_PHONE_DIGITS。
 _PROFILE = re.compile(r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:people|professionals?|profiles?|"
                       r"agents?|brokers?|broker-profiles?|broker-directory|team)/[a-z0-9_-]+"
@@ -144,11 +145,7 @@ def matching_channel(a, b):
 
 
 def _site(url):
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or not re.fullmatch(r"(?:www\.)?[a-z]+\.com", parsed.netloc.lower()):
-        return ""
-    site = parsed.hostname.split(".")[-2]
-    return site if site in _SITES else ""
+    return source_of_url(url) if urlsplit(url).scheme == "https" else ""
 
 
 def _profile_url(url, site):

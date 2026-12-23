@@ -7,12 +7,11 @@ import re
 from urllib.parse import urlsplit
 
 from . import addrutil
+from .feed_sites import DOMAINS
 
 
-DOMAINS = {"loopnet": "loopnet.com", "cityfeet": "cityfeet.com", "crexi": "crexi.com",
-           "commercialcafe": "commercialcafe.com", "commercialsearch": "commercialsearch.com",
-           "officespace": "officespace.com", "cbre": "cbre.com"}
 MISSING_IDENTITY = "缺少可核对的原挂牌链接或城市州，不能自动重试"
+LEGACY_FULL_REVIEW = "legacy_full_review"
 _STATE_CODES = frozenset(("AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT "
                           "NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC").split())
 
@@ -86,9 +85,9 @@ def revision(row):
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _smarty_hold_reason(row):
+def _smarty_hold_reason(row, *, respect_completed=True):
     """发送状态和冷却期优先于缺资料归档，不能通过编辑绕过。"""
-    if _passed(row.get("step2")):
+    if respect_completed and _passed(row.get("step2")):
         return ""
     quality = _object(row.get("quality"))
     checks = quality.get("smarty_checks") or []
@@ -220,9 +219,15 @@ def prepare(row, budget=None):
                     and row.get("step3") == f"{saved_street['status']}：{saved_street.get('message', '')}")
             if verified_street:
                 resume["reuse_r3"] = dict(saved_street)
+            elif same_evidence:
+                from .street_retry import for_record
+                retry_views = for_record(row, verification)
+                if retry_views:
+                    resume["retry_views"] = retry_views
             if quality.get("photo_incomplete"):
                 resume["refresh_photos"] = True
-                # 同一挂牌已有完整街景证据时只补原图；未核实的街景仍要重查。
+            if "verification" in quality or quality.get("photo_incomplete"):
+                # 有结构化证据时只复用同地址、同链接且与当前步骤一致的结果。
                 if not verified_street:
                     resume["reuse_r3"] = None
                 duplicates = _object(verification.get("duplicates"))

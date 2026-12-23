@@ -22,7 +22,7 @@ function Select-ProjectProcesses([object[]]$Processes, [string]$Root) {
     $node = '^\s*"?' + $driverPath + 'node\.exe"?\s+"?' + $driverPath + 'package\\cli\.js"?\s+run-driver\s*$'
     $profileArg = '(?:^|\s)"?--user-data-dir="?' + $path + '\\data\\' +
         '(?:chrome_profile(?:_feeds)?|edge_profile_(?:listings|associations|address_evidence))' +
-        '(?:_w\d+|_p|_[dp]_(?:crexi|loopnet|cityfeet|commercialcafe|commercialsearch|officespace|cbre)|_photo_w\d+|address_evidence)?(?:_aux)?"?(?=\s|$)'
+        '(?:_w\d+|_p|_[dp]_(?:crexi|loopnet|cityfeet|commercialcafe|commercialsearch|officespace|cbre|cimls|nai)|_photo_w\d+|address_evidence)?(?:_aux)?"?(?=\s|$)'
     $background = '(?:^|\s)"?--window-position=-32000,-32000"?(?=\s|$)'
     $pipe = '(?:^|\s)"?--remote-debugging-pipe"?(?=\s|$)'
     $byId = @{}

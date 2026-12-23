@@ -15,9 +15,9 @@
   * 经纪人：仅使用当前房源公开的联系人信息，只有询价表单时不填电话或邮箱。
 """
 import re
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
-from .. import browser
+from .. import loaded_photos, browser, card_capture
 from ..addrutil import same_building
 from ..terms_quality import is_fee_label, raw_quote, rent_part
 from .contact_quality import _phone_key, extract_profile_url
@@ -155,6 +155,7 @@ def _list_url(city: str, state: str, page: int, base: str = "",
     return url + q
 
 
+# CommercialSearch 的连续翻页逻辑仍使用其原有信号。
 _PAGES_JS = r"""
 () => {
     const nums = [...document.querySelectorAll("a[href]")]
@@ -185,6 +186,87 @@ _PAGES_JS = r"""
     return {maxPage: nums.length ? Math.max(...nums) : 0, totalListings: total, current: current};
 }
 """
+
+
+_CAFE_PAGES_JS = r"""
+() => {
+    const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden";
+    const pagers = [...document.querySelectorAll(
+        '.pagination, [class*="pagination" i], nav[aria-label*="page" i], nav[aria-label*="pagination" i]'
+    )].filter(visible);
+    const links = [];
+    const markers = new Set();
+    for (const pager of pagers) {
+        for (const el of pager.querySelectorAll('[aria-current="page"], .active')) {
+            const text = (el.innerText || "").trim();
+            if (visible(el) && /^\d+$/.test(text)) markers.add(+text);
+        }
+        for (const a of pager.querySelectorAll("a[href]")) {
+            if (!visible(a) || a.closest('[aria-disabled="true"], .disabled')) continue;
+            const last = a.relList.contains("last") || [a.innerText, a.title, a.ariaLabel]
+                .some(label => /^(?:go to (?:the )?)?last(?: page)?$/i.test((label || "").trim()));
+            links.push({url: a.href, last});
+        }
+    }
+    return {current: markers.size === 1 ? [...markers][0] : 0, links};
+}
+"""
+
+
+def _page_link(url, base):
+    """只信任同一列表路径和筛选条件的 Page 链接。小写 page 不会翻页。"""
+    try:
+        dest, origin = urlsplit(url), urlsplit(base)
+        if (dest.scheme, dest.netloc, dest.path.rstrip("/")) != (
+                origin.scheme, origin.netloc, origin.path.rstrip("/")):
+            return 0
+        params = parse_qsl(dest.query, keep_blank_values=True)
+        original = parse_qsl(origin.query, keep_blank_values=True)
+    except ValueError:
+        return 0
+    page = [v for k, v in params if k == "Page"]
+    if len(page) != 1 or not re.fullmatch(r"[1-9]\d{0,4}", page[0]):
+        return 0
+    if sorted(p for p in params if p[0] != "Page") != sorted(p for p in original if p[0] != "Page"):
+        return 0
+    return int(page[0])
+
+
+def _page_text_totals(body, number):
+    # 只接受符合本页序号和每页 30 条的范围，避免把轮播页、面积区间当成挂牌总数。
+    totals = set()
+    for match in re.finditer(
+            rf"(?im)^\s*(?:showing\s+)?({_NUM})\s*[-–—]\s*({_NUM})\s+of\s+({_NUM})"
+            r"(?:\s+(?:properties|listings|results))?\s*$", body):
+        start, end, total = (int(v.replace(",", "")) for v in match.groups())
+        if start == 30 * (number - 1) + 1 and end == min(30 * number, total) and start <= end:
+            totals.add(total)
+    source = "range"
+    if not totals:
+        source = "summary"
+        # 列表标题下方的本市摘要。页面下方还可能出现其他区域、其他用途的总数。
+        header = "\n".join(body.splitlines()[:24])
+        totals = {int(v.replace(",", "")) for v in re.findall(
+            rf"\bamong\s+({_NUM})\s+for rent listings?\b", header, re.I)}
+    return totals, source
+
+
+def _page_hint(meta, body, url, number):
+    """页码窗口只能证明存在后页。全站/推荐挂牌计数不得充当本次搜索末页。"""
+    links = [(_page_link(link["url"], url), link.get("last")) for link in meta.get("links", [])]
+    visible = max((page for page, _ in links), default=0)
+    last = {page for page, marked in links if page and marked}
+    confirmed = last.pop() if len(last) == 1 else 0
+    floor = max(number, visible)
+    if confirmed >= floor:
+        return confirmed, "last", confirmed, visible
+    totals, source = _page_text_totals(body, number)
+    if len(totals) == 1:
+        pages = (totals.pop() + 29) // 30
+        # 一页的弱估值不能直接写成已验证的末页。
+        if pages >= max(floor, 2):
+            return pages, source, 0, visible
+    return 0, "unknown", 0, visible
 
 
 _ADDR_RE = re.compile(r"^\d[\w.-]*\s+.+?,\s*[A-Za-z .’'-]+,\s*[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?$", re.I)
@@ -641,7 +723,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             if cards:
                 break
             pg.wait_for_timeout(2000)
-        shot = browser.shot(pg, f"{tag}_{site.lower()}", pending_fonts=True)
+        shot = card_capture.shot(browser.shot, pg, f"{tag}_{site.lower()}", pending_fonts=True)
         try:
             low = (pg.evaluate("() => document.body.innerText") or "").lower()
         except Exception:
@@ -662,31 +744,43 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
                     "candidates": [], "screenshot": shot, "total_pages": 0}
         if not cards:
             return _empty_search_page(site, page_no, low, shot)
-        # 总页数：优先用「365 listings / 每页 30」算，退回分页条最大页码
         try:
-            pgn = pg.evaluate(_PAGES_JS) or {}
+            pgn = pg.evaluate(_CAFE_PAGES_JS) or {}
         except Exception:
             pgn = {}
-        _total_listings = int(pgn.get("totalListings") or 0)
-        pages = ((_total_listings + 29) // 30) if _total_listings else int(pgn.get("maxPage") or 0)
         # 页码超界时站点不报错，而是静默把第 1 页的内容再发一遍（实测 Chicago 第 17 页起
         # 全部回落成第 1 页）。不识别这个，翻页循环就会反复"换页"却永远是同一批房源。
         cur_page = int(pgn.get("current") or 0)
-        if page_no > 1 and cur_page and cur_page != page_no:
+        pages, hint, confirmed, visible = _page_hint(pgn, low, url, cur_page or page_no)
+        if cur_page and cur_page != page_no:
+            # 仅凭页码窗口没出现请求页不能证明越界。必须看到同筛选末页，
+            # 或本页范围与同筛选分页链接相互印证，并排除页面仍宣称有该页的情况。
+            totals, source = _page_text_totals(low, cur_page)
+            text_pages = {(total + 29) // 30 for total in totals}
+            marked_last = any(link.get("last") for link in pgn.get("links", []))
+            has_end = confirmed or (not marked_last and source == "range" and pages == visible and visible > 1)
+            if (cur_page != 1 or not has_end or visible >= page_no or len(totals) > 1
+                    or any(n != visible for n in text_pages)):
+                return {"status": "fail", "retryable": True,
+                        "message": f"{site} 请求第 {page_no} 页，页面显示第 {cur_page} 页，未确认末页",
+                        "candidates": [], "screenshot": shot, "total_pages": 0}
             return {"status": "warn", "not_found": True, "page_ok": False,
                     "message": (f"{site} 第 {page_no} 页超出末页"
                                 f"（站点回落到第 {cur_page} 页），真实末页更靠前"),
-                    "candidates": [], "screenshot": shot, "total_pages": 0}
+                    "candidates": [], "screenshot": shot, "total_pages": confirmed or visible}
     except Exception as e:
         return {**listing_access.navigation_error(site, e), "screenshot": shot}
     finally:
         browser.safe_close(pg)
 
-    candidates, seen = [], set()
+    candidates, seen, skipped = [], set(), []
     for c in cards:
         parsed = _parse_card(c.get("text", ""))
         addr = parsed["address"]
         if not addr or not re.search(r"\d", addr):
+            if c.get("url"):
+                skipped.append(c["url"])
+                card_capture.missing(c["url"], c)
             continue
         key = re.sub(r"[^a-z0-9]+", "", addr.lower())
         if key in seen:
@@ -700,10 +794,15 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             break
 
     if not candidates:
-        return _empty_search_page(site, page_no, "", shot)
-    msg = f"{site} 第 {page_no}/{pages or '?'} 页采集到 {len(candidates)} 个候选"
+        return {**_empty_search_page(site, page_no, "", shot),
+                **card_capture.missing_fields(skipped, address_only=bool(page_no == 1 or cur_page == page_no))}
+    description = f"末页 {confirmed}" if confirmed else f"估算 {pages} 页" if pages else "末页待确认"
+    msg = f"{site} 第 {page_no} 页采集到 {len(candidates)} 个候选（{description}）"
     return {"status": "pass", "message": msg,
+            **card_capture.missing_fields(skipped),
             "candidates": candidates, "screenshot": shot, "total_pages": pages,
+            "page_confirmed_last": confirmed, "page_visible_max": visible,
+            "page_hint_source": hint, "page_estimate": bool(pages and not confirmed),
             "page_ok": True if cur_page else None}
 
 
@@ -800,6 +899,7 @@ def fetch_broker_info(listing_url: str, *, parse_detail=None) -> dict:
             pass
         if not _same_property(listing_url, pg.url):
             return {"gone": True, "photo_urls": [], "spaces": [], "address": ""}
+        loaded_photos.expect(pg, info)
     except Exception:
         info["status"] = "fail"
     finally:

@@ -115,12 +115,13 @@ class PhotoRequestTests(unittest.TestCase):
         return r
 
     def test_retries_and_duplicate_assets_do_not_inflate_valid_count(self):
-        self.get.side_effect = [self.response(502), self.response(), self.response(403), self.response()]
+        # 404 只影响单个资产，403/429 必须停止，不能继续请求下一张。
+        self.get.side_effect = [self.response(502), self.response(), self.response(404), self.response()]
         photos = sv.download_photo_urls(["a", "b", "b", "c"], "r2736")
         self.assertEqual(photos, ["front.jpg"])
         requests, summary = self.events[:-1], self.events[-1]
         self.assertEqual([(r["attempt"], r["http_status"]) for r in requests],
-                         [(1, 502), (2, 200), (1, 403), (1, 200)])
+                         [(1, 502), (2, 200), (1, 404), (1, 200)])
         self.assertTrue(all(e["stage"] == "photo_request" and e["source"] == "cbre"
                             and e["task_id"] == "trial" and e["record_id"] == 2736 for e in requests))
         self.assertEqual(requests[1]["bytes"], 9000)

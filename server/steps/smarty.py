@@ -458,11 +458,15 @@ def standardize_address(address: str, tag: str = "smarty") -> dict:
             "message": f"dpv={dpv or 'N'} footnotes={foot or '无'}" + _warning_text(warnings)}
 
 
-def verify_address(address: str, tag: str = "smarty") -> dict:
+def verify_address(address: str, tag: str = "smarty", *, refresh_negative_cache: bool = False) -> dict:
     norm = store.smarty_cache_key(address)
 
     # 1) 缓存命中：不消耗额度（凭证卡仍然渲染归档——SOP 要求双绿截图留档）
     cached = _cached_address(address, norm)
+    # 显式专项只忽略本次读取的负缓存；有效pass仍复用，异常请求不清除旧证据。
+    # fresh查询继续走下方原额度预留及smarty_retry策略，不能直接重放底层请求。
+    if refresh_negative_cache and cached and cached.get("status") in ("fail", "missing"):
+        cached = None
     if cached:
         status = cached["status"]
         if status == "pass":

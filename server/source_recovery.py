@@ -30,6 +30,9 @@ class _State:
     probing: bool = False
     denied: dict | None = None
     exhausted: bool = False
+    resume_city_after: float | None = None
+    check_at: float | None = None
+    checked: bool = False
 
 
 def _retry_after(raw, wall_clock):
@@ -76,7 +79,7 @@ def _failure(info):
 
 class SourceRecovery:
     def __init__(self, clock=time.monotonic, wall_clock=time.time, delays=(60, 180), max_delay=900,
-                 *, scheduler=None):
+                 *, scheduler=None, background=False):
         self._scheduler = scheduler
         self._clock = clock
         self._wall_clock = wall_clock
@@ -84,6 +87,83 @@ class SourceRecovery:
         self._max_delay = max_delay
         self._lock = Lock()
         self._states = {}
+        self.background = background
+
+    def _defer(self, state, info):
+        """仅普通限流可自动检测。认证、挑战和不明拦截保持暂停。"""
+        if not self.background or not state.exhausted:
+            return
+        denied = state.denied or {}
+        if _manual(info) or _manual(denied) or denied.get("http_status") not in (403, 429):
+            state.check_at = None
+            return
+        delay = max(3600 if state.checked else 1800, _retry_after(info.get("retry_after"), self._wall_clock))
+        state.check_at = max(state.check_at or 0, self._clock() + delay)
+
+    def check_at(self, source):
+        with self._lock:
+            state = self._states.get(source)
+            return state.check_at if state and state.exhausted else None
+
+    def snapshot(self):
+        """只向同一排班的下一班传递状态，不保存网址、图片或原始错误。"""
+        with self._lock:
+            return {key: _State(attempts=s.attempts, pause=s.pause, exhausted=s.exhausted,
+                                checked=s.checked, check_at=s.check_at,
+                                denied={k: s.denied[k] for k in ("http_status", "auth_required",
+                                        "requires_verification", "blocked") if k in s.denied})
+                    for key, s in self._states.items() if s.denied and (s.exhausted or s.pause)}
+
+    def restore(self, saved):
+        with self._lock:
+            self._states.update(saved)
+
+    def hold_manual(self, source):
+        with self._lock:
+            self._states[source] = _State(exhausted=True, denied={
+                "blocked": True, "requires_verification": True})
+
+    def background_probe(self, source, operation, cancelled, **callbacks):
+        """受限状态下仅列表线程试读一次。全程复用站点、厂商和窗口配额。"""
+        with self._lock:
+            state = self._states.get(source)
+            if (not state or not state.exhausted or state.probing or state.check_at is None
+                    or self._clock() < state.check_at):
+                return None
+            state.probing = True
+        # 原策略继续阻止其他工人，独立探测不读缓存、不重复短重试。
+        policy = SourceRecovery(clock=self._clock, wall_clock=self._wall_clock,
+                                scheduler=self._scheduler, delays=())
+        info = {}
+        started = False
+        def once():
+            nonlocal started
+            started = True
+            try:
+                return operation()
+            except ReadDeferred as exc:
+                started = exc.started
+                raise
+        try:
+            info = (yield from policy.scheduled(source, once, cancelled, **callbacks)) or {}
+        except Exception:
+            info = {"status": "fail"}
+        finally:
+            with self._lock:
+                state.probing = False
+                if started and state.check_at is not None:
+                    state.checked = True
+                    if (_recovered(info) and not info.get("retryable") and info.get("page_ok") is not False
+                            and not info.get("bad_city") and not info.get("parse_failed")
+                            and (info.get("candidates") or info.get("empty") or info.get("filtered"))):
+                        del self._states[source]
+                    else:
+                        if _manual(info) or info.get("http_status") in (403, 429):
+                            state.denied = info
+                        elif info.get("blocked"):
+                            state.denied = {"blocked": True}
+                        self._defer(state, info)
+        return info
 
     def scheduled(self, source, operation, cancelled, *, cache_key=None, optional=False, **callbacks):
         if self._scheduler is None:
@@ -145,6 +225,20 @@ class SourceRecovery:
                 state.pause = Cooling(source, earliest, old.reason, old.attempt)
         else:
             self._schedule(source, state, max(earliest, state.pause.resume_at) if probe else earliest)
+        if source == "commercialcafe" and state.exhausted and not _manual(info):
+            # 普通拒绝用尽当轮预算后仅允许在后续城市试读。过长 Retry-After、登录和人机验证不在此列。
+            state.resume_city_after = max(earliest, self._clock() + 1800)
+
+    def resume_for_city(self, source):
+        if self.background:
+            return False
+        with self._lock:
+            state = self._states.get(source)
+            if (state and state.exhausted and state.resume_city_after is not None
+                    and self._clock() >= state.resume_city_after and not _manual(state.denied or {})):
+                del self._states[source]
+                return True
+            return False
 
     def read(self, source, operation, cancelled=lambda: False, on_cooling=lambda pause: None,
              on_recovered=lambda: None, *, stop_on_block=False, prepare_read=None,
@@ -192,6 +286,7 @@ class SourceRecovery:
                     with self._lock:
                         state.probing = False
                         state.exhausted = True
+                        self._defer(state, {})
                 raise
 
             restored = False
@@ -214,6 +309,8 @@ class SourceRecovery:
                     else:
                         state.pause = state.denied = None
                         restored = True
+                if state.exhausted:
+                    self._defer(state, info)
                 if state.exhausted and (retry or info.get("blocked") or _manual(info) or result is None):
                     return _failure(state.denied)
             if restored:

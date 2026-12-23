@@ -4,11 +4,23 @@ from threading import Lock
 from time import time
 
 
+_DETAIL_STAGES = ("挂牌编号", "新建页面", "导航", "套间等待", "挂牌解析", "联系方式", "房源图片", "挂牌复核")
+_DETAIL_ERRORS = ("编号缺失", "正文未就绪", "TimeoutError", "TargetClosedError", "KeyError",
+                  "ValueError", "TypeError", "AttributeError", "Error", "其他异常")
+
+
+def detail_exception(stage, exc):
+    name = type(exc).__name__
+    return {"detail_stage": stage, "detail_error": name if name in _DETAIL_ERRORS else "其他异常"}
+
+
 def detail_issue(info):
     """仅记录可确认的错误类型，不把原始异常、会话网址或代理参数写入记录。"""
     code = info.get("http_status")
     if isinstance(code, int) and 400 <= code <= 599:
         return f"详情页 HTTP {code}"
+    if info.get("network_failed"):
+        return "详情页网络连接失败"
     if info.get("blocked"):
         return "详情页访问受限或需要验证"
     error = re.search(r"\bnet::(ERR_[A-Z_]+)\b", str(info.get("message", "")))
@@ -16,6 +28,9 @@ def detail_issue(info):
         return f"详情页连接失败（{error[1]}）"
     if info.get("unverified_address"):
         return "详情页正文或地址未就绪" if info.get("retryable") else "详情页链接或地址未核实"
+    stage, kind = info.get("detail_stage"), info.get("detail_error")
+    if stage in _DETAIL_STAGES and kind in _DETAIL_ERRORS:
+        return f"详情页{stage}（{kind}）"
     return "详情页访问或地址核验未完成"
 
 
@@ -31,7 +46,7 @@ class SourceProgress:
             self._city = city
             for key, label in labels.items():
                 row = self._rows.setdefault(key, dict(
-                    name=label, candidates=0, processed=0, approved=0, retry=0))
+                    name=label, candidates=0, dispatched=0, processed=0, approved=0, retry=0))
                 row.update(listing="等待采集", detail="", busy=0, reading=0,
                            page=0, issue="", list_issue="", detail_issue="",
                            list_retry_at=0, detail_retry_at=0, updated=0)

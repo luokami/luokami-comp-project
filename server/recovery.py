@@ -14,6 +14,8 @@ class Ticket(NamedTuple):
     row: dict
     resume: dict | None
     explicit: bool = False
+    mode: str = "retry"
+    attempt_id: str = ""
 
 
 def smarty_marker(report, budget, *, suite=False, resumed=False, photo_listing=True):

@@ -1,4 +1,5 @@
 """在真实 Python 子进程中替换采图函数，不启动 Chrome，不接触线上任务或网络。"""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -28,6 +29,7 @@ def fake(address, tag, photos=None):
     if tag == 'profile':
         raise RuntimeError("Google Maps 专用会话正被占用 secret-password")
     if tag in ('hang', 'partial'):
+        sv._capture_phase("canvas_wait")
         if tag == 'partial':
             sv._capture_checkpoint(["front.png"])
             sv._MAPS_COOLDOWNS[None] = (time.monotonic()+120, {"kind": "challenge"})
@@ -82,7 +84,12 @@ class MapsProcessTests(unittest.TestCase):
         result, event = maps.capture("地图测试地址", "views", ["listing.png"])
         self.assertEqual(result, ["地图测试地址", "listing.png"])
         self.assertEqual(event, {"kind": "limited_view"})
-        self.assertFalse(list(self.base.iterdir()))
+        self.assertEqual([p.name for p in self.base.iterdir()], ["maps_timings.jsonl"])
+        raw = (self.base / "maps_timings.jsonl").read_text(encoding="utf8")
+        self.assertNotIn("地图测试地址", json.dumps(json.loads(raw), ensure_ascii=False))
+        self.assertNotIn("listing.png", raw)
+        self.assertEqual(json.loads(raw)["stages"][-1]["name"], "finish")
+        self.assertEqual(json.loads(raw)["restriction"], "limited_view")
 
     def test_main_only_uses_single_view_entry_point(self):
         result, event = maps.capture("mock street", "main", [], max_views=1)
@@ -140,6 +147,11 @@ class MapsProcessTests(unittest.TestCase):
         self.assertEqual(result, ["front.png"])
         self.assertEqual(event["kind"], "challenge")
         self.assertIn("保留", updates[-1])
+        event = json.loads((self.base / "maps_timings.jsonl").read_text())
+        self.assertEqual(event["outcome"], "capture_timeout")
+        self.assertEqual(event["shots"], 1)
+        self.assertEqual(event["stages"][-1]["name"], "canvas_wait")
+        self.assertAlmostEqual(sum(s["duration_s"] for s in event["stages"]), event["total_s"])
         self.assert_child_exited()
 
     def test_hard_timeout_blocks_empty_capture(self):

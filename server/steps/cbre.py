@@ -23,7 +23,7 @@ import time
 from urllib.parse import quote, urlsplit, urlunsplit, parse_qsl, urlencode
 from ..lease_policy import office_use
 
-from .. import browser
+from .. import loaded_photos, browser, card_capture
 from ..browser import note_navigation_error
 from ..terms_quality import raw_quote, rent_part
 from .contact_quality import extract_profile_url, identity, sanitize_contact
@@ -116,8 +116,46 @@ class _PageError(Exception):
         super().__init__(result.get("message", "CBRE 页面不可用"))
 
 
+class _ListTimer:
+    """同一次列表读取的导航、筛选、重载和渲染共用等待预算，不影响详情读取。"""
+    def __init__(self):
+        self.started = self.since = time.monotonic()
+        self.stage = "创建页面"
+        self.times = {}
+
+    def wait(self, stage, requested):
+        now = time.monotonic()
+        remaining = int(1000 * (65 - (now - self.started)))
+        if remaining <= 0 or browser.stop_requested():
+            raise TimeoutError("CBRE 列表等待已结束")
+        self.mark(stage)
+        return min(remaining, requested)
+
+    def mark(self, stage):
+        if stage != self.stage:
+            now = time.monotonic()
+            self.times[self.stage] = self.times.get(self.stage, 0) + now - self.since
+            self.stage, self.since = stage, now
+
+    def describe(self, result):
+        now = time.monotonic()
+        elapsed = now - self.started
+        self.times[self.stage] = self.times.get(self.stage, 0) + now - self.since
+        result = dict(result, stage_ms={k: round(v * 1000) for k, v in self.times.items()})
+        if result.get("status") == "fail":
+            result["message"] += f"（阶段 {self.stage} {now - self.since:.1f} 秒，共 {elapsed:.1f} 秒）"
+            if result.get("retryable") and elapsed >= 45:
+                # 慢失败不再叠加流水线的整页即时重试，保留未完成进度。
+                result["retryable"] = False
+                result["message"] += "，本轮不立即重读"
+        slow = [f"{k} {v:.1f} 秒" for k, v in self.times.items() if v >= 2]
+        if slow:
+            result["message"] += "；分段累计 " + "、".join(slow)
+        return result
+
+
 def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
-          retry_wait: int = 5000, *, query=None) -> bool:
+          retry_wait: int = 5000, *, query=None, timer=None) -> bool:
     """打开页面并确认真的渲染出来了；没渲染就 reload（CBRE 首次访问会拦 CSS/JS）。
 
     实测：首次 goto 时 mediaassets.cbre.com 的 pre-optimized-min.css/js 被
@@ -128,7 +166,7 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
         if query and query.get("error"):
             raise _PageError(query["error"])
         response = None
-        navigation_ms = browser.navigation_timeout(60000)
+        navigation_ms = browser.navigation_timeout(timer.wait("重载" if i else "导航", 20000) if timer else 60000)
         start = time.monotonic()
         try:
             if i == 0:
@@ -142,14 +180,16 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
                 raise _PageError(error)
             if response is not None:
                 remaining = max(1, navigation_ms - int(1000 * (time.monotonic() - start)))
+                if timer:
+                    remaining = timer.wait("页面结构加载", min(remaining, 8000))
                 pg.wait_for_load_state("domcontentloaded", timeout=browser.navigation_timeout(remaining))
         except (browser.ReadDeadlineExceeded, _PageError):
             raise
         except Exception as exc:
-            if note_navigation_error(exc):
+            if note_navigation_error(exc) or (timer and response is None):
                 raise
         delay = wait if i == 0 else retry_wait
-        content_ms = browser.navigation_timeout(delay)
+        content_ms = browser.navigation_timeout(timer.wait("首屏渲染", delay) if timer else delay)
         try:
             pg.wait_for_function(ready, timeout=content_ms, polling=500)
         except Exception:
@@ -157,6 +197,8 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
         browser.navigation_timeout(1)  # 截止后不再启动新的页面脚本。
         if query and query.get("error"):
             raise _PageError(query["error"])
+        if timer:
+            timer.wait("首屏渲染", 1)
         try:
             if pg.evaluate(ready):
                 return True
@@ -222,10 +264,12 @@ def _parse_card(text: str, city: str, state: str) -> dict:
             "raw_price": raw_quote("\n".join(fields)), **_lease_metadata(lines)}
 
 
-def _stable_cards(pg, city: str, state: str) -> tuple:
+def _stable_cards(pg, city: str, state: str, *, timer=None) -> tuple:
     """Coveo 初次就绪后仍可能清空列表再渲染。只在本市卡片连续稳定后提前返回。"""
     previous = None
     for attempt in range(11):
+        if timer:
+            timer.wait("挂牌渲染", 1)
         cards = pg.evaluate(_CARDS_JS) or []
         try:
             low = (pg.evaluate("() => document.body.innerText") or "").lower()
@@ -242,7 +286,7 @@ def _stable_cards(pg, city: str, state: str) -> tuple:
         # 真正空页和周边城市结果也等完宽限期，不把中途的 0 Results 当最终结果。
         previous = cards
         if attempt < 10:
-            pg.wait_for_timeout(1000)
+            pg.wait_for_timeout(timer.wait("挂牌渲染", 1000) if timer else 1000)
     return cards, low
 
 
@@ -265,21 +309,25 @@ def _observe_query(response, query):
         query["office_response"] = response
 
 
-def _apply_office_filter(pg, city, state, page_no, query):
+def _apply_office_filter(pg, city, state, page_no, query, *, timer=None):
     """使用官网真实的 Property Type/Office 控件，避免猜测 URL 参数。"""
+    def timeout(stage, ms=5000):
+        return timer.wait(stage, ms) if timer else ms
+
     direct_response = query.get("office_response")
     if direct_response is None:
+        timeout("Office 筛选控件")
         filters = pg.get_by_role("button", name="Filters", exact=True).first
         desktop = not filters.is_visible()
         if desktop:
             opener = pg.get_by_text("All Property Types", exact=True).first
             if not opener.is_visible():
                 opener = pg.get_by_text("Office", exact=True).first
-            opener.click(timeout=5000)
+            opener.click(timeout=timeout("Office 筛选控件"))
         else:
-            filters.click(timeout=5000)
+            filters.click(timeout=timeout("Office 筛选控件"))
         office = pg.get_by_label("Office", exact=True)
-        already_selected = desktop and office.is_checked()
+        already_selected = desktop and office.is_checked(timeout=timeout("Office 筛选控件"))
         query.clear()
         query["expected_page"] = 1
     sent = []
@@ -313,11 +361,11 @@ def _apply_office_filter(pg, city, state, page_no, query):
         if "json" not in content_type:
             raise _PageError(listing_access.failure("CBRE Office 查询未返回 JSON", retryable=True))
         # 按同一请求对象等正文结束，不能使用跨文档重置的 performance 时间。
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout("Office 查询正文", 10000) / 1000
         while not any(response.request is request for request in completed):
             if browser.stop_requested() or time.monotonic() >= deadline:
                 raise TimeoutError("CBRE Office 查询正文未完成")
-            pg.wait_for_timeout(50)
+            pg.wait_for_timeout(timeout("Office 查询正文", 50))
         try:
             payload = response.json()
         except ValueError:
@@ -391,24 +439,26 @@ def _apply_office_filter(pg, city, state, page_no, query):
     try:
         if desktop:
             # 桌面分类下拉框在勾选时自动提交，不存在 Apply 按钮。
-            with pg.expect_response(current_response, timeout=15000) as pending:
+            with pg.expect_response(current_response, timeout=timeout("Office 查询响应", 15000)) as pending:
                 if already_selected:
                     current = urlsplit(pg.url)
                     params = [(k, v) for k, v in parse_qsl(current.query, keep_blank_values=True)
                               if k not in {"propertytype", "transactiontype", "page"}]
                     params.extend((("propertytype", "Office"), ("transactiontype", "isLetting")))
                     pg.goto(urlunsplit((current.scheme, current.netloc, current.path, urlencode(params), "")),
-                            timeout=15000, wait_until="commit")
+                            timeout=timeout("Office 筛选导航", 15000), wait_until="commit")
                 else:
-                    office.check(timeout=5000)
-                    if not office.is_checked():
+                    office.check(timeout=timeout("Office 筛选控件"))
+                    if not office.is_checked(timeout=timeout("Office 筛选控件")):
                         raise RuntimeError("CBRE Office 筛选未选中")
+                timeout("Office 查询响应")
         else:
-            office.check(timeout=5000)
-            if not office.is_checked():
+            office.check(timeout=timeout("Office 筛选控件"))
+            if not office.is_checked(timeout=timeout("Office 筛选控件")):
                 raise RuntimeError("CBRE Office 筛选未选中")
-            with pg.expect_response(current_response, timeout=15000) as pending:
-                pg.get_by_role("button", name="Apply", exact=True).last.click(timeout=5000)
+            with pg.expect_response(current_response, timeout=timeout("Office 查询响应", 15000)) as pending:
+                pg.get_by_role("button", name="Apply", exact=True).last.click(timeout=timeout("应用筛选"))
+                timeout("Office 查询响应")
         accepted(pending.value)
         if page_no > 1:
             current = urlsplit(pg.url)
@@ -422,8 +472,9 @@ def _apply_office_filter(pg, city, state, page_no, query):
             sent.clear()
             completed.clear()
             requested_page[0] = page_no
-            with pg.expect_response(current_response, timeout=15000) as next_page:
-                _open(pg, filtered, _list_ready_js(state), tries=1, wait=1000, query=query)
+            with pg.expect_response(current_response, timeout=timeout("翻页响应", 15000)) as next_page:
+                _open(pg, filtered, _list_ready_js(state), tries=1, wait=1000, query=query, timer=timer)
+                timeout("翻页响应")
             accepted(next_page.value)
     finally:
         pg.remove_listener("request", remember)
@@ -432,6 +483,12 @@ def _apply_office_filter(pg, city, state, page_no, query):
 
 def search_candidates(city: str, state: str, price_min: int, price_max: int,
                       limit: int | None = 40, tag: str = "search", page: int = 1) -> dict:
+    timer = _ListTimer()
+    result = _search_page(city, state, limit, tag, page, timer)
+    return timer.describe(result)
+
+
+def _search_page(city, state, limit, tag, page, timer):
     page_no = max(int(page or 1), 1)
     # transactiontype=isLetting 是 CBRE 的「Lease」筛选项；不带这个参数时
     # 页面默认 transactiontype=allTypes，会把「For Sale」的房源一起返回
@@ -442,8 +499,9 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         url += f"&page={page_no}"
     shot = ""
     texts: list = []
-    pg = browser.new_page_in(_PROFILE)
+    pg = None
     try:
+        pg = browser.new_page_in(_PROFILE)
         query = {"expected_page": page_no, "finished_requests": []}
         pg.on("response", lambda response: _observe_query(response, query))
         pg.on("requestfinished", lambda request: query.setdefault("finished_requests", []).append(request)
@@ -452,14 +510,14 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         # 就绪条件用「目标州的卡片已出现」，避免抓到筛选生效前的默认城市结果
         # 列表首屏实测要 12s 左右（Nashville t=4s 0 张、t=8s 0 张、t=12s 25 张），
         # 等待时间给不够就会误判成「本页没有房源」
-        _open(pg, url, _list_ready_js(state), tries=3, wait=13000, retry_wait=9000, query=query)
-        _apply_office_filter(pg, city, state, page_no, query)
+        _open(pg, url, _list_ready_js(state), tries=2, wait=13000, retry_wait=9000, query=query, timer=timer)
+        _apply_office_filter(pg, city, state, page_no, query, timer=timer)
         settled = False
         for attempt in range(3):
             latest = query.get("office_response")
             if latest is not None and latest is not query.get("validated_office_response"):
-                _apply_office_filter(pg, city, state, page_no, query)
-            texts, low = _stable_cards(pg, city, state)
+                _apply_office_filter(pg, city, state, page_no, query, timer=timer)
+            texts, low = _stable_cards(pg, city, state, timer=timer)
             if query.get("office_response") is not query.get("validated_office_response"):
                 continue  # 定位/地图联动可能在首次列表之后再发一轮同页查询。
             rendered = {_listing_id(c.get("url", "")) for c in texts if isinstance(c, dict)}
@@ -476,7 +534,10 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             if not query["office_ids"].issubset(rendered) or (query["office_empty"] and (texts or "loading" in low)):
                 return listing_access.failure("CBRE Office 新结果尚未完整渲染，未采用旧列表", retryable=True)
             texts = [c for c in texts if isinstance(c, dict) and _listing_id(c.get("url", "")) in query["office_ids"]]
-        shot = browser.shot(pg, f"{tag}_cbre")
+        # 通用截图最多另等 20 秒，不能因留档耗尽最后的页面预算。
+        if timer.wait("列表截图", 20000) == 20000:
+            shot = card_capture.shot(browser.shot, pg, f"{tag}_cbre", pending_fonts=True)
+        timer.mark("核对挂牌")
         blocked = commercialcafe._blocked(low)
         if blocked or (not texts and "page not found" in low):
             return {"status": "fail", "blocked": blocked, **listing_access.verification_fields(low),
@@ -487,9 +548,11 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     except Exception as e:
         return {**listing_access.navigation_error("CBRE", e), "screenshot": shot}
     finally:
-        browser.safe_close(pg)
+        if pg is not None:
+            browser.safe_close(pg)
 
     candidates, seen, page_ids = [], set(), set()
+    skipped = []
     outside = 0
     for card in texts:
         text = card.get("text", "") if isinstance(card, dict) else str(card)
@@ -504,6 +567,12 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             continue
         p = _parse_card(text, city, state)
         if not p:
+            lines = _detail_lines(text)
+            if (ident and not re.search(r"\bfor sale\b", text, re.I)
+                    and sum(bool(_CITY_STATE.search(line)) for line in lines) <= 1
+                    and office_use(_lease_metadata(lines)["use_type"]) != "exclude"):
+                skipped.append(link)
+                card_capture.missing(link, card)
             continue
         if office_use(p.get("use_type")) == "exclude":
             continue
@@ -520,10 +589,13 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         empty = not texts and bool(_EMPTY.search(low)) and not re.search(r"\bloading\b", low)
         msg = "已确认没有匹配结果" if empty else "未读取到房源，页面是否加载完成无法确认"
         return {"status": "warn" if empty else "fail", "message": f"CBRE 第 {page_no} 页{msg}",
+                **card_capture.missing_fields(skipped, address_only=bool(not empty and "loading" not in low
+                                              and (page_no == 1 or "office_ids" in query))),
                 "candidates": [], "screenshot": shot, "total_pages": 0,
                 "not_found": empty, "retryable": not empty}
     msg = f"CBRE 第 {page_no} 页采集到 {len(candidates)} 个 {city}, {state} 房源，排除 {outside} 个异地挂牌"
     return {"status": "pass" if candidates else "warn", "message": msg, "candidates": candidates,
+            **card_capture.missing_fields(skipped),
             "screenshot": shot, "total_pages": 0, "page_ids": sorted(page_ids),
             "outside_city": outside, "filtered": not candidates}
 
@@ -601,7 +673,8 @@ def _detail_lines(body: str) -> list:
     # 仅连接明确在千位逗号后折行的面积，不能把相邻字段的数字拼起来。
     body = re.sub(rf"(?<=\d)([,，])[^\S\n]*\n\s*(?=\d[\d,，\s]*{commercialcafe._SF}\b)",
                   r"\1", body, flags=re.I)
-    return [ln.strip() for ln in re.split(r"[\n|]", body) if ln.strip()]
+    lines = [ln.strip() for ln in re.split(r"[\n|]", body) if ln.strip()]
+    return _join_rent_units(lines)
 
 
 _ADDR_TAIL = re.compile(
@@ -653,7 +726,59 @@ def _detail_address(lines: list) -> tuple:
     return "", ""
 
 
-_RENT = re.compile(r"^(?:lease (?:rate|price)|rent(?:al rate)?|base rent|asking rent)\b(?!\s+type\b)\s*:?\s*(.*)$", re.I)
+_RENT = re.compile(r"^(?:lease (?:rate|price)|rent(?:al rate)?|base rent|asking (?:rent|rate))\b(?!\s+type\b)\s*:?\s*(.*)$", re.I)
+_PERIOD = r"(?:mo|month|yr|year)"
+_RENT_HEADER = re.compile(rf"\(\s*\$\s*/\s*{commercialcafe._SF}\s*/\s*({_PERIOD})\s*\)\s*:?", re.I)
+_SF_AMOUNT = re.compile(rf"\$\s*\d+(?:\.\d+)?\s*/\s*{commercialcafe._SF}", re.I)
+
+
+def _join_rent_units(lines: list) -> list:
+    """只拼接租金字段内紧邻的明确单位，保留分段报价的限制条件。"""
+    result = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        label = _RENT.match(line)
+        if label and result and _EXTRAS.search(result[-1]) and re.match(r"(?i)^asking rate\b", line):
+            # 停车等费用栏也使用 Asking Rate，连同独立金额行一起排除。
+            if i < len(lines) and (not label[1] or _RENT_HEADER.fullmatch(label[1])) and re.match(r"^\$?\d", lines[i]):
+                i += 1
+            continue
+        if label and i < len(lines):
+            header = _RENT_HEADER.fullmatch(label[1])
+            if header and re.fullmatch(r"\$?\d+(?:\.\d+)?", lines[i]):
+                line = "Lease Rate $" + lines[i].lstrip("$") + "/SF/" + header[1]
+                i += 1
+            else:
+                value = label[1] or lines[i]
+                after = i if label[1] else i + 1
+                if (_SF_AMOUNT.fullmatch(value) and after < len(lines)
+                        and (period := re.fullmatch(rf"/\s*({_PERIOD})", lines[after], re.I))):
+                    line = "Lease Rate " + value + "/" + period[1]
+                    i = after + 1
+        result.append(line)
+    return result
+
+
+_CONTINUATION = re.compile(
+    r"^(?:[-−–—+/$]|(?:to|through|from|up to|starting|starts at|and up|or more|or higher|"
+    r"and above|minimum|maximum|per (?:seat|desk|person))\b(?! space available)|"
+    r"\d[\d,.]*$)", re.I)
+
+
+def _continued(lines: list, after: int, *, area=False) -> bool:
+    if after >= len(lines):
+        return False
+    line = lines[after]
+    if area:
+        if line.startswith("$"):
+            return False
+        if _AREA_LINE.fullmatch(line):
+            return True
+    return bool(_CONTINUATION.match(line))
+
+
 _PRICING = re.compile(r"^(?:pricing information|get in touch|about\b|location\b|contact us\b)", re.I)
 _AVAILABLE = re.compile(r"^spaces available\b", re.I)
 # 先取完整数字串，再校验分组。直接搜索合法数字会把“12，232”误读为 232。
@@ -700,8 +825,8 @@ def _rate_fields(lines: list) -> list:
             continue
         value = match[1] or (lines[i + 1] if i + 1 < len(lines) else "")
         after = i + (1 if match[1] else 2)
-        if after < len(lines) and re.match(r"(?i)^(?:and up\b|\+|starting at\b|per (?:seat|desk)\b)", lines[after]):
-            value += " " + lines[after]
+        if _continued(lines, after):
+            value += " and up"
         values.append(rent_part(value))
     return values
 
@@ -842,6 +967,9 @@ def _detail_spaces(lines: list, rate: str) -> list:
         if not own_rate and ("/SF/" in rate or len(blocks) == 1):
             local = rate
         uncertain = bool(uncertain or not size or (not own_rate and unknown_period)
+                         or any(("$" in line and _continued(rent_lines, i + 1))
+                                or (_AREA_LINE.fullmatch(line) and _continued(rent_lines, i + 1, area=True))
+                                for i, line in enumerate(rent_lines))
                          or re.search(r"(?im)^(?:and up\b|\+|starting at\b|/\s*(?:mo|yr)\b)", rent_text)
                          or re.search(r"\$[^\n]*(?:\+|\band up\b)", rent_text, re.I)
                          or (local and _NOT_RENT.search(rent_text)))
@@ -863,16 +991,33 @@ def _detail_area(lines: list, spaces: list) -> str:
     # 不采用最小面积或范围端点。只有可租总面积明确且无分租冲突才可计算。
     sizes = set()
     for i, line in enumerate(lines):
-        match = re.match(r"^(?:(?:total|minimum|maximum) space available|available space|space available)\b\s*:?\s*(.*)$", line, re.I)
+        match = re.match(r"^(?:(?:total|minimum|maximum) space available|(?:total )?available space|space available|available (?:area|size))\b\s*:?\s*(.*)$", line, re.I)
         if match:
             value = match[1] or (lines[i + 1] if i + 1 < len(lines) else "")
             area = _AREA_LINE.fullmatch(value)
+            if _continued(lines, i + (1 if match[1] else 2), area=True):
+                return ""
             if not area or not (size := _area_digits(area[1])):
                 return ""
             sizes.add(size)
-    if not any(re.match(r"^(?:total space available|available space|space available)\b", ln, re.I) for ln in lines):
+    if not any(re.match(r"^(?:total space available|(?:total )?available space|space available|available (?:area|size))\b", ln, re.I) for ln in lines):
         return ""
     return sizes.pop() if len(sizes) == 1 else ""
+
+
+def suite_quote_issue(spaces: list, overview: str) -> str:
+    """只解释未核价的套间，不参与计价或放行。"""
+    quotes = [s.get("raw_price") or "" for s in spaces]
+    if any(re.search(r"\$\s*[\d,.]+(?:/sqft)?\s*(?:[-–—]|to)\s*\$?\d", q, re.I)
+           for q in [overview or "", *quotes] if not _EXTRAS.search(q)):
+        return "仅有报价区间，无法确认套间月租"
+    if any(_SF_AMOUNT.fullmatch(line.strip()) for q in quotes for line in q.splitlines()):
+        return "套间每平方英尺报价未注明按月或按年"
+    if not any("$" in q for q in quotes) and "$" not in (overview or ""):
+        return "未读取到套间租金，需询价"
+    if any("$" in q and not (s.get("size") or s.get("area")) for s, q in zip(spaces, quotes)):
+        return "套间报价缺少可确认的对应面积"
+    return "套间报价单位、范围或面积无法核实"
 
 
 def _detail_agents(lines: list, limit: int = 2) -> str:
@@ -1130,6 +1275,7 @@ def fetch_broker_info(listing_url: str) -> dict:
         supplement_phone(pg, listing_url, info)
         if info.get("agent"):
             info["profile_url"] = extract_profile_url(pg, info["agent"], listing_url)
+        loaded_photos.expect(pg, info)
     except _PageError as e:
         return {**info, **e.result}
     except Exception:

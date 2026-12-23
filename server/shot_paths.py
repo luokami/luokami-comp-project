@@ -4,6 +4,86 @@ import re
 from pathlib import Path, PureWindowsPath
 
 
+def property_reference(address, directory):
+    """按完整街址、城市、州和邮编定位人工提供的物业档案截图。"""
+    from .addrutil import listing_parts
+    from hashlib import sha256
+    key = listing_parts(address or "")
+    if not key or not key[3] or not key[0][0].isdigit():
+        return None
+    token = sha256(json.dumps(key).encode()).hexdigest()[:32]
+    return Path(directory) / f"property_{token}.png"
+
+
+def _clarity(path):
+    from PIL import Image
+    from .photo_quality import _quality
+    try:
+        with Image.open(path) as image:
+            image.draft("L", (640, 480))
+            return _quality(image.convert("L"))
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return (0, 0)
+
+
+def other_listing_photos(con, row, directory):
+    """仅供人工参考。优先使用精确门牌的物业档案，其次为同址非共享图。"""
+    from .addrutil import listing_parts
+
+    def decode(value, default):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return default
+        return value if isinstance(value, type(default)) else default
+
+    def photos(item):
+        rid = item["id"]
+        for path in local_shots(rid, decode(item["screenshots"], []), directory):
+            file = Path(path)
+            if re.fullmatch(rf"r{rid}_photo(?:_rendered)?\d+\.(?:png|jpe?g|webp|gif)", file.name, re.I) and file.is_file():
+                yield path
+
+    key = listing_parts(row.get("address") or "")
+    if not key or not key[3] or not key[0][0].isdigit() or not row.get("source"):
+        return []
+    results = []
+    reference = property_reference(row["address"], directory)
+    if reference and not reference.is_symlink() and reference.is_file():
+        results.append(dict(path=str(reference), property_record=True))
+    quality = row.get("quality") or {}
+    if not (quality.get("shared_gallery") or quality.get("building_source") or quality.get("is_campus")) and any(photos(row)):
+        return results
+    candidates = con.execute(
+        """SELECT id, address, source, listing_url, created_at, screenshots, quality, price_history
+           FROM records WHERE id<>? AND source<>'' AND listing_url<>'' AND listing_url<>?
+           AND conclusion<>'核查中' AND ltrim(address) LIKE ? ORDER BY id DESC""",
+        (row["id"], row.get("listing_url") or "", key[0][0] + " %"))
+    for candidate in candidates:
+        if listing_parts(candidate["address"]) != key:
+            continue
+        old = decode(candidate["price_history"], [])
+        for item in [dict(candidate), *reversed(old)]:
+            if not isinstance(item, dict) or any(item.get(k) != candidate[k] for k in
+                                                 ("id", "address", "source", "listing_url")):
+                continue
+            quality = decode(item.get("quality"), {})
+            if (any(quality.get(k) for k in ("shared_gallery", "building_source", "is_campus"))
+                    or listing_parts(quality.get("evidence_address") or item["address"]) != key):
+                continue
+            if not item.get("screenshots"):
+                continue
+            paths = sorted(list(photos(item))[:6], key=_clarity, reverse=True)
+            if paths:
+                results.extend(dict(path=p, source=item["source"], id=item["id"],
+                                    date=str(item.get("created_at") or "")[:10]) for p in paths[:3])
+                break
+        if len(results) >= 6:
+            break
+    return results[:6]
+
+
 def local_shots(record_id, paths, directory, archived=()):
     """迁移项目后只在本机截图目录按原文件名定位，不读取原电脑或网络盘上的图片。"""
     if not isinstance(paths, list):

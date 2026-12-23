@@ -4,6 +4,7 @@ import re
 from urllib.parse import urlsplit
 
 from . import addrutil, store
+from .feed_sites import source_of_url
 from .lease_policy import lease_fields
 from .listing_quality import confirmed_building, positive, space_unit, provenance
 from .terms_quality import assess_terms
@@ -12,9 +13,8 @@ from .terms_quality import assess_terms
 def _official_listing(source, url):
     try:
         u = urlsplit(url)
-        return (source in {"crexi", "commercialcafe", "commercialsearch", "loopnet",
-                           "cityfeet", "officespace", "cbre"}
-                and u.scheme == "https" and u.netloc.lower().removeprefix("www.") == source + ".com"
+        return (bool(source) and source_of_url(url) == source
+                and u.scheme == "https"
                 and bool(u.path.strip("/")))
     except (TypeError, ValueError):
         return False

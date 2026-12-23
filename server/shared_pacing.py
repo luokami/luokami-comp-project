@@ -25,7 +25,7 @@ else:
 
 _SITES = {
     "crexi", "loopnet", "cityfeet", "commercialcafe", "commercialsearch", "officespace", "cbre",
-    "costar", "yardi",
+    "costar", "yardi", "cimls", "nai",
 }
 VENDOR_OF = {
     "loopnet": "costar",

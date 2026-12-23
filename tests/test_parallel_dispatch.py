@@ -35,7 +35,8 @@ class ParallelDispatchTests(unittest.TestCase):
             path = Path(database).resolve()
             self.assertNotEqual(path, live)
             self.assertEqual(path.parent.parent, temp)
-            self.assertEqual(path, (config.DATA_DIR / "app.db").resolve())
+            self.assertIn(path, {(config.DATA_DIR / name).resolve()
+                                 for name in ("app.db", "source_sync.sqlite3")})
             return connect(database, *args, **kwargs)
 
         self.enterContext(patch.object(store.sqlite3, "connect", guarded_connect))
@@ -282,23 +283,28 @@ class ParallelDispatchTests(unittest.TestCase):
         original_updates = store.automatic_record_updates
 
         @contextmanager
-        def hold_processing():
+        def hold_processing(ticket=None):
             with lock:
                 entered.add(threading.current_thread())
                 last = len(entered) == 6
             if last:
-                # The producer has queued all 40 and finished reading the source.
-                # Hold the six consumers until the stop signal so no 7th row starts.
-                if drained_sources.wait(5):
-                    snapshots.append(runner.dispatch_status())
+                # 第一批六名工人尚未完成，另外 34 条仍留在原页，生产者不能收尾。
+                drained_sources.wait(.65)
+                snapshots.append(runner.dispatch_status())
                 runner.stopped = True
                 release.set()
             if not release.wait(15):
                 runner.stopped = True
                 release.set()
-            with original_updates():
+            with original_updates(ticket):
                 yield
 
+        # 预读现在发生在写入上下文之前。隔离网络和站点节流，保留工人计数回调。
+        def preload(source, url, *, on_start, **kwargs):
+            on_start()
+            return crexi.fetch_broker_info(url)
+
+        self.enterContext(patch.object(runner, "_source_detail", side_effect=preload))
         pipeline.browser.close_current.side_effect = closed
         with patch.object(crexi, "search_candidates", return_value=_page("crexi", *range(101, 141))), \
                 patch.object(cbre, "search_candidates", return_value=_result("warn", "empty", empty=True)), \
@@ -307,8 +313,9 @@ class ParallelDispatchTests(unittest.TestCase):
             runner.run()
         self.check_finished(runner)
         snapshot, = snapshots
-        self.assertEqual(snapshot["dispatched"], 40)
-        self.assertEqual(snapshot["queued"], 34)
+        self.assertEqual(snapshot["dispatched"], 6)
+        self.assertEqual(snapshot["queued"], 0)
+        self.assertEqual(runner.source_progress.snapshot()["rows"]["crexi"]["candidates"], 40)
         self.assertCountEqual(snapshot["busy"], range(1, 7))
         self.assertEqual(fetch.call_count, 6)
         self.assertEqual(runner.processed, 6)

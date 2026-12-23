@@ -5,14 +5,16 @@
 自动任务由流水线决定是否请求详情页，手动链接直接读取详情页。
 """
 import json
+import hashlib
 import random
 import re
 import threading
 import time
 from urllib.parse import urlsplit
+from collections import Counter
 
-from .. import browser, config
-from ..addrutil import CITY_STATE_ZIP, listing_parts, matches_location, same_building
+from .. import loaded_photos, browser, config, card_capture
+from ..addrutil import CITY_STATE_ZIP, listing_parts, matches_location, same_building, unit_key
 from ..source_recovery import ReadDeferred
 from ..terms_quality import AREA_UNIT, NUMBER, is_fee_label, monthly_price, raw_quote, rent_part
 from .contact_quality import extract_profile_url, personal_name, sanitize_contact
@@ -25,28 +27,36 @@ _BASE = "https://www.loopnet.com"
 # LoopNet 越界通常返回 404 页，但偶发也会把第 1 页再发一遍。
 PAGE_OK_SIGNAL = True
 
-_LIKING_JS = """
-() => {
+_LIKING_JS = r"""
+(withPhotos = false) => {
     const out = [];
     const seen = new Set();
     // 列表卡片 → 详情页链接
-    for (const a of document.querySelectorAll("a[href*='/Listing/']")) {
-        const href = a.href.split("?")[0];
-        if (!/^https:\\/\\/www\\.loopnet\\.com\\/Listing\\/.+\\/\\d+\\/$/.test(href)) continue;
+    const linkSelector = "a[href*='/Listing/' i]";
+    const link = a => a.origin + a.pathname.replace(/\/?$/, "/");
+    const visible = x => x.getClientRects().length && getComputedStyle(x).visibility === "visible";
+    for (const a of document.querySelectorAll(linkSelector)) {
+        const href = link(a);
+        if (!/^https:\/\/www\.loopnet\.com\/Listing\/(?:[^/]+\/)?\d+\/$/i.test(href)) continue;
         if (seen.has(href)) continue;
-        seen.add(href);
-        // 沿 DOM 向上找卡片容器，取其中的地址与价格文本
-        let card = a.closest("div[class*='listing'], article, li") || a.parentElement;
-        let text = card ? card.innerText : "";
-        const entry = {url: href, text: (text || "").slice(0, 600)};
-        // 只在当前唯一挂牌的可见联系人块内取值，不从多名经纪人的卡片拼接。
+        // 图片链接和文字链接经常分开。只向上扩到包含唯一挂牌的边界。
+        let card = null;
+        for (let node = a.parentElement; node && node !== document.body; node = node.parentElement) {
+            if (node.matches('main,nav,footer,[role="list"],ul,ol')) break;
+            const links = [...node.querySelectorAll(linkSelector)];
+            if (links.some(other => link(other) !== href)) break;
+            if (visible(node) && /\b[A-Z]{2}\s+\d{5}\b/.test(node.innerText)) {
+                card = node;
+                if (node.matches('article,li,[role="listitem"],[data-listing-id]')) break;
+            }
+        }
         if (!card) continue;
-        const listings = new Set([...card.querySelectorAll('a[href*="/Listing/"]')].map(x => x.href.split("?")[0]));
-        if (listings.size > 1 || listings.size && !listings.has(href)) continue;
-        const visible = x => x.getClientRects().length && getComputedStyle(x).visibility === "visible";
-        const agents = [...card.querySelectorAll('[itemtype$="/Person"],.broker,.agent,.contact-card')].filter(visible);
+        seen.add(href);
+        const entry = {url: href, text: card.innerText.slice(0, 1200)};
+        const people = '[itemtype$="/Person"],.broker,.agent,.contact-card,.broker-info,.agent-info,.broker-card';
+        const agents = [...card.querySelectorAll(people)].filter(visible);
         if (agents.length === 1) {
-            const names = [...agents[0].querySelectorAll('[itemprop="name"],.broker-name,.agent-name,.contact-name')].filter(visible);
+            const names = [...agents[0].querySelectorAll('[itemprop="name"],.broker-name,.agent-name,.contact-name,[class*="broker-name" i],[class*="agent-name" i]')].filter(visible);
             if (names.length === 1) {
                 entry.agent = names[0].innerText.trim();
                 for (const [key, scheme] of [["phone","tel:"], ["email","mailto:"]]) {
@@ -55,6 +65,21 @@ _LIKING_JS = """
                         .map(x => x.href));
                     if (links.size === 1) entry[key] = [...links][0];
                 }
+            }
+        }
+        if (withPhotos) {
+            // 仅认本卡片已经解码的大图，不取列表整屏、经纪人头像、公司标识或其它卡片。
+            const photos = [...card.querySelectorAll('img')].filter(img => {
+                const r = img.getBoundingClientRect();
+                return visible(img) && img.complete && img.naturalWidth >= 320 && img.naturalHeight >= 150
+                    && r.width >= 180 && r.height >= 100 && getComputedStyle(img).opacity !== '0'
+                    && !img.closest(people + ',[class*="logo" i],[class*="agent" i],[class*="broker" i]')
+                    && !/logo|headshot|placeholder|avatar|no[-_ ]?(photo|image)|portrait|icon|sprite/i.test(
+                        [img.alt,img.className,img.currentSrc].join(" "));
+            });
+            if (photos.length === 1) {
+                entry.photo = photos[0].currentSrc;
+                entry.photo_index = Array.prototype.indexOf.call(document.images, photos[0]);
             }
         }
         out.push(entry);
@@ -103,16 +128,29 @@ def _parse_price(text: str) -> str:
 
 
 def _parse_address(text: str, city: str, state: str) -> str:
-    # 地址行：数字开头的行，且最好包含方位后缀（St/Ave/Rd/Blvd/Dr/Wy/Hwy/Pkwy/Ln/Ct/Way）
-    for line in text.splitlines():
-        line = line.strip()
-        if re.match(r"^\d{1,6}\s+\w", line) and re.search(
-                r"\b(st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|wy|way|"
-                r"hwy|highway|pkwy|pky|parkway|ln|lane|ct|court|cir|circle|pl|place|ter)\b",
-                line, re.I):
-            if state.lower() in line.lower() or city.lower() in line.lower() or "," in line:
-                return line
-    return ""
+    """只拼接紧邻且完整的城市州行。保留区间两端，后续仍须核实具体门牌。"""
+    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    addresses = set()
+    for i, line in enumerate(lines):
+        if not re.match(r"^\d{1,6}(?:\s*[-–—]\s*\d{1,6})?\s+\w", line):
+            continue
+        line = re.sub(r"^(\d{1,6})\s*[-–—]\s*(\d{1,6})\s+", r"\1-\2 ", line)
+        if not CITY_STATE_ZIP.search(line) and i + 1 < len(lines) and CITY_STATE_ZIP.fullmatch(lines[i + 1]):
+            line = line.rstrip(" ,") + ", " + lines[i + 1]
+        location = CITY_STATE_ZIP.search(line)
+        if not location or not listing_parts(line):
+            continue
+        if re.search(r"\b(st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|wy|way|"
+                     r"hwy|highway|pkwy|pky|parkway|ln|lane|ct|court|cir|circle|pl|place|ter|terrace)\b",
+                     line[:location.start()], re.I):
+            addresses.add(line)
+    return addresses.pop() if len(addresses) == 1 else ""
+
+
+def _card_terms(text):
+    """网站把用途和租金、面积和套间数挤在同一行。仅拆固定标签，保留范围和限定词。"""
+    text = re.sub(r"(?im)^[ \t]*(office(?:/medical)?|medical office)[ \t]*[·•|][ \t]*(?=\$)", "", text)
+    return re.sub(r"(?im)(\bSF)[ \t]*[·•|][ \t]*1 space[ \t]*$", r"\1", text)
 
 
 _USE_NAME = (r"(?:medical office|office(?: park)?|industrial(?: park)?|warehouse|retail|flex|"
@@ -127,6 +165,9 @@ def _card_use(text):
     """仅接受完整标题或类型标签，街道、楼盘名称和周边配套描述一律不算。"""
     uses = set()
     for line in text.splitlines():
+        inline = re.match(rf"(?i)^({_USE_NAME})\s*[·•|]\s*\$", line.strip())
+        if inline:
+            uses.add(inline[1])
         title = _USE_TITLE.fullmatch(line.strip())
         if title:
             uses.add(title["use"])
@@ -185,7 +226,7 @@ def _parse_broker(text: str) -> str:
 
 def _card_contact(card: dict) -> dict:
     text = card.get("text") or ""
-    if card.get("agent"):
+    if card.get("agent") and personal_name(card["agent"]):
         contact = {key: card.get(key, "") for key in ("agent", "phone", "email")}
     else:
         # 纯文本只能使用唯一姓名紧随的号码，不能给它挂上页脚、总机或其他人的号码。
@@ -530,6 +571,145 @@ def _parse_total_pages(page) -> int:
     return 1
 
 
+_ASSET = re.compile(r"^https://(?:(?:[\w-]+\.)*(?:loopnet|cityfeet|costar)\.com|images\d*\.loopnet\.co\.uk)/", re.I)
+_CARD_BYTES = 512 * 1024
+
+
+def _loaded_photo(request, images):
+    # 只保存浏览器自身已加载完的响应句柄。切勿为截取卡片图片另发下载请求。
+    if request.resource_type == "image" and _ASSET.match(request.url) and len(images) < 200:
+        images[request.url] = request
+
+
+def _element_photo(page, card):
+    """响应缓存缺失时截取图片元素。前后均须无遮挡，DOM 重排或轮播换图即放弃。"""
+    from .listing_photo_capture import _IMAGE_STATE
+    index = card.get("photo_index", -1)
+    if index < 0:
+        return b""
+    image = page.locator("img").nth(index)
+    before = image.evaluate(_IMAGE_STATE, timeout=500)
+    if (not all(before.get(k) for k in ("visible", "complete", "uncovered"))
+            or before.get("src") != card["photo"] or browser.stop_requested()):
+        return b""
+    body = image.screenshot(type="jpeg", quality=90, scale="device", timeout=700)
+    if (browser.stop_requested() or image.evaluate(_IMAGE_STATE, timeout=500) != before
+            or card not in page.evaluate(_LIKING_JS, True)):
+        return b""
+    return body
+
+
+def _card_pixels(page, card, request):
+    if request is not None:
+        try:
+            response = request.response()
+            if (response and response.status == 200 and response.url == card["photo"]
+                    and int(response.headers.get("content-length", 0)) <= _CARD_BYTES):
+                body = response.body()
+                if body and len(body) <= _CARD_BYTES:
+                    return body
+        except Exception:
+            pass
+    return _element_photo(page, card)
+
+
+def _capture_cards(page, cards, images, city, state, limit):
+    """截取稳定挂牌的主图原始像素。卡片显示约 290px，整页裁切或放大会损失比对细节。"""
+    from .listing_photo_capture import _asset_key
+    if browser.stop_requested():
+        return
+    deadline = time.monotonic() + 3
+    captures = page.evaluate(_LIKING_JS, True)
+    by_url = {c["url"]: c for c in captures}
+    assets = Counter(_asset_key(c["photo"]) for c in captures if c.get("photo"))
+    used = {}
+    pending = []
+    remaining = 4 * 1024 * 1024
+    for card in cards:
+        if browser.stop_requested() or time.monotonic() >= deadline:
+            return  # 未完成整页查重时，不能将前面截取的图当作独有证据
+        current = by_url.get(card["url"], {})
+        src = current.get("photo")
+        if (not src or not _ASSET.match(src) or current.get("text") != card["text"]
+                or re.search(r"logo|avatar|headshot|placeholder|no[-_ ]?(photo|image)|sprite|\.svg\b", src, re.I)
+                or not _asset_key(src) or assets[_asset_key(src)] != 1):
+            continue
+        address = _parse_address(card["text"], city, state)
+        try:
+            body = _card_pixels(page, current, images.get(src))
+            if not body or len(body) > _CARD_BYTES:
+                continue
+            digest = hashlib.sha256(body).digest()
+            used[digest] = used.get(digest, 0) + 1
+            if (used[digest] > 1 or len(body) > remaining or not matches_location(address, city, state)
+                    or re.match(r"^\d+-\d+", address)):
+                continue
+            remaining -= len(body)
+            pending.append((digest, card, address, body))
+        except Exception:
+            continue  # 浏览器淘汰缓存或关闭页面时只放弃本图
+    for digest, card, address, body in pending:
+        if used[digest] == 1 and limit > 0:
+            card["_loopnet_card"] = {"url": card["url"], "address": address, "image": body}
+            limit -= 1
+
+
+def save_card_photo(cand, addr, record_id):
+    """只在核价和详情页身份检查后落盘，禁止异址、不同套间、园区共享图集串用。"""
+    from . import streetview
+    card = cand.pop("_loopnet_card", None)
+    if not isinstance(card, dict) or cand.get("shared_gallery") or cand.get("is_campus"):
+        return ""
+    source = card.get("address", "")
+    url = card.get("url", "")
+    image = card.get("image")
+    if (not isinstance(image, bytes) or len(image) > _CARD_BYTES or not image
+            or not re.fullmatch(r"https://www\.loopnet\.com/Listing/(?:[^/]+/)?\d+/", url, re.I)
+            or url != cand.get("listing_url") or not same_building(source, addr)
+            or (unit_key(source) and unit_key(source) != unit_key(addr))
+            or re.match(r"^\d+-\d+", source) or browser.stop_requested()):
+        return ""
+    try:
+        return streetview._save_photo(image, f"r{record_id}", 0, rendered=True) or ""
+    except (OSError, ValueError):
+        return ""
+
+
+_LISTING_IDS_JS = r"""() => {
+    const ids = new Map();
+    for (const a of document.querySelectorAll("a[href*='/Listing/' i]")) {
+        if (a.origin !== "https://www.loopnet.com" || a.username || a.password ||
+            a.closest('nav,footer,header,form,aside,[class*="recommend" i],[class*="similar" i],[class*="related" i]')
+            || !a.getClientRects().length || getComputedStyle(a).visibility !== "visible") continue;
+        const m = /^\/Listing\/(?:[^/]+\/)?(\d+)\/?$/i.exec(a.pathname);
+        if (!m) continue;
+        const url = a.origin + a.pathname;
+        const el = a.closest('article,li,[role="listitem"],[data-listing-id]') || a;
+        const distinct = [...el.querySelectorAll("a[href*='/Listing/' i]")].some(
+            b => b.origin + b.pathname !== url);
+        const text = distinct || el.querySelector("input,textarea,iframe,form") ? "" : el.innerText.trim().slice(0,1200);
+        if (!ids.has(m[1]) || text.length > ids.get(m[1]).text.length) ids.set(m[1], {id:m[1],url,text});
+    }
+    return [...ids.values()];
+}"""
+
+
+def _missing_card_ids(page, cards):
+    """完整地址是入选条件，不是统计条件。图片和文字链接按同一挂牌 ID 只计一次。"""
+    ids = page.evaluate(_LISTING_IDS_JS)
+    if not isinstance(ids, list):
+        return set()
+    ready = {urlsplit(c["url"]).path.rstrip("/").split("/")[-1] for c in cards}
+    missing = set()
+    for item in ids:
+        key = item.get("id") if isinstance(item, dict) else item
+        if isinstance(key, str) and key.isdigit() and key not in ready:
+            missing.add(key)
+            if isinstance(item, dict):
+                card_capture.missing(key, item)
+    return missing
+
+
 def search_candidates(city: str, state: str, price_min: int, price_max: int,
                       limit: int = 6, tag: str = "search", page: int = 1, *, _scheduled=False) -> dict:
     """直接打开搜索页，确认有挂牌后再解析分页。"""
@@ -543,11 +723,25 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         else:
             _throttle()
         page = browser.new_listing_page()
+        images = {}
+        page.on("requestfinished", lambda request: _loaded_photo(request, images))
         cards, meta = listing_access.search_page(page, "LoopNet", url, _LIKING_JS,
                                                  f"{tag}_loopnet")
         if not cards:
             if meta.get("blocked"):
                 _record_block()
+            elif (meta.get("http_status") == 200 and meta.get("retryable")
+                  and listing_access._search_path(page.url) == listing_access._search_path(url)):
+                missing = _missing_card_ids(page, cards)
+                if missing:
+                    marker = paginate.check(page, page_no)["page_ok"]
+                    if marker is False:
+                        return meta
+                    return {**meta, "status": "warn", "retryable": False, "parse_failed": True,
+                            "rescue_address_only": bool(marker or page_no == 1),
+                            "skipped_count": len(missing), "skipped_listing_ids": sorted(missing),
+                            "total_pages": _parse_total_pages(page),
+                            "message": f"LoopNet 第 {page_no} 页 {len(missing)} 条挂牌均未取得完整地址"}
             return meta
         final_url = urlsplit(str(page.url))
         if final_url.hostname not in {"www.loopnet.com", "loopnet.com"} or not final_url.path.startswith("/search/office-space/"):
@@ -559,6 +753,11 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
                     "message": f"LoopNet 第 {page_no} 页超出末页"
                                f"（站点回落到第 {info['actual']} 页）",
                     "candidates": [], **meta, "total_pages": max(page_no - 1, 0)}
+        missing = _missing_card_ids(page, cards)
+        try:
+            _capture_cards(page, cards, images, city, state, limit)
+        except Exception:
+            pass  # 图片是补充证据，不能影响本页候选提取
     except ReadDeferred:
         raise
     except Exception as e:
@@ -571,15 +770,18 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     for c in cards:
         addr = _parse_address(c.get("text", ""), city, state)
         if not addr:
+            ident = urlsplit(c["url"]).path.rstrip("/").split("/")[-1]
+            missing.add(ident)
+            card_capture.missing(ident, c)
             continue
         if CITY_STATE_ZIP.search(addr) and not matches_location(addr, city, state):
             outside += 1
             continue
         key = listing_key(addr)
-        if key in seen:
+        if key in seen or len(candidates) >= limit:
             continue
         seen.add(key)
-        card_text = c.get("text", "") or ""
+        card_text = _card_terms(c.get("text", "") or "")
         card_price = _parse_price(card_text)
         candidates.append({
             "address": addr,
@@ -587,26 +789,28 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             "raw_price": raw_quote(card_text),
             **_card_contact(c),
             "area": _parse_area(card_text),
-            "use_type": _card_use(card_text),
+            "use_type": _card_use(c.get("text", "")),
             # 面议仅描述卡片，详情页可能另有逐套间公开报价。
             "undisclosed": (not card_price) and (
                 "undisclosed" in card_text.lower()
                 or "contact for pricing" in card_text.lower()
                 or "rate upon request" in card_text.lower()),
             "listing_url": c["url"],
+            **({"_loopnet_card": c["_loopnet_card"]} if "_loopnet_card" in c else {}),
         })
-        if len(candidates) >= limit:
-            break
     msg = (f"LoopNet 第 {page_no}/{total_pages or '?'} 页采集到 {len(candidates)} 个候选房源"
            f"（区间 ${price_min}-${price_max}/月）"
            if candidates else
            f"LoopNet 第 {page_no} 页未解析到候选地址（卡片结构可能变化，已留档搜索页截图）")
-    filtered = bool(cards) and outside == len(cards)
+    skipped = len(missing)
+    filtered = not skipped and bool(cards) and outside == len(cards)
     if filtered:
         msg = f"LoopNet 第 {page_no} 页仅有异地挂牌，排除 {outside} 条"
     return {"status": "pass" if candidates else "warn", "message": msg, "filtered": filtered,
+            "rescue_address_only": bool(skipped and not candidates and (page_no == 1 or info["page_ok"])),
             "candidates": candidates, **meta,
-            "total_pages": total_pages, "page_ok": True}
+            "total_pages": total_pages, "page_ok": True, "skipped_count": skipped,
+            "skipped_listing_ids": sorted(missing), "parse_failed": bool(skipped and not candidates)}
 
 
 def candidates_from_urls(urls: list, *, fetch_detail=None) -> dict:
@@ -782,6 +986,7 @@ def fetch_broker_info(listing_url: str, *, screenshot=False, _scheduled=False) -
             info["screenshot"] = browser.shot(page, "manual_loopnet", pending_fonts=True)
         if not listing_access.same_detail(page.url, listing_url):
             return {**empty, "unverified_address": True}
+        loaded_photos.expect(page, info)
         return info
     except ReadDeferred:
         raise

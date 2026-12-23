@@ -18,7 +18,7 @@
 import re
 from urllib.parse import urlsplit
 
-from .. import browser
+from .. import loaded_photos, browser, card_capture
 from ..addrutil import CITY_STATE_ZIP, listing_parts, matches_location, same_building
 from ..terms_quality import raw_quote
 from .contact_quality import extract_profile_url
@@ -297,7 +297,8 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         pg = browser.new_listing_page()
         cards, meta = listing_access.search_page(pg, "CityFeet", url, _CARDS_JS,
                                                  f"{tag}_cityfeet")
-        if not cards:
+        if not cards and (meta.get("blocked") or not meta.get("retryable") or meta.get("http_status") != 200
+                          or listing_access._search_path(pg.url) != listing_access._search_path(url)):
             return meta
         # 分页条最大页码（?pgnum=N）。读不到会返回 0 → pipeline 会退化为逐页探测
         try:
@@ -320,6 +321,23 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             r.update(meta)
             r["total_pages"] = total      # 分页条是准的，直接把真值带给上层
             return r
+        # 公共列表解析器会略过没有邮编的卡片，保留已加载的同站卡片供截图核对。
+        try:
+            raw = pg.evaluate(_CARDS_JS)
+        except Exception:
+            raw = []
+        known = {c.get("url") for c in cards}
+        skipped = []
+        for item in raw if isinstance(raw, list) else []:
+            if not isinstance(item, dict):
+                continue
+            link = item.get("url") or ""
+            if (isinstance(link, str) and link not in known and cur == page_no
+                    and link.lower().startswith("https://www.cityfeet.com/cont/listing/")):
+                skipped.append(link)
+                card_capture.missing(link, item)
+        if not cards:
+            return {**meta, **card_capture.missing_fields(skipped, address_only=cur == page_no)}
     except Exception as e:
         return listing_access.navigation_error("CityFeet", e)
     finally:
@@ -329,6 +347,9 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     for c in cards:
         parsed = _parse_card(c.get("text", ""))
         addr = parsed["address"]
+        if not addr and c.get("url"):
+            skipped.append(c["url"])
+            card_capture.missing(c["url"], c)
         if not matches_location(addr, city, state):
             continue
         key = re.sub(r"[^a-z0-9]+", "", addr.lower())
@@ -354,6 +375,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
            f"（{city} {_PTYPE} 出租；价格以详情页为准）"
            if candidates else f"CityFeet 第 {page_no} 页未解析到候选")
     return {"status": "pass" if candidates else "warn", "message": msg,
+            **card_capture.missing_fields(skipped, address_only=bool(not candidates and cur == page_no)),
             "candidates": candidates, **meta, "total_pages": total,
             "page_ok": True}
 
@@ -383,6 +405,7 @@ def fetch_broker_info(listing_url: str) -> dict:
             detail["broker_url"] = extract_broker_url(pg, detail["agent"], listing_url)
         if not listing_access.same_detail(pg.url, listing_url):
             return {**info, "unverified_address": True}
+        loaded_photos.expect(pg, detail)
         return detail
     except Exception as e:
         return {**info, **listing_access.navigation_error("CityFeet", e)}

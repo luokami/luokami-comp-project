@@ -3,7 +3,7 @@ from contextlib import closing
 import re
 from urllib.parse import urlsplit
 
-from .. import browser, store
+from .. import browser, card_capture, store
 from ..addrutil import matches_location
 from . import commercialcafe as _cc
 from . import listing_access
@@ -152,7 +152,7 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
             if not denied and not cards and not _cc._blocked(body) and not empty:
                 cards = _read_cards(pg, seen, diagnostics)
                 body = (pg.evaluate("() => document.body.innerText") or "").lower()
-            shot = browser.shot(pg, f"{tag}_commercialsearch", pending_fonts=True)
+            shot = card_capture.shot(browser.shot, pg, f"{tag}_commercialsearch", pending_fonts=True)
             if denied:
                 yield denied
                 return
@@ -197,6 +197,7 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
                 parsed = _cc._parse_card(card.get("text", ""))
                 address = parsed["address"]
                 if not address:
+                    card_capture.missing(key, card)
                     continue
                 if not matches_location(address, city, state):
                     outside += 1
@@ -218,6 +219,7 @@ def search_pages(city: str, state: str, price_min: int, price_max: int,
                    "candidates": candidates, "screenshot": shot, "total_pages": estimate,
                    "page_ids": [("unresolved:" + key) if key in skipped else key for key in cards],
                    "page_ok": marker, "filtered": not candidates,
+                   "rescue_address_only": bool(skipped and not candidates and (number == 1 or marker or mode == "more")),
                    "skipped_count": len(skipped), "skipped_listing_ids": skipped}
             mode = pg.evaluate(_NEXT_JS, number + 1)
             if mode == "end":

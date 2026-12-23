@@ -55,9 +55,14 @@ indoor（室内）、other（其他）。subject 简短描述该原图的主要�
 或处于同一园区不够。街景仅见远处一小条楼体，或主体为道路和停车场时不要选。
 visible_number 仅填街景目标建筑上清晰可辨的门牌数字，看不清填空，不抄地址。
 source_numbers 仅列房源外观原图上清楚可见的门牌数字，看不清填空数组。
+先检查原图是否有多个可作为挂牌主体的独立楼体，特别是车道隔开的并排建筑，即使同品牌或看不清数字也填 multi_building=true。
+远处背景楼不算。不得把两个楼体的特征合并。
 同一园区的相册可能同时包含多个门牌。若原图只读到其他门牌，需人工复核，返回 suspect。
 
 每张街景必须独立判断，逐张写入 view_checks，再汇总 valid_views。不可将某一张的证据借给另一张。
+每个 view_checks 项都要填该角度独自确认目标楼的 confidence，取 0 到 1 的数字。
+只有此角度本身能明确辨认挂牌楼体、可指出具体而独特的对应结构且没有冲突，才可达到 0.95。
+不得复制整组置信度、经营判断分数，也不能因其他视角吻合而提高该角度分数。
 scene 只用以下英文值。facade 指可辨认的建筑正面、侧立面或转角，有足够的门窗、入口、屋顶等结构；
 wall 指局部墙面、空白侧墙、仅见墙缝或墙角；road 指道路、车道或停车场为主、目标过小；
 blocked 指树木、车辆等遮挡主体；other 指错楼或不确定。仅 facade 可入选。
@@ -103,8 +108,8 @@ entry 和 ground 分别如实描述可见入口与首层布局及遮挡，不得
               "entry":"入口特征","ground":"首层布局","sign":"营业或非办公用途标识原文，没有则留空",
               "visibility_limited":true或false,"confidence":0.0到1.0},
  "source_checks": [{"photo":1,"scene":"facade","subject":"主要拍摄对象"}],
- "view_checks": [{"view":1,"scene":"facade","source":[1],"feature":"具体结构","number":""},
-                 {"view":2,"scene":"wall","source":[],"feature":"仅见墙面","number":""}],
+ "view_checks": [{"view":1,"scene":"facade","source":[1],"feature":"具体结构","number":"","confidence":0.0到1.0},
+                 {"view":2,"scene":"wall","source":[],"feature":"仅见墙面","number":"","confidence":0.0到1.0}],
  "conclusion": "pass|reject|suspect",
  "listing_use": "office|non_office|unknown",
  "best_view": 1,
@@ -112,6 +117,7 @@ entry 和 ground 分别如实描述可见入口与首层布局及遮挡，不得
  "source_exteriors": [1],
  "visible_number": "",
  "source_numbers": [],
+ "multi_building": false,
  "confidence": 0.0到1.0,
  "reason": "一句话中文结论",
  "matched_features": ["吻合的特征1", "吻合的特征2"],
@@ -255,9 +261,14 @@ _PICK_VIEW_PROMPT = _VIEW_RULES + """
 如果建筑只是隔着车道和停车场的一小条远景，道路和天空占大部分，整组都不要选。
 同一拍摄点仅转动镜头且没有新增建筑特征时，只保留最清楚的一张。
 visible_number 只记录楼体或入口处清晰可辨的目标门牌数字，不抄地址，不猜测，模糊时填空字符串。
+每张图在 view_checks 独立填写：scene 为 facade、road、wall、blocked 或 other，
+feature 写可见结构，number 与 plate_location 只填本图读出的门牌和具体位置，看不清留空。
+confidence 是仅凭这一张图确认目标地址楼体的置信度，取 0 到 1 的数字。
+本图没有清晰可辨的门牌和对应立面时必须低于 0.95，不得复制其他角度的门牌或分数。
 只输出 JSON，不要多余文字：
 同时描述目标楼底层有无明显营业铺面，楼上服务机构不属于底层铺面。
 {"best": [1, 2], "visible_number": "", "reason": "一句话中文理由",
+ "view_checks":[{"view":1,"scene":"facade","feature":"可见结构","number":"","plate_location":"","confidence":0.0到1.0}],
  "business":{"view":1,"scope":"target|neighbor|unknown","use":"office|service|other|unknown",
  "ground_storefront":"present|absent|unknown","storefront_evidence":"",
  "entry":"可见入口","ground":"可见首层布局","sign":"招牌文字","confidence":0.0}}
@@ -368,8 +379,13 @@ def pick_best_streetviews(image_paths: list, limit: int = 1, address: str = "",
     if len(content) == 1:
         raise VisionError("没有可读取的街景图片")
     try:
-        text = _chat_content(content, 1200, street_selection=True)
+        text = _chat_content(content, 2000, street_selection=True)
         result = _extract_json(text)
+        # 该请求未提交挂牌照片，即使模型返回 source，也不能据此免去本角度门牌核对。
+        checks = result.get("view_checks")
+        for check in checks if isinstance(checks, list) else ():
+            if isinstance(check, dict):
+                check.pop("source", None)
         best = result.get("best")
         indices = _view_indices(best, valid)
         if not isinstance(best, list) or (best and not indices):
@@ -509,13 +525,48 @@ def _chat_content(content: list, max_tokens: int, *, street_selection=False) -> 
     raise VisionError("识图回答已达到输出上限，未生成完整结果")
 
 
+def _read_buildings(photos, originals):
+    """独立读门牌，不传地址、街景或上次模型结论。保留小字细节。"""
+    from PIL import Image, ImageOps
+    content = [dict(type="text", text=(
+        '逐栋盲读挂牌外观原图。放大检查每栋首层入口上方的小数字。仅记录固定在楼上的清晰街道门牌，'
+        '模糊留空，不能推算。排除招租牌、电话、套间号、背景楼。分别描述每栋位置、门牌位置和该栋独有的立面特征、'
+        '首层招牌。只输出 JSON {"buildings":[{"photo":1,"number":"","position":"","plate_location":"","facade":""}]}'))]
+    for index in sorted(originals):
+        with Image.open(photos[index - 1]) as im:
+            image = ImageOps.exif_transpose(im).convert("RGB")
+            image.thumbnail((2048, 1536))
+        w, h = image.size
+        parts = [("全景", image)]
+        for label, x in (("左", 0), ("右", .45)):
+            tile = image.crop((int(w*x), int(h*.42), int(w*(x+.55)), int(h*.88)))
+            parts.append((label+"侧入口放大，仅辅助读数，勿重复计楼",
+                          tile.resize((tile.width*2, tile.height*2), Image.Resampling.LANCZOS)))
+        for label, part in parts:
+            buf = io.BytesIO()
+            part.save(buf, "JPEG", quality=95)
+            url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+            content.extend([dict(type="text", text=f"原图{index}{label}"),
+                            dict(type="image_url", image_url={"url": url})])
+    rows = _extract_json(_chat_content(content, 1200, street_selection=True)).get("buildings")
+    return [row for row in rows if isinstance(row, dict) and type(row.get("photo")) is int
+            and row["photo"] in originals] if isinstance(rows, list) else []
+
+
+def _multi_building(result, numbers):
+    return (result.get("multi_building") is True or len(numbers) > 1 or
+            bool(re.search(r"两栋|多栋|两幢|两座楼|并排.{0,4}楼|相邻.{0,8}楼体",
+                           str([result.get(k) for k in ("source_checks", "matched_features", "reason")]))))
+
+
 def compare_images(street_views: list, listing_photos: list, address: str = "",
-                   *, shared_gallery: bool = False) -> dict:
+                   *, shared_gallery: bool = False, blind: bool = False, building_rows=None) -> dict:
     """一次视觉比对同时返回判定、首选街景及可展示同一建筑的全部角度。"""
     if not config.DEEPSEEK_API_KEY:
         raise RuntimeError(
             "未配置 DEEPSEEK_API_KEY（请在环境变量或 data/config.json 中配置后重启服务）")
-    prompt = _view_prompt(_PROMPT, address)
+    # 盲测只对模型隐藏地址，返回后的门牌冲突仍用真实地址校验。
+    prompt = _view_prompt(_PROMPT, "" if blind else address)
     if shared_gallery:
         # 同园区多楼相册先盲读，再在本地核对地址，防止模型把已知门牌复制到所有角度。
         prompt = _PROMPT + (
@@ -542,17 +593,71 @@ def compare_images(street_views: list, listing_photos: list, address: str = "",
             content.append({"type": "image_url", "image_url": {"url": url}})
         if not n:
             raise ValueError("街景和房源照片必须各有至少一张有效图片")
-    text = _chat_content(content, 3000, street_selection=True)
-    if not text.strip():
-        raise ValueError("模型返回空内容（推理 token 耗尽限额，已重试仍失败）")
-    result = _extract_json(text)
+    result = {}
+    if building_rows is None:
+        text = _chat_content(content, 3000, street_selection=True)
+        if not text.strip():
+            raise ValueError("模型返回空内容（推理 token 耗尽限额，已重试仍失败）")
+        result = _extract_json(text)
+    number = re.match(r"^\s*(\d+)\s+(?![-–])", address or "")
+    raw_numbers = result.get("source_numbers")
+    raw_numbers = raw_numbers if isinstance(raw_numbers, list) else [raw_numbers]
+    numbers = {str(v).strip() for v in raw_numbers if re.fullmatch(r"[0-9]{1,10}", str(v).strip())}
+    result["source_numbers"] = sorted(numbers)
+    if building_rows is not None or _multi_building(result, numbers):
+        result["multi_building"] = True
+        rows = _read_buildings(listing_photos, originals) if not building_rows else building_rows
+        result["buildings"] = rows
+        matches = [row for row in rows if number and str(row.get("number")).strip() == number[1]]
+        if (len(matches) != 1 or matches[0].get("photo") not in originals
+                or not all(isinstance(matches[0].get(k), str) and matches[0][k].strip()
+                                        for k in ("position", "plate_location", "facade"))
+                or (numbers and number[1] not in numbers) or _number_conflict(address, result)):
+            result.update(conclusion="suspect", best_view=0, valid_views=[], business={},
+                          reason="多栋楼原图未能唯一锁定目标门牌，需复核")
+            return result
+        target = matches[0]
+        descriptor = {k: target[k] for k in ("photo", "position", "facade")}
+        if blind or shared_gallery:
+            for field in ("position", "facade"):
+                descriptor[field] = re.sub(r"\d+", "…", descriptor[field])
+        # 重新比对，不继承初筛选出的楼体、街景或商户。
+        content[0] = dict(type="text", text=prompt + (
+            "\n原图盲读已锁定唯一目标楼体：" + json.dumps(descriptor, ensure_ascii=False) +
+            "。仅比较该楼。按其独有立面确定街景对应楼体，不以左右顺序代替结构核实。"
+            "在每项view_checks和business增加target_photo（原图编号）、target_position（原图位置原样填写）。"
+            "这两个字段表示对应关系，不表示在街景看到门牌。只报告对应楼首层实际看见的店面、入口和招牌，"
+            "不得将邻楼、楼上或仅原图出现的商户当作街景证据。无法归属判suspect。"))
+        focused = _extract_json(_chat_content(content, 3000, street_selection=True))
+        def bound(item):
+            return (isinstance(item, dict) and type(item.get("target_photo")) is int
+                    and item["target_photo"] == target["photo"]
+                    and item.get("target_position") == descriptor["position"])
+        checks = focused.get("view_checks")
+        for item in checks if isinstance(checks, list) else ():
+            if isinstance(item, dict) and (not bound(item) or target["photo"] not in
+                                           _view_indices(item.get("source"), originals)):
+                item["scene"] = "other"
+        focused.update(multi_building=True, buildings=rows, target_building=target)
+        final = _finish_comparison(focused, originals, sent, address, shared_gallery)
+        business = final.get("business")
+        if final.get("conclusion") == "pass" and (
+                not bound(business) or business.get("scope") != "target"
+                or type(business.get("view")) is not int or business["view"] not in final["valid_views"]
+                or target["photo"] not in final["source_exteriors"]):
+            final.update(conclusion="suspect", best_view=0, valid_views=[], business={},
+                         reason="多栋楼首层证据未绑定目标楼或有效街景")
+        return final
+    return _finish_comparison(result, originals, sent, address, shared_gallery)
+
+
+def _finish_comparison(result, originals, sent, address, shared_gallery):
     for field in ("matched_features", "key_differences"):
         values = result.get(field)
         result[field] = [v for v in values if isinstance(v, str) and v.strip()] if isinstance(values, list) else []
     if not isinstance(result.get("reason"), str):
         result["reason"] = ""
     best = result.get("best_view")
-    # 旧响应只有 best_view，不能默认其他角度也有效。显式空名单不能回退为首图。
     views = _view_indices(result.get("valid_views", [best]), sent)
     conclusion = result.get("conclusion")
     conflict = _number_conflict(address, result)

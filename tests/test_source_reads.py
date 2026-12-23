@@ -34,15 +34,15 @@ class ScheduledTests(unittest.TestCase):
         self.result(self.read(fetch, key))["spaces"].clear()
         self.assertEqual(len(self.result(self.read(fetch, key))["spaces"]), 1)
         fetch.assert_called_once()
-        self.now += 5
+        self.now += 6.25
         self.result(self.read(fetch, detail_key("https://crexi.com/a?unit=2")))
         self.now += 301
         self.result(self.read(fetch, key))
         self.assertEqual(fetch.call_count, 3)
 
     def test_list_and_detail_obey_same_site_minimum_start_gap(self):
-        for site, gap in (("crexi", 5), ("commercialcafe", 5), ("commercialsearch", 5),
-                          ("cityfeet", 6), ("cbre", 4), ("officespace", 2), ("loopnet", 12)):
+        for site, gap in (("crexi", 6.25), ("commercialcafe", 6.25), ("commercialsearch", 6.25),
+                          ("cityfeet", 7.5), ("cbre", 5), ("officespace", 2.5), ("loopnet", 15)):
             with self.subTest(site=site):
                 self.now += 15
                 self.result(self.read(lambda: {"status": "pass"}, site=site))
@@ -58,7 +58,7 @@ class ScheduledTests(unittest.TestCase):
         key = ("page", "city", 1)
         fetch = Mock(side_effect=[{"status":"fail"}, {"status":"pass", "candidates":[{"address":"A"}]}])
         self.result(self.read(fetch, key))
-        self.now += 5
+        self.now += 6.25
         self.result(self.read(fetch, key))["candidates"].clear()
         self.assertEqual(self.result(self.read(fetch, key))["candidates"][0]["address"], "A")
         self.assertEqual(fetch.call_count, 2)

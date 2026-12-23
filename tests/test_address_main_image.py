@@ -42,7 +42,8 @@ class AddressMainImageTests(unittest.TestCase):
                 patch.object(streetview,"_google_blocked",return_value=False), \
                 patch.object(streetview,"stop_requested",return_value=False), \
                 patch.object(streetview,"_side_view") as side:
-            self.assertEqual(streetview._capture_street_views(page,"123 Main St","test",max_views=1),[])
+            with self.assertRaises(streetview.PlaywrightTimeout):
+                streetview._capture_street_views(page,"123 Main St","test",max_views=1)
             side.assert_not_called()
 
     def test_single_view_without_ai(self):

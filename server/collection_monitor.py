@@ -56,12 +56,17 @@ class CollectionMonitor:
                     row["source_read_operations"] += 1
                     row["successful_read_operations"] += event.get("outcome") == "success"
                     row["failed_read_operations"] += event.get("outcome") == "failure"
+            elif stage == "photo_cache" and event.get("cache_hit"):
+                row["photo_cache_hits"] += 1
+                for key in ("origin_original", "origin_rendered"):
+                    row["photo_" + key] += int(event.get(key) or 0)
             elif stage == "photo_request":
                 row["photo_http_attempts"] += 1
                 row["photo_http_200"] += event.get("http_status") == 200
                 row["photo_attempt_failures"] += event.get("outcome") == "failure"
             elif stage == "photo_summary":
-                for key in ("extracted_count", "request_count", "saved_count", "valid_count"):
+                for key in ("extracted_count", "request_count", "saved_count", "valid_count",
+                            "cache_misses", "card_count", "missing_count", "local_count"):
                     row["photo_" + key] += int(event.get(key) or 0)
                 if not event.get("valid_count") and event.get("outcome") != "cancelled":
                     alerts.append(("no_source_photos", source, event.get("record_id")))
@@ -89,7 +94,9 @@ class CollectionMonitor:
             self._records[row["id"]] = item
             self._last_activity = self._clock()
         if item["conclusion"] == "通过" and display_photos is not None and display_photos < 3:
-            self.alert("approved_below_three_images", item["source"], record_id=row["id"])
+            from .photo_policy import high_confidence_photo
+            if not high_confidence_photo(row):
+                self.alert("approved_below_three_images", item["source"], record_id=row["id"])
         self.flush()
 
     def check_idle(self, *, running=True, threshold=300):

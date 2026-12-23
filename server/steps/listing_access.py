@@ -4,7 +4,7 @@ import time
 from copy import deepcopy
 from urllib.parse import urlsplit
 
-from .. import browser
+from .. import browser, card_capture
 
 
 def manual_details(urls, fetch, *, client, screenshot=False, detail_loaded=False, accept=None):
@@ -282,7 +282,7 @@ def search_page(page, site, url, cards_js, tag):
                 error = failure(f"{site} 未能读取房源卡片，页面加载超时或结构已更改", retryable=True)
     if browser.stop_requested():
         return [], failure(f"{site} 任务已终止")
-    result = {"http_status": status, "screenshot": browser.shot(page, tag, pending_fonts=True) or ""}
+    result = {"http_status": status, "screenshot": card_capture.shot(browser.shot, page, tag, pending_fonts=True) or ""}
     if error:
         # 只展示程序构造的搜索链接，不记录站点跳转后附带的会话参数。
         error["message"] += f"。搜索页 {url}"

@@ -16,7 +16,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from . import config, proxy_runtime
+from . import config, loaded_photos, proxy_runtime
 
 # 每个线程各自持有 Playwright 驱动与 context：
 #   Playwright Sync API 的对象绑定创建它的线程，跨线程用会直接报错；
@@ -718,6 +718,15 @@ class ReadDeadlineExceeded(RuntimeError):
     pass
 
 
+class NetworkRecoveryFailed(RuntimeError):
+    """连接故障且网络未能恢复。仅保留安全的错误码，不转发浏览器原文。"""
+
+    def __init__(self, error=None):
+        super().__init__("网络连接失败，未能完成读取")
+        self.network_code = next((code for code in proxy_runtime._NETWORK_ERRORS
+                                  if code in str(error)), None)
+
+
 def _read_remaining():
     scope = getattr(_tls, "read_scope", None)
     if not scope or scope.get("paused"):
@@ -864,7 +873,7 @@ def read_with_recovery(read):
         if not recovered:
             if result is not None and not _tls.navigation_error:
                 return result
-            raise RuntimeError("网络连接失败，未能完成读取") from None
+            raise NetworkRecoveryFailed(error) from None
         # 同一路由只额外重读一次；路由变化也受总次数约束。
         if proxy_runtime.generation() == version:
             retried_version = version
@@ -930,7 +939,7 @@ def new_page_in(profile_name: str, *, standard_edge: bool = False):
             else:
                 _minimize_chrome_window(getattr(ctx, "_hidden_pids", set()))
             extra[profile_name] = ctx
-            return page
+            return loaded_photos.watch(page)
         except Exception:
             try:
                 ctx.close()
@@ -957,7 +966,7 @@ def new_page_in(profile_name: str, *, standard_edge: bool = False):
         extra[profile_name] = ctx
         page = ctx.new_page()
         _minimize_chrome_window(getattr(ctx, "_hidden_pids", set()))
-        return page
+        return loaded_photos.watch(page)
     last = None
     for attempt in range(2):
         if st.pw is None:
@@ -976,7 +985,7 @@ def new_page_in(profile_name: str, *, standard_edge: bool = False):
             extra[profile_name] = ctx
             _minimize_context(ctx, d)
             block_translate(page)
-            return page
+            return loaded_photos.watch(page)
         except Exception as e:
             last = e
             _stop_pw()                 # 驱动大概率已死，重启后再试一次
@@ -1301,12 +1310,13 @@ def new_page():
         page = context.new_page()
     _minimize_context(context)
     block_translate(page)
-    return page
+    return loaded_photos.watch(page)
 
 
 def safe_close(page) -> None:
     """关闭页面，失败不抛。连接已断时 finally 里裸 close() 会抛
     TargetClosedError，顶掉步骤原本的降级返回值、把整个任务带崩。"""
+    loaded_photos.before_close(page)
     try:
         page.close()
     except Exception:

@@ -5,6 +5,14 @@
 <title>邮箱中间池</title>
 <style>
 body{font:15px "Segoe UI","Microsoft YaHei",sans-serif;background:#f6f7fb;color:#172033;margin:0}main{max-width:1050px;margin:30px auto;padding:0 20px}section{background:white;border:1px solid #e6e8ef;border-radius:12px;padding:22px;margin:18px 0}a{color:#4f46e5}h1{margin-bottom:8px}p{line-height:1.7;color:#526075}label{display:block;margin:15px 0}input:not([type=checkbox]){display:block;width:100%;box-sizing:border-box;padding:10px;margin-top:7px;border:1px solid #cfd4e0;border-radius:6px}button{padding:9px 16px;background:#4f46e5;color:white;border:0;border-radius:6px;cursor:pointer;margin-right:8px}button:disabled{opacity:.5}table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:10px;border-bottom:1px solid #e6e8ef;overflow-wrap:anywhere}#message{white-space:pre-wrap}#summary{font-weight:600}.scroll{overflow:auto}small{color:#526075}
+.embedded main{display:flow-root;max-width:none;margin:0;padding:0}
+.embedded main>a,.embedded h1,.embedded main>small{display:none}
+.embedded main>p{margin:0 0 12px}
+.embedded section{margin:0 0 16px;border-radius:14px}
+.embedded h2{font-size:17px;margin:0 0 12px}
+.embedded .scroll{max-height:620px}
+.embedded table{min-width:820px}
+.embedded th{position:sticky;top:0;background:#f6f7fb}
 </style>
 <main>
 <a href="/">← 返回采集程序</a>
@@ -120,6 +128,30 @@ el('next').onclick=()=>{offset+=limit;selected.clear();refresh().catch(message);
 el('selectAll').onchange=()=>{for(const item of currentItems.filter(selectable))el('selectAll').checked?selected.add(item.email):selected.delete(item.email);refresh().catch(message);};
 el('importSelected').onclick=()=>importBatch([...selected]);
 el('retry').onclick=async()=>{try{const d=await request('/retry','POST',{});message('已恢复 '+d.retried+' 个邮箱，请选择后手动导入，或启用自动导入。');await refresh();}catch(e){message(e);}};
-loadSettings().catch(message);refresh().catch(message);setInterval(()=>refresh().catch(message),5000);
+const frame=window.frameElement?.id==='emailPoolFrame'?window.frameElement:null;
+let pollTimer;
+function syncPolling(){
+  const visible=!document.hidden && (!frame || frame.parentElement.classList.contains('active'));
+  if(!visible){
+    clearInterval(pollTimer);
+    pollTimer=undefined;
+    return;
+  }
+  if(pollTimer!==undefined)return;
+  const tick=()=>{if(!importing) refresh().catch(message);};
+  tick();
+  pollTimer=setInterval(tick,5000);
+}
+if(frame){
+  document.body.classList.add('embedded');
+  const main=document.querySelector('main');
+  new ResizeObserver(()=>{
+    if(main.offsetHeight) frame.style.height=main.offsetHeight+'px';
+  }).observe(main);
+  new MutationObserver(syncPolling).observe(frame.parentElement,{attributeFilter:['class']});
+}
+document.addEventListener('visibilitychange',syncPolling);
+loadSettings().catch(message);
+syncPolling();
 </script>
 </html>

@@ -41,7 +41,20 @@ def _capture(request, output):
         temporary.write_text(json.dumps(packet, ensure_ascii=False), encoding="utf-8")
         temporary.replace(output)
 
+    started = request.get("started", time.monotonic())
+    # 旧版父服务仍可能按 90 秒启动，不能让新子进程自行延长这一轮。
+    sv._worker_deadline = request.get("deadline", started + 90)
+
+    def phase(name):
+        packet.setdefault("phases", []).append([name, round(time.monotonic() - started, 3)])
+        try:
+            checkpoint()
+        except OSError:
+            pass  # 诊断写入失败不干扰正常采图。
+
+    sv._capture_phase = phase
     sv._capture_checkpoint = checkpoint
+    phase("network_ready_check")
     try:
         route = request["route"]
         if route:
@@ -65,6 +78,7 @@ def _capture(request, output):
                                           "网络路径尚未通过验证", *proxy_runtime._NETWORK_ERRORS)
                         if safe in str(exc)), f"采图异常（{type(exc).__name__}）")
         result = _failure("capture_error", photos, message)
+    phase("finish")
     packet["result"] = result
     checkpoint()
     browser.close_current()

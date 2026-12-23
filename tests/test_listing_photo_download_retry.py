@@ -45,15 +45,23 @@ class ListingPhotoDownloadRetry(unittest.TestCase):
         self.assertEqual(result, ["photo1.jpg", "photo3.jpg"])
         self.assertEqual([c.args[0] for c in self.get.call_args_list], ["a", "a", "b", "b", "c", "d"])
 
-    def test_no_retry_for_denials_bad_images_or_local_errors(self):
-        for failure in (self.response(403), self.response(429), self.response(404), self.response(size=900),
-                        ValueError("private token"), sv.httpx.ProxyError("HTTP 403 denied")):
+    def test_bad_images_or_local_errors_can_continue_without_retry(self):
+        for failure in (self.response(404), self.response(size=900), ValueError("private token")):
             with self.subTest(failure=type(failure).__name__):
                 self.get.reset_mock()
                 self.get.side_effect = [failure, self.response()]
                 self.assertEqual(sv.download_photo_urls(["a", "b"], "r1"), ["photo1.jpg"])
                 self.assertEqual(self.get.call_count, 2)
         self.assertNotIn("private", self.output.getvalue())
+
+    def test_denials_stop_remaining_assets_even_without_a_source_slot(self):
+        for status in (403, 429):
+            for failure in (self.response(status), sv.httpx.ProxyError(f"HTTP {status} denied")):
+                with self.subTest(status=status, failure=type(failure).__name__):
+                    self.get.reset_mock()
+                    self.get.side_effect = [failure, self.response()]
+                    self.assertEqual(sv.download_photo_urls(["a", "b"], "r1"), [])
+                    self.get.assert_called_once()
 
     def test_stop_during_first_read_skips_retry_and_remaining_urls(self):
         def interrupted(*args, **kwargs):

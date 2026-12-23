@@ -40,6 +40,10 @@ class ExcelPhotoTests(unittest.TestCase):
             dict(id=37, source="cbre", address="C",
                  screenshots=[self.photo("r37_maps_1_-2_45_pano_1.png", 21)]),
         ]
+        # 旧截图没有逐角度同楼证据，只有明确选中后才应完整导出。
+        for record in records:
+            record["quality"] = {"street_export": {Path(p).name: True for p in record["screenshots"]
+                                 if excel_export.is_street_photo(Path(p).name) and Path(p).is_file()}}
         with patch.object(excel_export, "start_photo_backfill_async") as backfill, \
              patch.object(excel_export.store, "list_records", return_value=[]):
             file = excel_export.export_records(records, out_path=str(self.root / "export.xlsx"))
@@ -51,7 +55,7 @@ class ExcelPhotoTests(unittest.TestCase):
         wb = load_workbook(file)
         self.addCleanup(wb.close)
         ws = wb.active
-        self.assertIn("旧版街景", ws["J2"].comment.text)
+        self.assertIn("人工选定", ws["J2"].comment.text)
         self.assertEqual(ws["P1"].value, "房源照片7")
         self.assertEqual(ws["Q1"].value, "查重截图1")
         self.assertEqual(ws["S2"].value, "CBRE")
@@ -96,7 +100,7 @@ class ExcelPhotoTests(unittest.TestCase):
         target = f"r{rid}_maps_review_1_2_90_id_123.png"
         originals = [self.photo(road, 0), self.photo(target, 1)]
         store.update_record(rid, screenshots=originals, quality={"terms": {"area_sf": 350}})
-        self.assertEqual(run.api_records()[0]["street_views"], {road: True, target: False})
+        self.assertEqual(run.api_records()[0]["street_views"], {road: False, target: False})
         for extra in ("r2_maps_125.png", f"r{rid}_maps_error_123.png", "../test.png"):
             with self.assertRaises(run.HTTPException):
                 run.api_street_views(rid, {"choices": {road: False, target: True, extra: True}})

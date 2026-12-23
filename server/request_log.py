@@ -10,13 +10,15 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import config
+from .feed_sites import DOMAINS, source_of_url
 
 _context = ContextVar("request_log", default=("", "", None, None))
 _lock = threading.Lock()
 _MAX_BYTES = 5 * 1024 * 1024
 _COUNTS = ("extracted_count", "request_count", "saved_count", "valid_count", "candidate_count",
-           "unique_count", "image_index", "page")
-_SOURCES = {"crexi", "cbre", "commercialcafe", "commercialsearch", "loopnet", "cityfeet", "officespace"}
+           "unique_count", "image_index", "page", "origin_original", "origin_rendered",
+           "cache_hits", "cache_misses", "card_count", "local_count", "missing_count")
+_SOURCES = set(DOMAINS)
 
 
 @contextmanager
@@ -43,12 +45,7 @@ def sanitized_url(url):
 
 
 def source_of(url):
-    try:
-        host = (urlsplit(url or "").hostname or "").removeprefix("www.")
-        name = host.removesuffix(".com")
-        return name if host.endswith(".com") and name in _SOURCES else ""
-    except (ValueError, TypeError, AttributeError):
-        return ""
+    return source_of_url(url)
 
 
 def classify_error(*, status=None, exception=None, result=None):

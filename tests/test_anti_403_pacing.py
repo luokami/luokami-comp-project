@@ -33,26 +33,26 @@ class Anti403PacingTests(unittest.TestCase):
         self.assertEqual(VENDOR_OF["commercialcafe"], "yardi")
         self.assertEqual(VENDOR_OF["commercialsearch"], "yardi")
 
-        # LoopNet 开始后，同厂商 CityFeet 必须遵守 CoStar 5 秒间隔；Crexi 不受影响
+        # 同厂商 CityFeet 遵守 CoStar 的起始间隔，Crexi 不受影响。
         self.finish(policy.scheduled("loopnet", lambda: {"status": "pass"}, lambda: False))
         cf_reader = policy.scheduled("cityfeet", lambda: {"address": "A"}, lambda: False)
         wait = next(cf_reader)
         self.assertEqual(wait.reason, "同厂商排队")
-        self.assertEqual(wait.resume_at, self.now + 5.0)
+        self.assertEqual(wait.resume_at, self.now + 6.25)
         self.assertEqual(
             self.finish(policy.scheduled("crexi", lambda: {"address": "B"}, lambda: False))["address"],
             "B",
         )
-        self.now += 5.0
+        self.now += 6.25
         self.assertEqual(self.finish(cf_reader)["address"], "A")
 
-        # CommercialCafe 开始后，同厂商 CommercialSearch 必须遵守 Yardi 4.5 秒间隔
+        # CommercialCafe 和 CommercialSearch 共享 Yardi 的起始间隔。
         self.finish(policy.scheduled("commercialcafe", lambda: {"status": "pass"}, lambda: False))
         cs_reader = policy.scheduled("commercialsearch", lambda: {"address": "C"}, lambda: False)
         wait_y = next(cs_reader)
         self.assertEqual(wait_y.reason, "同厂商排队")
-        self.assertEqual(wait_y.resume_at, self.now + 4.5)
-        self.now += 4.5
+        self.assertEqual(wait_y.resume_at, self.now + 5.625)
+        self.now += 5.625
         self.assertEqual(self.finish(cs_reader)["address"], "C")
 
     def test_cooling_source_does_not_consume_vendor_gap(self):

@@ -1,35 +1,169 @@
 """领取候选时略过正在冷却的来源，保留原候选且不消耗业务记录。"""
 import queue
 import time
-from collections import deque
+from collections import Counter, deque
+from itertools import chain
+
+from .shared_pacing import VENDOR_OF
+from .feed_sites import LABELS
+
+
+_NAMES = LABELS
+_VERIFY_BURST = 3
 
 
 class SourceQueue:
-    def __init__(self, recovery, default_source, maxsize=60, *, queue_factory=queue.Queue):
+    def __init__(self, recovery, default_source, maxsize=60, *, queue_factory=queue.Queue, track=False):
         self._ready = queue_factory(maxsize=maxsize)
         self._recovery = recovery
         self._default_source = default_source
         self._deferred = deque()
+        self._inflight = Counter()
+        self._track = track
         self._read_after = {}
+        self._turn = 0
+        self._last_pick = {}
+        self._verified_streak = 0
 
     def defer(self, candidate, *, read_after=0):
         with self._ready.not_empty:
             if read_after:
-                source = (candidate.get("source") or self._default_source).strip().lower()
+                source = self._source(candidate)
                 self._read_after[source] = max(self._read_after.get(source, 0), read_after)
             self._deferred.append(candidate)
             self._ready.not_empty.notify()
 
-    def _waiting(self, source, item):
-        if "_preloaded_detail" in item or item.get("detail_loaded"):
-            return False
-        if self._recovery.read_busy(source):
-            return True
-        if self._recovery.peek(source) is not None:
-            return True
-        # 预读结束的房源可继续核价、读图、查地址，不为下一次站点请求等待。
-        return (self._read_after.get(source, 0) > time.monotonic()
-                and item.get("listing_url") and not getattr(item.get("_queued"), "resume", False))
+    def _source(self, item):
+        return (item.get("source") or self._default_source).strip().lower()
+
+    @staticmethod
+    def _can_verify(item):
+        return bool(item.get("_verification_ready") or item.get("detail_loaded")
+                    or getattr(item.get("_queued"), "resume", False)
+                    or ("_preloaded_detail" in item and (item.get("address") or item.get("listing_url"))))
+
+    def _reason(self, source, item, local, states):
+        gate = item.get("_round_ready")
+        if (local or item.get("_awaiting_round")) and gate is not None and not gate.is_set():
+            return "等合并"
+        # 未预读的候选可在跨源核对期间先读取详情，已读完的无需重新占用站点。
+        if local or "_preloaded_detail" in item:
+            return ""
+        if source not in states:
+            if self._recovery.peek(source) is not None:
+                states[source] = "冷却"
+            elif self._recovery.read_busy(source):
+                states[source] = "同站或同厂商忙" if source in VENDOR_OF else "同站忙"
+            else:
+                states[source] = ""
+        if states[source]:
+            return states[source]
+        if item.get("listing_url") and self._read_after.get(source, 0) > time.monotonic():
+            return "冷却"
+        return ""
+
+    def source_depth(self, source):
+        source = source.strip().lower()
+        with self._ready.mutex:
+            return sum(1 for item in chain(self._deferred, self._ready.queue)
+                       if item is not None and self._source(item) == source)
+
+    def outstanding(self, source):
+        """翻页要算上已领走但尚未处理完的候选，防止工人刚取走就补满。"""
+        with self._ready.mutex:
+            return self._inflight[source] + sum(
+                1 for item in chain(self._deferred, self._ready.queue)
+                if item is not None and self._source(item) == source)
+
+    def claims(self, cancelled, producer_done):
+        while not cancelled():
+            try:
+                item = self.get(timeout=2)
+            except queue.Empty:
+                if producer_done.is_set() and self.empty():
+                    return
+                continue
+            if item is None:
+                return
+            source = self._source(item)
+            try:
+                yield item
+            finally:
+                if self._track:
+                    with self._ready.mutex:
+                        self._inflight[source] -= 1
+
+    def available_slots(self):
+        """可立即核查的条数，加上可并行预读的独立站点数。"""
+        local_count, lanes, states = 0, set(), {}
+        with self._ready.mutex:
+            for item in chain(self._deferred, self._ready.queue):
+                if item is None:
+                    continue
+                source = self._source(item)
+                local = self._can_verify(item)
+                if self._reason(source, item, local, states):
+                    continue
+                if local:
+                    local_count += 1
+                elif not self._recovery.failure(source):
+                    lanes.add(VENDOR_OF.get(source, source))
+        return local_count + len(lanes)
+
+    def wait_summary(self):
+        """只读快照。不要把候选地址、外部异常和链接写入工人提示。"""
+        groups, states = {}, {}
+        with self._ready.mutex:
+            for item in chain(self._deferred, self._ready.queue):
+                if item is None:
+                    continue
+                source = self._source(item)
+                reason = self._reason(source, item, self._can_verify(item), states) or "可领取"
+                groups.setdefault(reason, Counter())[_NAMES.get(source, "其他")] += 1
+        if not groups:
+            return "候选队列为空，等待列表返回"
+        parts = []
+        for reason, counts in groups.items():
+            if reason in ("等合并", "可领取"):
+                parts.append(f"{reason} {sum(counts.values())} 条")
+            else:
+                parts.append(reason + " " + "、".join(f"{name} {n}条" for name, n in counts.items()))
+        return "，".join(parts)
+
+    def _pick(self):
+        """锁内评估。先选可核验候选，每连续三条后给详情预读一次机会。"""
+        ready = self._ready
+        states, best = {}, {}
+        # 先停放暂不可领取的候选，避免占满就绪区。延期区由上游按 source_depth 限制。
+        for _ in range(len(ready.queue)):
+            item = ready.queue[0]
+            if item is not None and self._reason(self._source(item), item, self._can_verify(item), states):
+                self._deferred.append(ready.queue.popleft())
+                ready.not_full.notify()
+            else:
+                ready.queue.rotate(-1)
+        for items in (self._deferred, ready.queue):
+            for index, item in enumerate(items):
+                if item is None:
+                    if not best:
+                        return items, index
+                    break
+                source = self._source(item)
+                local = self._can_verify(item)
+                if items is self._deferred and self._reason(source, item, local, states):
+                    continue
+                # 同一优先级内轮换来源，同一来源保留候选顺序。
+                last = self._last_pick.get((local, source), 0)
+                if local not in best or last < best[local][0]:
+                    best[local] = (last, source, items, index)
+        if not best:
+            return None
+        local = True in best and (False not in best or self._verified_streak < _VERIFY_BURST)
+        _, source, items, index = best[local]
+        self._turn += 1
+        self._last_pick[local, source] = self._turn
+        self._verified_streak = self._verified_streak + 1 if local else 0
+        return items, index
 
     def put(self, item, block=True, timeout=None):
         return self._ready.put(item, block, timeout)
@@ -49,26 +183,15 @@ class SourceQueue:
         ready = self._ready
         with ready.not_empty:
             while True:
-                # 把旧页中已排入的冷却候选移出有界就绪区，健康源仍能入队。
-                for _ in range(len(ready.queue)):
-                    item = ready.queue.popleft()
-                    source = ((item or {}).get("source") or self._default_source).strip().lower()
-                    if item is not None and self._waiting(source, item):
-                        self._deferred.append(item)
-                        ready.not_full.notify()
-                    else:
-                        ready.queue.append(item)
-                for items in (self._deferred, ready.queue):
-                    for index, item in enumerate(items):
-                        source = ((item or {}).get("source") or self._default_source).strip().lower()
-                        ready_gate = (item or {}).get("_round_ready")
-                        waiting_gate = (item or {}).get("_awaiting_round") and ready_gate is not None and not ready_gate.is_set()
-                        if item is None or (not waiting_gate and not self._waiting(source, item)):
-                            items.rotate(-index)
-                            result = items.popleft()
-                            items.rotate(index)
-                            ready.not_full.notify()
-                            return result
+                pick = self._pick()
+                if pick is not None:
+                    items, index = pick
+                    result = items[index]
+                    del items[index]
+                    if self._track and result is not None:
+                        self._inflight[self._source(result)] += 1
+                    ready.not_full.notify()
+                    return result
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if not block or (remaining is not None and remaining <= 0):
                     raise queue.Empty

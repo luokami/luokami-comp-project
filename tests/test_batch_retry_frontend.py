@@ -18,7 +18,7 @@ FEATURE = (section("let recIdPicked =", "function pickedCountForAction(")
            + section("function isRetry(", "function isHistorical(")
            + section("let retryPlan =", "window.deleteRecord =")
            + section("function renderProgress(", "function renderBreaker(")
-           + section("function showTaskStatus(", '$("#startBtn").onclick')
+           + section("function renderCollectionHealth(", '$("#startBtn").onclick')
            + section("function followNewTask(", '$("#stopBtn").onclick')
            + section("async function restoreRunningTask(", "\nrestoreRunningTask();"))
 
