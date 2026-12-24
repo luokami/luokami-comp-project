@@ -1510,15 +1510,18 @@ class TaskRunner:
                 return result
 
         def _prefetch_cities(source_key):
-            # 已完成的城市不占预取额度。CIMLS 常只有一页，允许多看一个工人批次。
+            # 已完成的城市不占额度。额外补货只在有空闲工人时启用，限制空跑。
             if not upcoming:
                 return
             order = getattr(self, "_city_order", ())
             options = order[self.city_index:] if order else upcoming
             skipped = 0
             slots = 0
+            limit = 3 + (n_workers if source_key == "cimls" else 0)
+            if rolling:
+                limit += 2 * n_workers
             for origin in options:
-                if _cancelled() or slots >= (3 + n_workers if source_key == "cimls" else 3) or time.time() >= self._city_deadline:
+                if _cancelled() or slots >= limit or time.time() >= self._city_deadline:
                     return
                 if rolling and (source_key, origin) in self._prefetched:
                     continue
@@ -1541,7 +1544,9 @@ class TaskRunner:
                 with seen_lock:
                     active_lists.discard(source_key)
             # 同一来源始终只有一个列表读取者。跨城复用工人队列、详情许可和冷却期限。
+            next_refill = 0.0
             for index, origin in _prefetch_cities(source_key):
+                extra = rolling and index >= (3 + n_workers if source_key == "cimls" else 2)
                 while not _cancelled() and time.time() < self._city_deadline:
                     if not self._source_recovery.available(source_key):
                         return
@@ -1551,21 +1556,30 @@ class TaskRunner:
                         collecting = bool(active_lists)
                     if not collecting and not busy and q.empty():
                         return
+                    # 全员空闲且只剩冷却项时，交回原来的整队换城流程，避免预取拖住移交。
+                    if extra and index >= 3 and not busy and q.only_cooling():
+                        return
                     # 预留一个即将空出的窗口，图片下载和核查不拦住下一城的列表。
                     slots = q.available_slots()
-                    if (busy + slots <= n_workers and slots < n_workers
+                    # 由原列表线程响应空闲窗口，工人不另开浏览器或绕过共享许可。
+                    shortage = n_workers - busy - slots
+                    if (shortage >= (1 if extra else 0) and slots < n_workers
+                            and time.monotonic() >= next_refill
                             and not q.pending_reads(source_key) and q.source_depth(source_key) < batch_size):
                         break
                     yield Cooling(source_key, time.monotonic() + 0.5, "等待跨城补充", 0)
                 else:
                     return
-                # 其他站点平时看两城，只有冷却时才补第三城。
+                # 没有跨城进度记录时沿用旧上限，只有全队冷却才补第三城。
                 cooling = q.only_cooling()
-                if index >= 2 and not cooling and source_key != "cimls":
+                if not extra and index >= 2 and not cooling and source_key != "cimls":
                     return
                 if rolling:
                     self._prefetched.add((source_key, origin))
                 reason = "仅剩冷却候选" if cooling else "可领取候选不足"
+                if extra:
+                    reason = f"缺 {shortage} 条可立即领取的候选，空闲补货"
+                    next_refill = time.monotonic() + 2.0
                 self.emit(f"跨城补充：{city} {reason}，{feed_of(source_key)[1]} 预取 {origin}（最多 3 页）")
                 try:
                     with ExitStack() as ahead, closing(_city_pages(source_key, ahead, origin, ahead=True)) as pages:
