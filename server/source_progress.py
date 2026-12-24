@@ -53,7 +53,7 @@ class SourceProgress:
             for key, label in labels.items():
                 row = self._rows.setdefault(key, dict(
                     name=label, candidates=0, dispatched=0, processed=0, approved=0, retry=0))
-                row.update(listing="等待采集", detail="", busy=0, reading=0,
+                row.update(listing="等待采集", listing_city=city, detail="", busy=0, reading=0,
                            page=0, issue="", list_issue="", detail_issue="",
                            list_retry_at=0, detail_retry_at=0, updated=0, skip_reason="", next_check_at=0)
 

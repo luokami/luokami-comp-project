@@ -20,6 +20,7 @@ class SourceQueue:
         self._default_source = default_source
         self._deferred = deque()
         self._inflight = Counter()
+        self._downstream = {}
         self._track = track
         self._read_after = {}
         self._turn = 0
@@ -39,7 +40,7 @@ class SourceQueue:
 
     @staticmethod
     def _can_verify(item):
-        return bool(item.get("_verification_ready") or item.get("detail_loaded")
+        return bool(item.get("_verification_ready") or item.get("_cache_hint") or item.get("detail_loaded")
                     or getattr(item.get("_queued"), "resume", False)
                     or ("_preloaded_detail" in item and (item.get("address") or item.get("listing_url"))))
 
@@ -86,6 +87,19 @@ class SourceQueue:
                 1 for item in chain(self._deferred, self._ready.queue)
                 if item is not None and self._source(item) == source)
 
+    def detail_finished(self, item):
+        """图片和核查仍属在途任务，但不再占用下一批详情的补货名额。"""
+        if self._track:
+            with self._ready.mutex:
+                self._downstream[id(item)] = self._source(item)
+
+    def pending_reads(self, source):
+        with self._ready.mutex:
+            active = self._inflight[source] - sum(k == source for k in self._downstream.values())
+            return max(0, active) + sum(
+                item is not None and self._source(item) == source and not self._can_verify(item)
+                for item in chain(self._deferred, self._ready.queue))
+
     def claims(self, cancelled, producer_done):
         while not cancelled():
             try:
@@ -102,6 +116,7 @@ class SourceQueue:
             finally:
                 if self._track:
                     with self._ready.mutex:
+                        self._downstream.pop(id(item), None)
                         self._inflight[source] -= 1
 
     def available_slots(self):

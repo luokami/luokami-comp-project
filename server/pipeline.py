@@ -1510,7 +1510,7 @@ class TaskRunner:
                 return result
 
         def _prefetch_cities(source_key):
-            # 只用本地记录跳过完整城市。仍最多预取三个未完成城市，不扩大发送配额。
+            # 已完成的城市不占预取额度。CIMLS 常只有一页，允许多看一个工人批次。
             if not upcoming:
                 return
             order = getattr(self, "_city_order", ())
@@ -1518,7 +1518,7 @@ class TaskRunner:
             skipped = 0
             slots = 0
             for origin in options:
-                if _cancelled() or slots >= 3 or time.time() >= self._city_deadline:
+                if _cancelled() or slots >= (3 + n_workers if source_key == "cimls" else 3) or time.time() >= self._city_deadline:
                     return
                 if rolling and (source_key, origin) in self._prefetched:
                     continue
@@ -1551,14 +1551,17 @@ class TaskRunner:
                         collecting = bool(active_lists)
                     if not collecting and not busy and q.empty():
                         return
-                    if busy + q.available_slots() < n_workers and not q.outstanding(source_key):
+                    # 预留一个即将空出的窗口，图片下载和核查不拦住下一城的列表。
+                    slots = q.available_slots()
+                    if (busy + slots <= n_workers and slots < n_workers
+                            and not q.pending_reads(source_key) and q.source_depth(source_key) < batch_size):
                         break
                     yield Cooling(source_key, time.monotonic() + 0.5, "等待跨城补充", 0)
                 else:
                     return
-                # 正常时仅前看两城，全部候选冷却时才补到第三城。
+                # 其他站点平时看两城，只有冷却时才补第三城。
                 cooling = q.only_cooling()
-                if index >= 2 and not cooling:
+                if index >= 2 and not cooling and source_key != "cimls":
                     return
                 if rolling:
                     self._prefetched.add((source_key, origin))
@@ -1595,6 +1598,7 @@ class TaskRunner:
 
             def _ahead_issue(key, reason, blocked=False):
                 issues[key] = reason
+                progress.list_issue(key, reason, blocked)
                 self.emit(f"{city} {feed_of(key)[1]} 预取未完成，{reason}", "warn")
 
             report_issue = _ahead_issue if ahead else _incomplete
@@ -1821,7 +1825,8 @@ class TaskRunner:
                     used.add(page_no)
                     visits += 1
                     self.current_step = f"步骤1 {_label} 采集第{page_no}页"
-                    progress.update(source_key, listing="读取中", page=page_no)
+                    progress.update(source_key, listing="读取中", listing_city=city, page=page_no,
+                                    skip_reason="", next_check_at=0, list_retry_at=0, list_issue="")
                     self.emit(f"步骤1：{_label} {city} 采集候选（第 {page_no}/{total_pages or '?'} 页，"
                               f"已访问 {visits} 页）...")
                     # 只重放未提交的页，仍经过本轮地址去重、初筛和所有业务核查。
@@ -1903,6 +1908,14 @@ class TaskRunner:
                         report_issue(source_key, f"第 {page_no} 页原解析缺地址 {r1['skipped_count']} 条，"
                                     "该页保留待补查，其余挂牌继续采集")
                     if end and (sequential or page_no == 1 or not total_pages):
+                        if (source_key == "cimls" and r1.get("empty") and r1.get("page_ok")
+                                and r1.get("last_page") and r1.get("total_pages") == page_no
+                                and not r1.get("not_found") and not r1.get("index_miss")
+                                and r1.get("http_status") in (None, 200)
+                                and not r1.get("skipped_count") and not r1.get("missing_cards")):
+                            store.page_limit_set(skey, page_no)
+                            with seen_lock:
+                                pages_to_commit.add((skey, page_no))
                         if r1.get("index_miss"):
                             progress.update(source_key, listing="索引未匹配", issue=r1["message"])
                         elif visits == 1 and re.search(r"HTTP\s*(404|410)", r1["message"]):
@@ -3425,6 +3438,9 @@ class TaskRunner:
             if not paging and rolling and advance_to and q.only_cooling() and q.source_depth(key):
                 return 0
             count = q.outstanding(key)
+            if (n_workers > 1 and 0 < count <= batch_size and not q.pending_reads(key)
+                    and q.available_slots() < n_workers and self._source_recovery.available(key)):
+                return 0
             # 至少消化一条才提前补货。限制同源最多两批，不增加站点并发或缩短请求间隔。
             if (0 < count < batch_size and q.qsize() < 3 * n_workers
                     and self._source_recovery.available(key) and not q.only_cooling()):
@@ -3490,6 +3506,9 @@ class TaskRunner:
                         try:
                             if not _detail_needed(cand, key, feed_of(key)[0], _price_state(cand, budget)[0]):
                                 cand["_verification_ready"] = True
+                            elif not manual_urls and self._sync_cache and self._sync_cache.has_recent(key, cand):
+                                # 仅作优先级提示。领取后仍通过 scheduled 校验缓存时效和站点许可。
+                                cand["_cache_hint"] = True
                         except (AttributeError, TypeError, ValueError, OverflowError):
                             pass  # 仅决定调度优先级，异常卡片仍交由单条核查处理。
                     while not _cancelled():
@@ -3540,6 +3559,7 @@ class TaskRunner:
                     if _cancelled():
                         return
                     worker_source = (cand.get("source") or source).strip().lower()
+                    cand.pop("_cache_hint", None)  # 缓存失效后重新排队必须遵守正常冷却。
                     if ("_preloaded_detail" not in cand and not cand.get("detail_loaded")
                             and not cand.get("_verification_ready") and not getattr(cand.get("_queued"), "resume", None)
                             and self._source_recovery.failure(worker_source)):
@@ -3643,6 +3663,7 @@ class TaskRunner:
                             continue
                         if _cancelled():
                             return
+                        q.detail_finished(cand)
                         with store.automatic_record_updates(ticket):
                             _process_one(cand, wid)
                         _dbg(f"worker {wid} done: {cand.get('address', '?')[:50]}")

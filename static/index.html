@@ -1424,7 +1424,7 @@ function renderSources(snapshot, ended = false) {
     const next = row.next_check_at ? new Date(row.next_check_at * 1000).toLocaleString("zh-CN",{hour12:false}) : "";
     const skip = row.skip_reason ? `<div>${esc(row.skip_reason)}${next ? " · " + esc(next) + " 后可再查" : ""}</div>` : "";
     return `<tr><td><strong>${esc(row.name)}</strong></td>
-      <td>${sourceBadge(listing)}${row.page ? " · 第 " + row.page + " 页" : ""}</td>
+      <td>${sourceBadge(listing)}${row.page ? " · 第 " + row.page + " 页" : ""}${row.listing_city ? "<div>" + esc(row.listing_city) + "</div>" : ""}</td>
       <td>${sourceBadge(detail)}</td><td>${busy ? busy + " 人" : "—"}</td>
       <td class="qty">${hasDispatch ? "<b>" + (Number.isInteger(row.dispatched) ? row.dispatched : "—") + "</b> / " : ""}${row.candidates}</td><td class="qty">${row.processed}</td>
       <td class="qty">${row.retry ? '<span class="badge-pending">' + row.retry + '</span>' : 0}</td>

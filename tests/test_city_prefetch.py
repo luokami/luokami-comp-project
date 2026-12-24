@@ -14,6 +14,56 @@ from tests import test_listing_pipeline as fixtures
 class PrefetchTests(unittest.TestCase):
     setUp = fixtures.ListingPipelineTests.setUp
 
+    def test_cimls_skips_recent_then_advances_past_two_empty_cities(self):
+        cities = ["Birmingham", "Mobile", "Huntsville", "Montgomery", "Tuscaloosa"]
+        runner = pipeline.TaskRunner("cimls-next", dict(scope="state", state="AL",
+            source="cimls,crexi", workers=4, price_min=500, price_max=2000, target=5))
+        runner._next_city = cities[1]
+        runner._city_order, runner.city_index = cities, 1
+        runner._city_deadline = time.time() + 10
+        for city in cities[:2]:
+            key = store.page_key(city, "AL", 500, 2000, source="cimls")
+            store.page_mark(key, 1)
+            store.page_limit_set(key, 1)
+        reached = threading.Event()
+        visits = []
+        def listing(city, *args, **kwargs):
+            visits.append(city)
+            if city == cities[-1]:
+                reached.set()
+            return _result("warn", "empty", empty=True, page_ok=True,
+                           last_page=True, total_pages=1, skipped_count=int(city == cities[2]))
+        def peer(*args, **kwargs):
+            reached.wait(3)
+            return _result("warn", "empty", empty=True)
+        # 复现 13 条队列只有一个独立通道可领，其余条目不应拦住 CIMLS。
+        with patch.object(SourceQueue, "qsize", return_value=13), \
+             patch.object(SourceQueue, "available_slots", return_value=1), \
+             patch.object(pipeline.feed_of("cimls")[0], "search_candidates", side_effect=listing), \
+             patch.object(pipeline.crexi, "search_candidates", side_effect=peer):
+            runner._run_city(cities[0], "AL", 5)
+        self.assertEqual(visits, cities[2:])
+        for city in cities[2:]:
+            key = store.page_key(city, "AL", 500, 2000, source="cimls")
+            self.assertEqual(bool(store.page_window(key)[2]), city != cities[2])
+        row = runner.source_progress.snapshot()["rows"]["cimls"]
+        self.assertEqual((row["listing_city"], row["skip_reason"], row["next_check_at"]),
+                         (cities[-1], "", 0))
+
+    def test_download_keeps_claim_but_releases_detail_capacity(self):
+        q = SourceQueue(SourceRecovery(), "cbre", track=True)
+        q.put(dict(source="cbre", listing_url="first"))
+        claims = q.claims(lambda: False, threading.Event())
+        card = next(claims)
+        self.assertEqual(q.pending_reads("cbre"), 1)
+        q.detail_finished(card)
+        self.assertEqual(q.pending_reads("cbre"), 0)
+        self.assertEqual(q.outstanding("cbre"), 1)
+        claims.close()
+        self.assertEqual(q.outstanding("cbre"), 0)
+        q.put(dict(source="cbre", listing_url="second"))
+        self.assertEqual(q.pending_reads("cbre"), 1)
+
     def test_capacity_counts_vendor_once_and_skips_cooling(self):
         recovery = SourceRecovery()
         q = SourceQueue(recovery, "crexi")
