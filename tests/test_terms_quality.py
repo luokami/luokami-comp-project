@@ -156,9 +156,10 @@ class ListingIsolationTests(unittest.TestCase):
     def test_candidates_keep_distinct_suites_and_collapse_exact_duplicates(self):
         addresses = [self.address.replace("St,", f"St Suite {n},") for n in (101, 102, 101)]
         cards = [dict(text=addr, url=f"https://www.loopnet.com/Listing/{i}/") for i, addr in enumerate(addresses)]
-        with patch.object(loopnet, "browser"), patch.object(loopnet, "_throttle"), patch.object(
+        with patch.object(loopnet, "browser") as browser, patch.object(loopnet, "_throttle"), patch.object(
                 loopnet.listing_access, "search_page", return_value=(cards, {})), patch.object(
                 loopnet, "_parse_total_pages", return_value=1), patch.object(loopnet.paginate, "check"):
+            browser.new_listing_page.return_value.url = loopnet._search_url("Birmingham", "AL", 0, 5000, 1)
             result = loopnet.search_candidates("Birmingham", "AL", 0, 5000)
         self.assertEqual([c["address"] for c in result["candidates"]], addresses[:2])
         items = [dict(address=[dict(fullAddress=addr)]) for addr in addresses]

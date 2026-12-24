@@ -1,4 +1,5 @@
 """领取候选时略过正在冷却的来源，保留原候选且不消耗业务记录。"""
+import math
 import queue
 import time
 from collections import Counter, deque
@@ -42,7 +43,7 @@ class SourceQueue:
                     or getattr(item.get("_queued"), "resume", False)
                     or ("_preloaded_detail" in item and (item.get("address") or item.get("listing_url"))))
 
-    def _reason(self, source, item, local, states):
+    def _reason(self, source, item, local, states, deadlines=None):
         gate = item.get("_round_ready")
         if (local or item.get("_awaiting_round")) and gate is not None and not gate.is_set():
             return "等合并"
@@ -50,12 +51,22 @@ class SourceQueue:
         if local or "_preloaded_detail" in item:
             return ""
         if source not in states:
-            if self._recovery.peek(source) is not None:
+            # 已停止读取的来源交给工人走受限收尾分支，旧的详情间隔不应继续占队列。
+            failure = getattr(self._recovery, "failure", None)
+            if callable(failure) and isinstance(failure(source), dict):
+                states[source] = "停止读取"
+                return ""
+            pause = self._recovery.peek(source)
+            if pause is not None:
                 states[source] = "冷却"
+                if deadlines is not None:
+                    deadlines[source] = getattr(pause, "resume_at", None)
             elif self._recovery.read_busy(source):
                 states[source] = "同站或同厂商忙" if source in VENDOR_OF else "同站忙"
             else:
                 states[source] = ""
+        if states[source] == "停止读取":
+            return ""
         if states[source]:
             return states[source]
         if item.get("listing_url") and self._read_after.get(source, 0) > time.monotonic():
@@ -109,6 +120,65 @@ class SourceQueue:
                 elif not self._recovery.failure(source):
                     lanes.add(VENDOR_OF.get(source, source))
         return local_count + len(lanes)
+
+    def only_cooling(self):
+        """有挂起候选，且没有工人在处理、没有可领或等待合并的候选。"""
+        states = {}
+        with self._ready.mutex:
+            if any(self._inflight.values()) or not (self._deferred or self._ready.queue):
+                return False
+            return all(item is not None and self._reason(
+                self._source(item), item, self._can_verify(item), states) == "冷却"
+                for item in chain(self._deferred, self._ready.queue))
+
+    def park_cooling(self, required_sources, alternatives, *, minimum=8):
+        """调度器已交付整批后，原子移交仅剩的长冷却候选。保留绝对期限。"""
+        with self._ready.not_full:
+            if any(self._inflight.values()):
+                return []
+            items = [*self._deferred, *self._ready.queue]
+            if not items or any(item is None for item in items):
+                return []
+            keys = {self._source(item) for item in items}
+            if required_sources - keys or not alternatives - keys:
+                return []
+            states, deadlines = {}, {}
+            cutoff = time.monotonic() + minimum
+            parked = []
+            for item in items:
+                key = self._source(item)
+                if self._reason(key, item, self._can_verify(item), states, deadlines) != "冷却":
+                    return []
+                # 来源拒绝的时间由任务级 recovery 管理；只移交本地详情间隔。
+                after = self._read_after.get(key, 0) if item.get("listing_url") else 0
+                if max(after, deadlines.get(key) or 0) <= cutoff:
+                    return []
+                parked.append((item, after))
+            self._deferred.clear()
+            self._ready.queue.clear()
+            self._ready.not_full.notify_all()
+            return parked
+
+    def cooldown_status(self):
+        """只展示被冷却挡住的候选。站点暂停和详情间隔均到期后才能再次领取。"""
+        states, deadlines, counts = {}, {}, Counter()
+        with self._ready.mutex:
+            for item in chain(self._deferred, self._ready.queue):
+                if item is None:
+                    continue
+                source = self._source(item)
+                if self._reason(source, item, self._can_verify(item), states, deadlines) != "冷却":
+                    continue
+                counts[source] += 1
+                if item.get("listing_url") and deadlines.get(source, 0) is not None:
+                    deadlines[source] = max(deadlines.get(source, 0), self._read_after.get(source, 0))
+        now = time.monotonic()
+        result = []
+        for source, count in counts.items():
+            until = deadlines.get(source)
+            seconds = max(0, math.ceil(until - now)) if until is not None and math.isfinite(until) else None
+            result.append(dict(source=source, label=_NAMES.get(source, "其他"), count=count, seconds=seconds))
+        return result
 
     def wait_summary(self):
         """只读快照。不要把候选地址、外部异常和链接写入工人提示。"""

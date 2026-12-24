@@ -248,7 +248,7 @@
   .pg-dispatch { margin-top: 14px; padding: 10px 12px; background: var(--brand-soft);
                  border-radius: 8px; color: var(--ink-2); font-size: 13px; line-height: 1.7; }
   .pg-dispatch b { color: var(--brand-dark); margin-right: 12px; }
-  #pgWaitSummary, .wk-addr.waiting { white-space: normal; overflow-wrap: anywhere; }
+  #pgWaitSummary, #pgCooldownSummary, .wk-addr.waiting { white-space: normal; overflow-wrap: anywhere; }
   .wk-addr.waiting { color: var(--ink-2); font-weight: 500; line-height: 1.5; }
   .source-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px;
                  color: var(--muted); font-size: 13px; }
@@ -453,6 +453,7 @@
         <div class="pg-dispatch" id="pgDispatch" hidden>
           <div id="pgSearchingBox"><b>列表采集</b><span id="pgSearching"></span></div>
           <div><b id="pgDispatchLabel">本市核查</b><span id="pgDispatchStats"></span></div>
+          <div id="pgCooldownBox" hidden><b>候选挂起</b><span id="pgCooldownSummary"></span></div>
           <div id="pgWaitBox" hidden><b>等待原因</b><span id="pgWaitSummary"></span></div>
         </div>
         <div id="ocBreakerBar" style="display:none; margin-top:8px; padding:7px 12px;
@@ -582,6 +583,17 @@
           <button class="btn sm" id="correctAddressesBtn" title="调用 Smarty 一次性纠正核查成功（通过）记录地址">纠正成功地址</button>
           <span id="addrCorrectInfo" style="font-size:12px;color:var(--muted)"></span>
           <button class="btn sm" id="exportBtn">导出Excel（通过记录）</button>
+          <select id="exportPeriod" title="按核查记录日期选择导出范围">
+            <option value="current">按当前日期筛选导出</option>
+            <option value="latest">只导最新日期</option>
+            <option value="range">指定导出日期范围</option>
+          </select>
+          <span id="exportDateRange" hidden>
+            <input id="exportDateFrom" type="date" aria-label="导出开始日期">
+            至 <input id="exportDateTo" type="date" aria-label="导出结束日期">
+          </span>
+          <label style="font-size:13px"><input id="excludeExported" type="checkbox">
+            排除已导出记录</label>
           <button class="btn sm red" id="clearHistoryBtn">清空历史</button>
         </div>
       </div>
@@ -1409,13 +1421,15 @@ function renderSources(snapshot, ended = false) {
     const busy = !ended && row.busy;
     const slow = (busy || listing.includes("读取中")) && row.updated && now - row.updated >= 180;
     const update = !row.updated ? "—" : slow ? `<span class="badge-pending">${fmtDur(now - row.updated)} 无更新</span>` : clock(row.updated);
+    const next = row.next_check_at ? new Date(row.next_check_at * 1000).toLocaleString("zh-CN",{hour12:false}) : "";
+    const skip = row.skip_reason ? `<div>${esc(row.skip_reason)}${next ? " · " + esc(next) + " 后可再查" : ""}</div>` : "";
     return `<tr><td><strong>${esc(row.name)}</strong></td>
       <td>${sourceBadge(listing)}${row.page ? " · 第 " + row.page + " 页" : ""}</td>
       <td>${sourceBadge(detail)}</td><td>${busy ? busy + " 人" : "—"}</td>
       <td class="qty">${hasDispatch ? "<b>" + (Number.isInteger(row.dispatched) ? row.dispatched : "—") + "</b> / " : ""}${row.candidates}</td><td class="qty">${row.processed}</td>
       <td class="qty">${row.retry ? '<span class="badge-pending">' + row.retry + '</span>' : 0}</td>
       <td class="qty" style="color:var(--ok)"><b>${row.approved}</b></td><td class="qty">${rate}</td>
-      <td class="issue">${esc(row.issue || "—")}</td><td>${update}</td></tr>`;
+      <td class="issue">${row.manual_phase ? esc(row.manual_phase) + "需人工登录或验证" : esc(row.issue || (skip ? "" : "—"))}${skip}</td><td>${update}</td></tr>`;
   }).join("");
 }
 
@@ -1423,6 +1437,7 @@ function renderSources(snapshot, ended = false) {
 function startTimers() {
   stopTimers();
   tickTimer = setInterval(() => {
+    renderCooldowns();
     if (startedAt) document.getElementById("pgElapsed").textContent =
       fmtDur(Date.now() / 1000 - startedAt);
   }, 1000);
@@ -1482,17 +1497,22 @@ function showTaskStatus(st) {
   }
   const stopping = $("#stopBtn").disabled;
   const idle = !!dispatch && !stopping && st.task_running !== false && busy.size < count;
-  const summary = idle && typeof dispatch.wait_summary === "string" ? dispatch.wait_summary.trim() : "";
+  const held = !stopping && st.task_running !== false && Array.isArray(dispatch?.cooldowns)
+    ? dispatch.cooldowns : [];
+  renderCooldowns(held);
+  const allHeld = held.length > 0 && held.reduce((n, row) => n + row.count, 0) === dispatch.queued;
+  const summary = idle && !allHeld && typeof dispatch.wait_summary === "string" ? dispatch.wait_summary.trim() : "";
   $("#pgWaitBox").hidden = !summary;
   $("#pgWaitSummary").textContent = summary;
   renderProgress(stopping ? "终止中" : proxyState === "waiting" ? "等待网络"
-    : busy.size ? "核查中" : searching.length ? "采集中" : "运行中");
+    : busy.size ? "核查中" : searching.length ? "采集中" : allHeld ? "等待候选" : "运行中");
   renderBreaker(st.oc_breaker);
   $("#pgDispatch").hidden = !dispatch;
   if (dispatch) {
     $("#pgSearching").textContent = searching.length ? "正在读取 " + searching.join("、") : "当前没有平台在读取列表";
     $("#pgDispatchStats").textContent = "已派发 " + dispatch.dispatched + " 条 · 排队 " + dispatch.queued
-      + " 条 · 核查中 " + busy.size + " / " + count + " 人";
+      + " 条 · 核查中 " + busy.size + " / " + count + " 人"
+      + (idle ? " · 空闲 " + (count - busy.size) + " 人" : "");
   }
   const ws = st.workers || {};
   for (let wid = 1; wid <= count; wid++) {
@@ -1511,11 +1531,27 @@ function showTaskStatus(st) {
       o.addr.textContent = w.addr || "正在读取候选";
     } else {
       const reason = typeof w.waiting_reason === "string" ? w.waiting_reason.trim() : "";
-      o.state.textContent = stopping ? "收尾中" : idle ? "等待派发" : "状态待更新";
-      o.addr.textContent = idle ? reason || (dispatch.queued ? "等待领取候选"
+      o.state.textContent = stopping ? "收尾中" : idle ? "空闲" : "状态待更新";
+      o.addr.textContent = idle && allHeld ? (searching.length ? "等待列表返回候选" : "等待可领取的候选")
+        : idle ? reason || (dispatch.queued ? "等待领取候选"
         : searching.length ? "等待列表返回候选" : "当前没有排队候选") : "—";
     }
   }
+}
+// 复用已有的一秒计时器。倒计时归零只表示等待服务端确认，不自行解除冷却。
+let cooldownRows = [];
+function renderCooldowns(rows) {
+  const now = performance.now();
+  if (rows) {
+    cooldownRows = rows.map(row => ({...row, until: Number.isFinite(row.seconds)
+      ? now + row.seconds * 1000 : null}));
+    $("#pgCooldownBox").hidden = !cooldownRows.length;
+  }
+  $("#pgCooldownSummary").textContent = cooldownRows.map(row => {
+    const left = Math.ceil((row.until - now) / 1000);
+    const time = row.until == null ? "恢复时间待定" : left > 0 ? "约 " + left + " 秒" : "等待确认";
+    return row.label + " " + row.count + " 条（冷却中，" + time + "）";
+  }).join(" · ");
 }
 $("#startBtn").onclick = async () => {
   const stateScope = $("#stateScope").checked;
@@ -1783,16 +1819,70 @@ document.addEventListener("click", e => {
 });
 
 /* ---------- 核查记录操作 ---------- */
+async function downloadRecordExport(url) {
+  try {
+    const requestUrl = new URL(url, location.origin);
+    requestUrl.searchParams.set("exclude_exported", $("#excludeExported").checked ? "true" : "false");
+    const period = $("#exportPeriod").value;
+    if (period === "latest") requestUrl.searchParams.set("latest_only", "true");
+    if (period === "range") {
+      const from = $("#exportDateFrom").value, to = $("#exportDateTo").value;
+      if (!from || !to || from > to) throw new Error("请选择有效的导出起止日期");
+      requestUrl.searchParams.set("date_from", from);
+      requestUrl.searchParams.set("date_to", to);
+    }
+    const response = await fetch(requestUrl.href);
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.detail || "导出失败，请稍后重试");
+    }
+    const skipped = +(response.headers.get("X-Export-Skipped") || 0);
+    const duplicates = +(response.headers.get("X-Export-Duplicates") || 0);
+    const previous = +(response.headers.get("X-Export-Previous") || 0);
+    const count = response.headers.get("X-Export-Count");
+    const blob = await response.blob();
+    const disposition = response.headers.get("Content-Disposition") || "";
+    const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const plain = disposition.match(/filename="?([^";]+)"?/i);
+    let filename = plain ? plain[1] : "核查导出.xlsx";
+    if (encoded) {
+      try { filename = decodeURIComponent(encoded[1]); } catch (_) {}
+    }
+    const link = document.createElement("a"), objectUrl = URL.createObjectURL(blob);
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+    const message = `导出完成，共 ${count || "若干"} 条。跳过缺图 ${skipped} 条、重复 ${duplicates} 条、已导出 ${previous} 条。`;
+    appendLog(message, skipped ? "warn" : "pass");
+    if (skipped || duplicates || previous) alert(message + " 原记录均保留在核查记录中。");
+  } catch (error) {
+    alert(error.message || "导出失败");
+  }
+}
 $("#exportBtn").onclick = () => exportPassedRecords();
+$("#exportPeriod").onchange = () => {
+  $("#exportDateRange").hidden = $("#exportPeriod").value !== "range";
+};
 function exportPassedRecords(completeOnly = false) {
   // 导出跟随当前筛选（数据源 + 日期）：选了哪天就只导那天的通过记录
-  const src = $("#recSource").value, date = $("#recDate").value;
-  window.open("/api/export?conclusion=" + encodeURIComponent("通过")
+  const src = $("#recSource").value;
+  const period = $("#exportPeriod").value;
+  const date = period === "current" ? $("#recDate").value : "";
+  const from = $("#exportDateFrom").value, to = $("#exportDateTo").value;
+  if (period === "range" && (!from || !to || from > to)) {
+    return alert("请选择有效的导出起止日期，开始日期不能晚于结束日期。");
+  }
+  downloadRecordExport("/api/export?conclusion=" + encodeURIComponent("通过")
               + (completeOnly ? "&complete_only=true" : "")
               + ($("#recDirect").checked ? "&direct_only=true" : "")
               + "&keyword=" + encodeURIComponent($("#recKeyword").value.trim())
               + (src ? "&source=" + encodeURIComponent(src) : "")
-              + (date ? "&date=" + encodeURIComponent(date) : ""), "_blank");
+              + (date ? "&date=" + encodeURIComponent(date) : "")
+              + (period === "latest" ? "&latest_only=true" : "")
+              + (period === "range" ? "&date_from=" + from + "&date_to=" + to : ""));
   // 缺照片的记录在后台补（数据源原图→街景），轮询进度提示用户；
   // 补完再导一次就是全图版本
   let backfillTicks = 0;
@@ -1801,10 +1891,10 @@ function exportPassedRecords(completeOnly = false) {
       const s = await (await fetch("/api/photo-backfill-status")).json();
       if (s.running) {
         backfillTicks = 0;
-        appendLog(`[导出] 正在后台补房源照片 ${s.done}/${s.total}（本次导出已先行下载；补完后再导一次即全图版）`, "warn");
+        appendLog(`[导出] 正在后台补房源照片 ${s.done}/${s.total}，补图成功的缺图记录下次可导出`, "warn");
       } else if (++backfillTicks > 3) {
         clearInterval(timer);
-        if (s.total > 0) appendLog("[导出] 后台补图完成，重新点「导出Excel」即为全图版本", "pass");
+        if (s.total > 0) appendLog("[导出] 后台补图结束，重新导出可包含补图成功的记录", "pass");
       }
     } catch (e) { clearInterval(timer); }
   }, 5000);
@@ -1812,7 +1902,7 @@ function exportPassedRecords(completeOnly = false) {
 /* 单条导出：只把这一条记录导成 Excel */
 function exportOne(id, conclusion) {
   /* 行内导出传的是物理主键 id，必须标 by=physical，避免被当成显示ID再翻译一次 */
-  window.open("/api/export?ids=" + id + "&by=physical", "_blank");
+  downloadRecordExport("/api/export?ids=" + id + "&by=physical");
 }
 
 /* 记录勾选状态：普通复选框 + 「按ID选中」解析出来的隐藏 ID 集合 */
@@ -1871,8 +1961,8 @@ document.addEventListener("change", e => {
 $("#exportPickedBtn").onclick = () => {
   const ids = pickedExprForAction();
   if (!ids) return alert("请先勾选要导出的记录");
-  window.open("/api/export?by=physical&ids=" + encodeURIComponent(ids)
-              + ($("#recDirect").checked ? "&direct_only=true" : ""), "_blank");
+  downloadRecordExport("/api/export?by=physical&ids=" + encodeURIComponent(ids)
+              + ($("#recDirect").checked ? "&direct_only=true" : ""));
 };
 $("#deletePickedBtn").onclick = async () => {
   const count = pickedCountForAction();

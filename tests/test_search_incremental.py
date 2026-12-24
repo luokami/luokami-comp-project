@@ -97,6 +97,15 @@ class SearchGuardTests(unittest.TestCase):
         self.assertEqual(calls["cbre"], [1, 2, 3])
         self.assertEqual({row["address"].split()[0] for row in store.list_records()}, {"123", "234", "345"})
 
+    def test_cbre_partial_render_dispatches_without_checkpoint(self):
+        partial = dict(_success("cbre", 123), status="warn", missing_cards=2, page_ids=[123], total_pages=0)
+        last = dict(_success("cbre", 234), page_ids=[234], last_page=True)
+        _, calls = self.run_sources(cbre=[partial, last])
+        self.assertEqual(calls["cbre"], [1, 2])
+        key = store.page_key("Birmingham", "AL", 500, 2000, source="cbre")
+        self.assertNotIn(1, store.page_seen_set(key))
+        self.assertEqual({row["address"].split()[0] for row in store.list_records()}, {"123", "234"})
+
     def test_explicit_nonoffice_is_filtered_before_detail_or_record(self):
         page = dict(_success("cbre", 123), total_pages=1, page_ok=True, last_page=True)
         page["candidates"][0]["use_type"] = "Retail"

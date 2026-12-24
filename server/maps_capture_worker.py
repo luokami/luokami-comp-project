@@ -68,6 +68,8 @@ def _capture(request, output):
         address, tag = request["address"], request["tag"]
         if request["max_views"] == 1:
             result = sv._capture_address_main_serial(address, tag)
+        elif request["max_views"] in (6, 8):
+            result = sv._read_maps_serial(address, tag, photos, max_views=request["max_views"])
         else:
             result = sv._read_maps_serial(address, tag, photos)
         if isinstance(result, dict) and result.get("message", "").startswith("Google Maps 访问失败:"):

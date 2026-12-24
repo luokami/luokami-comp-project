@@ -60,6 +60,61 @@ class RecordPages(unittest.TestCase):
             self.assertEqual(run.api_records(visible=2, offset=2, **filters), full[2:4])
             self.assertEqual(run.api_records(visible=2, offset=100, **filters), [])
 
+    def raw_records(self):
+        with closing(store._con()) as con:
+            return [tuple(row) for row in con.execute("SELECT * FROM records ORDER BY id")]
+
+    def assert_sorted_pages(self, **filters):
+        full = run.api_records(conclusion="通过", **filters)
+        expected = [(r["seq"], r["id"]) for r in full]
+        self.assertEqual(expected, sorted(expected, reverse=True))
+        for size in (1, 2, 5):
+            first = run.api_records(conclusion="通过", visible=size, **filters)
+            self.assertEqual([(r["seq"], r["id"]) for r in first], expected)
+            self.assertEqual(first[:size], full[:size])
+            pages = []
+            for offset in range(0, len(full), size):
+                page = run.api_records(conclusion="通过", visible=size, offset=offset, **filters)
+                # offset=0 includes all hidden summaries; later offsets return only full rows.
+                if not offset:
+                    page = page[:size]
+                self.assertEqual(page, full[offset:offset + size])
+                pages.extend(page)
+            self.assertEqual(pages, full)
+
+    def test_pass_order_handles_future_approvals_new_records_and_filters_without_writes(self):
+        self.seed(75)
+        store.update_record(3, conclusion="通过")
+        new_id = store.insert_record(dict(address="New Test St", source="cbre", conclusion="通过"))
+        store.update_record(6, conclusion="通过")
+        before = self.raw_records()
+        self.assertEqual([r["id"] for r in run.api_records(conclusion="通过")[:3]], [6, new_id, 3])
+        for filters in ({}, {"source": "CBRE"}, {"date": "2026-01-07"}, {"keyword": "Test"},
+                        {"direct_only": True}, {"source": "crexi", "keyword": "Test", "direct_only": True},
+                        {"keyword": "no such record"}):
+            with self.subTest(filters=filters):
+                self.assert_sorted_pages(**filters)
+        self.assertEqual(self.raw_records(), before)
+
+    def test_pass_cursor_uses_fallback_and_tie_breaker(self):
+        self.seed(12)
+        with closing(store._con()) as con:
+            con.executemany("UPDATE records SET seq_pass=? WHERE id=?",
+                            [(9, 1), (9, 2), (None, 4), (0, 5), (7, 7), (6, 8), (2, 10), (1, 11)])
+            con.commit()
+        before = self.raw_records()
+        self.assert_sorted_pages()
+        self.assertEqual(self.raw_records(), before)
+
+    def test_other_conclusions_and_all_records_keep_physical_id_order(self):
+        self.seed(12)
+        store.update_record(3, conclusion="通过")
+        for conclusion in ("", "不通过", "待人工", "待重试"):
+            rows = run.api_records(conclusion=conclusion)
+            self.assertEqual([r["id"] for r in rows], sorted((r["id"] for r in rows), reverse=True))
+            first = run.api_records(conclusion=conclusion, visible=2)
+            self.assertEqual([(r["id"], r["seq"]) for r in first], [(r["id"], r["seq"]) for r in rows])
+
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js")
     def test_more_keeps_rows_and_hidden_selections_with_new_and_old_servers(self):
         html = Path("static/index.html").read_text(encoding="utf8")

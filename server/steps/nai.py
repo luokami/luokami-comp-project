@@ -191,6 +191,10 @@ def search_candidates(city, state, price_min, price_max, limit=40, tag="search",
         return error
     page = max(1, int(page or 1))
     matching = sorted(u for u in urls if u.endswith(f"-{slug}-lease/"))
+    if not matching:
+        return dict(status="warn", message=f"NAI NorCal 索引未匹配 {city} 的出租链接",
+                    empty=True, index_miss=True, page_ok=True, last_page=True,
+                    total_pages=0, candidates=[], screenshot="")
     total_pages = len(matching)
     # 每个调度页核实一个详情，继续翻页由外层统一控制。
     selected = matching[page - 1:page]

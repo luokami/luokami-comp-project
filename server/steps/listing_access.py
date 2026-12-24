@@ -181,7 +181,7 @@ def same_detail(current, requested):
             and actual.path.rstrip("/") == expected.path.rstrip("/"))
 
 
-def detail_page(page, site, url, script, parse, *, client):
+def detail_page(page, site, url, script, parse, *, client, stable_key=None):
     """单次导航，等本挂牌正文和地址就绪；验证/限流立即停止，不重新打开。"""
     response = client.goto_retry(page, url, timeout=25000, wait=0, retries=0,
                                  return_response=True, wait_until="commit")
@@ -191,6 +191,7 @@ def detail_page(page, site, url, script, parse, *, client):
         return {**error, "http_status": status}, ""
 
     previous, info, body = None, {}, ""
+    reason = "正文未加载"
     for attempt in range(31):
         if attempt:
             page.wait_for_timeout(1000)
@@ -207,8 +208,24 @@ def detail_page(page, site, url, script, parse, *, client):
                 return {**error, "http_status": status}, ""
             if isinstance(page.url, str) and not same_detail(page.url, url):
                 return {"unverified_address": True, "http_status": status}, ""
+            if stable_key and data.get("identity_conflict"):
+                return {"unverified_address": True, "identity_conflict": True, "http_status": status}, ""
             if not body.strip() or data.get("loading"):
                 previous, info = None, {}
+                reason = "正文未加载"
+                continue
+            if stable_key:
+                # 只比较当前挂牌的结构化字段。广告、推荐和倒计时不参与判稳。
+                info = parse({**data, "title": title})
+                if not info.get("address") or info.get("unverified_address"):
+                    previous = None
+                    reason = "地址解析失败"
+                    continue
+                reason = "关键字段未稳定"
+                current = stable_key(info)
+                if current is not None and current == previous and same_detail(page.url, url):
+                    return {**info, "http_status": status}, body
+                previous = current
                 continue
             # 首屏可能仅有标题，其后才有套间表和主图。相邻两次相同才采用。
             if previous == data:
@@ -221,6 +238,12 @@ def detail_page(page, site, url, script, parse, *, client):
             if "execution context was destroyed" not in str(exc).lower():
                 raise
             previous, info = None, {}
+    if stable_key:
+        # 超时时不外传最后一帧的未核实报价、联系人或图片。
+        conflict = bool(info.get("address_conflict"))
+        return failure(f"{site} 详情页正文或地址未就绪（{reason}），未采用图片",
+                       retryable=not conflict, unverified_address=True, http_status=status,
+                       identity_conflict=conflict, detail_error=reason), ""
     return {**info, **failure(f"{site} 详情正文或地址未就绪，未采用图片", retryable=True,
                               unverified_address=True, http_status=status)}, ""
 

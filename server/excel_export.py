@@ -368,21 +368,30 @@ def _embed(ws, col_idx: int, row_idx: int, img_path: str) -> bool:
         return False
 
 
-def _image_layout(records: list, *, reports=None) -> tuple:
+def _image_layout(records: list, *, reports=None, require_photos=False, excluded=None) -> tuple:
     """按本批记录的最大图片数动态生成图片列。
 
     一类图一个独立列组：smarty照片1..N / 房源照片1..N / 查重截图1..N。
     每张图独占一列，列宽统一 _IMG_COL_W，因此永远不会叠在一起。
     """
     groups = []
+    kept = []
     n_other = 0
     for r in records:
         report = _ImageReport()
-        groups.append(_display_images(r, report) if r.get("conclusion") == "通过"
-                      else _record_images(r, report, strict=False))
+        group = (_display_images(r, report) if r.get("conclusion") == "通过"
+                 else _record_images(r, report, strict=False))
+        if require_photos and not group[1]:
+            if excluded is not None:
+                excluded.append(r.get("id"))
+            continue
+        kept.append(r)
+        groups.append(group)
         n_other = max(n_other, len(report.other))
         if reports is not None:
             reports.append(report)
+    if require_photos:
+        records[:] = kept
     n_sm = max([len(g[0]) for g in groups] + [1])
     n_ph = max([len(g[1]) for g in groups] + [1])
     n_oc = max([len(g[2]) for g in groups] + [1])
@@ -720,8 +729,17 @@ def _image_note(record, report, counts, pending, other=0, shown_pending=0, confi
     return "\n".join(lines)
 
 
+from . import export_history
+
+
+class NoExportablePhotos(ValueError):
+    """选中的记录均没有可实际导出的房源图片。"""
+
+
+@export_history.serialized
 def export_records(records: list, sheet_name: str = "核查通过记录",
-                   out_path: str = "", *, allow_backfill: bool = True) -> str:
+                   out_path: str = "", *, allow_backfill: bool = True, export_stats=None,
+                   exclude_exported=False, track_export=False) -> str:
     """records：store.list_records() 过滤后的列表（顺序按导出先后）。返回 xlsx 路径。
 
     缺照片的记录不在本次导出里等（导出立即完成）；后台线程补图写库，
@@ -750,10 +768,39 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
                 _bprint(f"[导出兜底] {len(still)} 条图片不足，本次导出先用现有图；"
                         f"后台补图{'已启动' if started else '进行中'}，下次导出查看结果。")
 
-    reports = []
+    records = list(records)
+    reports, excluded = [], []
     (groups, headers, widths, sm_start, ph_start,
-     oc_start, email_col, source_col) = _image_layout(records, reports=reports)
+     oc_start, email_col, source_col) = _image_layout(
+         records, reports=reports, require_photos=True, excluded=excluded)
+    previous = export_history.previous() if exclude_exported else set()
+    seen, kept, duplicate_ids, exported_ids = set(), [], [], []
+    positions = {id(record): index for index, record in enumerate(records)}
+    ordered = sorted(zip(records, groups, reports),
+                     key=lambda item: (str(item[0].get("created_at") or ""),
+                                       int(item[0].get("id") or 0)), reverse=True)
+    for record, group, report in ordered:
+        key = export_history.identity(record)
+        if key in previous:
+            exported_ids.append(record.get("id"))
+        elif key in seen:
+            duplicate_ids.append(record.get("id"))
+        else:
+            seen.add(key)
+            kept.append((record, group, report))
+    kept.sort(key=lambda item: positions[id(item[0])])
+    records = [item[0] for item in kept]
+    groups = [item[1] for item in kept]
+    reports = [item[2] for item in kept]
+    if export_stats is not None:
+        export_stats.update(exported=len(records), excluded_ids=excluded,
+                            duplicate_ids=duplicate_ids, previously_exported_ids=exported_ids)
+    if not records:
+        raise NoExportablePhotos("没有可导出记录，可能缺少有效图片、重复或已导出，请调整筛选或补图")
     wb = Workbook()
+    wb.properties.description = (f"导出 {len(records)} 条。排除 {len(excluded)} 条无有效房源图片的记录。"
+                                 + f"去重 {len(duplicate_ids)} 条，跳过已导出 {len(exported_ids)} 条。"
+                                 + ("排除记录ID：" + ",".join(map(str, excluded)) if excluded else ""))
     ws = wb.active
     ws.title = (sheet_name or "核查记录")[:31]  # Excel sheet 名上限 31 字符
     header_font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
@@ -833,8 +880,9 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
         report.unreadable += (len(smarty) + len(photos) + len(oc) + len(report.other)
                               - n_sm - n_ph - n_oc - n_other)
         pending = 0
-        if not photos:
-            ws.cell(row, ph_start, "无有效入选图").alignment = left
+        if n_ph == 0:
+            # 预检后文件仍可能被清理或损坏，此时拒绝生成缺图文件。
+            raise NoExportablePhotos(f"记录 #{r.get('id')} 的房源图片嵌入失败，请补图后重新导出")
         qualified = n_ph - shown_pending
         confident = 0 < qualified < _MIN_PHOTOS and high_confidence_photo(r) in embedded
         manual = 0 < qualified < _MIN_PHOTOS and _manual_shortage_photo(r, embedded)
@@ -881,4 +929,6 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = str(out_dir / f"核查导出_{time.strftime('%Y%m%d_%H%M%S')}.xlsx")
     wb.save(out_path)
+    if track_export:
+        export_history.remember(records, out_path)
     return out_path

@@ -480,21 +480,26 @@ def _filter_search_duplicates(candidates, city: str, default_source: str, budget
             for addr, source, *retry in store.city_listing_addresses(origin, budget):
                 parts = crexi._building_parts(addr)
                 if parts:
-                    seen.setdefault((*parts[:3], unit_key(addr)), set()).add((parts[3], source, addr if retry and retry[0] else ""))
+                    seen.setdefault((*parts[:3], unit_key(addr)), set()).add((parts[3], source, addr, bool(retry and retry[0])))
             loaded.add(origin)
         source = cand.get("source") or default_source
         parts = crexi._building_parts(cand.get("address"))
         if parts:
             matches = seen.setdefault((*parts[:3], unit_key(_dispatch_address(cand))), set())
-            previous = [addr for zipcode, other, addr in matches
+            previous = [(addr, other, retry) for zipcode, other, addr, retry in matches
                         if (source == "commercialsearch" or other == "commercialsearch")
                         and (not zipcode or not parts[3] or parts[3] == zipcode)]
             if previous:
-                if len(previous) != 1 or not previous[0]:
+                if len(previous) != 1:
+                    continue
+                old, other, retry = previous[0]
+                if not retry and (not old or other != source or "_priority" not in cand or
+                        store.has_record_for_address(_dispatch_address(cand), cand.get("listing_url", ""),
+                                                     budget=budget, previous_address=old, increment=cand)):
                     continue
                 # 有街区名时 normalize 可能不同，复用已经核对过的同楼记录。
-                cand["_previous_address"] = previous[0]
-            matches.add((parts[3], source, ""))
+                cand["_previous_address"] = old
+            matches.add((parts[3], source, "", False))
         yield cand
 
 
@@ -567,6 +572,8 @@ class TaskRunner:
         diagnostic_dir = (Path(config.DATA_DIR) if str(config.DB_PATH) != ":memory:"
                           and Path(config.DB_PATH).resolve().parent == Path(config.DATA_DIR).resolve() else None)
         self._sync_cache = SourceSync(diagnostic_dir / "source_sync.sqlite3") if diagnostic_dir else None
+        from .candidate_cache import CandidateCache
+        self._candidate_cache = CandidateCache(diagnostic_dir) if diagnostic_dir else None
         self._screen_paused = {}
         self._photo_counts = {}
         self._health_stop = threading.Event()
@@ -582,8 +589,8 @@ class TaskRunner:
         self._recovery_group = params.get("recovery_group")
         if self._recovery_group:
             self._source_recovery.restore(_shift_recovery.pop(self._recovery_group, {}))
-            for key in params.get("verification_holds", ()):
-                self._source_recovery.hold_manual(key)
+        for key in params.get("verification_holds", ()):
+            self._source_recovery.hold_manual(key)
         self._check_notices = {}
         self._detail_pools: dict = {}
         self._detail_pools_enabled = False
@@ -625,6 +632,7 @@ class TaskRunner:
                           dispatched=self._dispatched)
         status["queued"] = active.qsize() if active is not None else 0
         status["wait_summary"] = active.wait_summary() if active is not None else ""
+        status["cooldowns"] = active.cooldown_status() if active is not None else []
         if active is not None and not status["queued"] and status["searching"]:
             status["wait_summary"] = "等待列表返回：" + "、".join(status["searching"])
         return status
@@ -1048,6 +1056,7 @@ class TaskRunner:
             if on_start is not None:
                 on_start()
             result = self._run_in_detail_lane(key, _do_fetch)
+            self.source_progress.note_verification(key, "详情", result)
             if key == "loopnet" and result.get("blocked") and (
                     result.get("http_status") not in (403, 429)
                     or result.get("requires_verification") or result.get("auth_required")):
@@ -1180,6 +1189,12 @@ class TaskRunner:
             self.emit(f"城市清单：共 {len(cities)} 个："
                       + "、".join(cities[:12]) + ("…" if len(cities) > 12 else ""))
         self.city_total = len(cities)
+        # 只在本次多城市任务内移交候选，来源许可和等待时间沿用同一份状态。
+        self._parked_details = []
+        self._awaiting_probe = {}
+        self._prefetched = set()
+        self._city_order = tuple(cities)
+        self._rolling_observations = Observations()
         sources = _selected_sources(p)
         deadline = time.time() + max_hours * 3600
         approved_total = 0
@@ -1201,6 +1216,8 @@ class TaskRunner:
                 break
             self.city_index, self.city_name = i, city
             self._next_city = cities[i] if i < len(cities) else None
+            # 限制全州模式下每次向前补充的范围，后续正式轮次沿用原城市顺序。
+            self._upcoming_cities = tuple(cities[i:i + 3])
             self._city_deadline = deadline
             self.emit(f"===== 轮次 {i}/{len(cities)}：{city}, {state}"
                       f"（累计已通过 {approved_total}/{target}）=====")
@@ -1210,6 +1227,9 @@ class TaskRunner:
                 self._incomplete_cities.append(city)
                 self.emit(f"{city} 执行异常，跳过该城市继续下一个：{e}", "error")
                 got = 0
+            pending = [card.get("address", "") for card, _ in self._parked_details]
+            pending.extend(card.get("address", "") for batch in self._awaiting_probe.values() for card in batch)
+            self._rolling_observations.retain_buildings(pending)
             approved_total += int(got or 0)
             self._base_approved = approved_total
             with self._stats_lock:
@@ -1298,7 +1318,7 @@ class TaskRunner:
         approved = 0
         maps_jobs = _MapsJobs()
         seen_addrs: set = set()
-        observations = Observations()
+        observations = getattr(self, "_rolling_observations", None) or Observations()
         page_sessions = ExitStack()
         seen_lock = threading.Lock()
         suite_ready = threading.Condition(seen_lock)
@@ -1319,7 +1339,6 @@ class TaskRunner:
         def _cancelled():
             return self.stopped or approved >= target or dispatch_abort.is_set()
         incomplete = {}
-        ahead_issues = {}
         detail_failures = set()
 
         def _incomplete(key, reason, blocked=False):
@@ -1334,8 +1353,60 @@ class TaskRunner:
             self.emit(f"{label} 采集未完成，{reason}", "warn")
 
         next_city = getattr(self, "_next_city", None) if n_workers > 1 and not manual_urls and retry_items is None else None
+        upcoming = getattr(self, "_upcoming_cities", (next_city,)) if next_city else ()
         active_lists = set(sources)
-        held = {}
+        held = getattr(self, "_awaiting_probe", {})
+        advance_to = getattr(self, "_next_city", None) if not manual_urls and retry_items is None else None
+        dry_pages = {key: set() for key in sources}
+        open_batches = set()
+        rolling = hasattr(self, "_parked_details") and not manual_urls and retry_items is None
+        supplying = set(sources)
+
+        def _park_for_next():
+            if (not rolling or not advance_to or _cancelled() or open_batches or q.empty()
+                    or self._parked_details or time.time() >= self._city_deadline):
+                return False
+            available = {key for key in sources if self._source_recovery.available(key)}
+            # 另一个来源的列表也可能在等待 403 恢复，没有候选入队，不能阻止移交。
+            parked = q.park_cooling(supplying & available, available)
+            if not parked:
+                return False
+            for card, _ in parked:
+                origin = card.setdefault("_origin_city", city)
+                card.pop("_round_ready", None)
+                detail_failures.add((origin, card.get("source") or source))
+            self._parked_details = parked
+            reason = f"挂起 {len(parked)} 条冷却候选，保留原城市及未查页，转到 {advance_to}"
+            incomplete["冷却移交"] = reason
+            self.emit(f"{city} {reason}")
+            return True
+
+        def _finish_idle():
+            # 只在调度器已交付本轮全部结果后检查，不取消工人，也不吞掉挂起的分批候选。
+            if _park_for_next():
+                return True
+            if not advance_to or _cancelled() or open_batches or (not rolling and any(held.values())):
+                return False
+            if (rolling and supplying and q.empty() and time.time() < self._city_deadline
+                    and any(self._source_recovery.available(key) for key in set(sources) - supplying)
+                    and all((wait := self._source_recovery.peek(key)) is not None
+                            and wait.resume_at > time.monotonic() + 8 for key in supplying)
+                    and not any(q.outstanding(key) for key in sources)):
+                reason = f"剩余列表尚在冷却，保留未查页，转到 {advance_to}"
+                incomplete["列表冷却"] = reason
+                self.emit(f"{city} {reason}")
+                return True
+            dry = {key for key in active_lists if len(dry_pages[key]) >= 3}
+            # 正常分页间隔、候选充足时的短暂停顿，都不能当成来源不可用。
+            if not dry or any(not self._source_recovery.failure(key) for key in active_lists - dry):
+                return False
+            if not q.empty() or any(q.outstanding(key) for key in sources):
+                return False
+            names = "、".join(feed_of(k)[1] for k in sorted(dry))
+            reason = f"{names} 连续至少 3 页无新候选，其他来源暂无可读列表，保留未查页，转到 {advance_to}"
+            incomplete["换城"] = reason
+            self.emit(f"{city} {reason}", "warn")
+            return True
 
         def _source_stream(source_key, sessions):
             policy = self._source_recovery
@@ -1345,14 +1416,26 @@ class TaskRunner:
                 if not policy.failure(source_key):
                     with seen_lock:
                         active_lists.add(source_key)
+                        supplying.add(source_key)
                     try:
+                        # 原城市详情先使用到期的读取许可，本站列表不提前发起新请求。
+                        while rolling and not _cancelled() and source_key in carried and q.outstanding(source_key):
+                            yield Cooling(source_key, time.monotonic() + 0.5, "候选充足", 0)
+                        if _cancelled():
+                            return
                         yield from _city_stream(source_key, first)
                     except Exception as exc:
                         if policy.check_at(source_key) is None:
                             raise
                         _incomplete(source_key, f"短重试异常（{type(exc).__name__}），转后台检测")
-                with seen_lock:
-                    active_lists.discard(source_key)
+                    finally:
+                        with seen_lock:
+                            active_lists.discard(source_key)
+                            supplying.discard(source_key)
+                else:
+                    with seen_lock:
+                        active_lists.discard(source_key)
+                        supplying.discard(source_key)
                 if not policy.background:
                     return
                 # 留在列表调度器内等候，候选耗尽时随城市迁移，绝不占用核验工人。
@@ -1426,6 +1509,30 @@ class TaskRunner:
                     result["_rescue_cards"] = evidence
                 return result
 
+        def _prefetch_cities(source_key):
+            # 只用本地记录跳过完整城市。仍最多预取三个未完成城市，不扩大发送配额。
+            if not upcoming:
+                return
+            order = getattr(self, "_city_order", ())
+            options = order[self.city_index:] if order else upcoming
+            skipped = 0
+            slots = 0
+            for origin in options:
+                if _cancelled() or slots >= 3 or time.time() >= self._city_deadline:
+                    return
+                if rolling and (source_key, origin) in self._prefetched:
+                    continue
+                key = store.page_key(origin, state, price_min, price_max, source=source_key)
+                _, _, due = store.page_window(key)
+                if due:
+                    skipped += 1
+                    continue
+                if skipped:
+                    self.emit(f"{feed_of(source_key)[1]} 跳过 {skipped} 个近期已查城市，下一站 {origin}")
+                    skipped = 0
+                yield slots, origin
+                slots += 1
+
         def _city_stream(source_key, first):
             try:
                 with ExitStack() as current:
@@ -1433,42 +1540,47 @@ class TaskRunner:
             finally:
                 with seen_lock:
                     active_lists.discard(source_key)
-            if not next_city:
-                return
-            # 仅复用已经空闲的列表线程。冷却、站点配额和详情锁仍是全任务共享。
-            while not _cancelled() and time.time() < self._city_deadline:
-                if not self._source_recovery.available(source_key):
+            # 同一来源始终只有一个列表读取者。跨城复用工人队列、详情许可和冷却期限。
+            for index, origin in _prefetch_cities(source_key):
+                while not _cancelled() and time.time() < self._city_deadline:
+                    if not self._source_recovery.available(source_key):
+                        return
+                    with self._stats_lock:
+                        busy = len(self._busy)
+                    with seen_lock:
+                        collecting = bool(active_lists)
+                    if not collecting and not busy and q.empty():
+                        return
+                    if busy + q.available_slots() < n_workers and not q.outstanding(source_key):
+                        break
+                    yield Cooling(source_key, time.monotonic() + 0.5, "等待跨城补充", 0)
+                else:
                     return
-                with self._stats_lock:
-                    busy = len(self._busy)
-                with seen_lock:
-                    collecting = bool(active_lists)
-                if not collecting and not busy and q.empty():
+                # 正常时仅前看两城，全部候选冷却时才补到第三城。
+                cooling = q.only_cooling()
+                if index >= 2 and not cooling:
                     return
-                if busy + q.available_slots() < n_workers and not q.outstanding(source_key):
-                    break
-                yield Cooling(source_key, time.monotonic() + 0.5, "等待跨城补充", 0)
-            else:
-                return
-            self.emit(f"跨城补充：{city} 可领取候选不足，{feed_of(source_key)[1]} 预取 {next_city} 一页")
-            try:
-                with ExitStack() as ahead, closing(_city_pages(source_key, ahead, next_city, ahead=True)) as pages:
-                    wait_until = time.monotonic() + 8
-                    for batch in pages:
-                        if (isinstance(batch, Cooling) and batch.reason != "候选充足"
-                                and (batch.attempt or batch.resume_at > wait_until)):
-                            self.emit(f"{next_city} {feed_of(source_key)[1]} 预取遇限速，留待正式轮次")
-                            return
-                        yield batch
-            except Exception as exc:
-                self.emit(f"{next_city} 预取异常（{type(exc).__name__}），保留进度", "warn")
-            finally:
-                if source_key in incomplete:
-                    progress.list_issue(source_key, incomplete[source_key])
-
-        def _ahead_issue(key, reason, blocked=False):
-            ahead_issues[key] = reason
-            self.emit(f"{next_city} {feed_of(key)[1]} 预取未完成，{reason}", "warn")
+                if rolling:
+                    self._prefetched.add((source_key, origin))
+                reason = "仅剩冷却候选" if cooling else "可领取候选不足"
+                self.emit(f"跨城补充：{city} {reason}，{feed_of(source_key)[1]} 预取 {origin}（最多 3 页）")
+                try:
+                    with ExitStack() as ahead, closing(_city_pages(source_key, ahead, origin, ahead=True)) as pages:
+                        wait_budget = 8.0
+                        for batch in pages:
+                            if isinstance(batch, Cooling) and batch.reason != "候选充足":
+                                # 连续短退避也要累计；不把读页耗时或整页候选分批交付算作退避。
+                                wait_budget -= max(0, batch.resume_at - time.monotonic())
+                                if batch.attempt or wait_budget <= 0 or time.time() >= self._city_deadline:
+                                    self.emit(f"{origin} {feed_of(source_key)[1]} 预取遇限速，留待正式轮次")
+                                    return
+                            yield batch
+                except Exception as exc:
+                    self.emit(f"{origin} 预取异常（{type(exc).__name__}），保留进度", "warn")
+                    return
+                finally:
+                    if source_key in incomplete:
+                        progress.list_issue(source_key, incomplete[source_key])
 
         def _city_pages(source_key, sessions, city, ahead=False, first=None):
             """单数据源的候选流：先探出真实总页数，然后把「所有未检查过的页」打乱
@@ -1479,7 +1591,12 @@ class TaskRunner:
             - 本源被反爬拦截/地区无覆盖时只结束本源，不影响其他源继续跑
             """
             partial_sources = {}
-            issues = ahead_issues if ahead else incomplete
+            issues = {} if ahead else incomplete
+
+            def _ahead_issue(key, reason, blocked=False):
+                issues[key] = reason
+                self.emit(f"{city} {feed_of(key)[1]} 预取未完成，{reason}", "warn")
+
             report_issue = _ahead_issue if ahead else _incomplete
             if n_workers > 1 and len(sources) > 1:
                 browser.set_worker_ns(f"_p_{source_key}")
@@ -1520,16 +1637,16 @@ class TaskRunner:
             per_page = {"crexi": 60, "cityfeet": 30, "commercialcafe": 30,
                         "commercialsearch": 30, "officespace": None, "cbre": None}.get(source_key, 40)
             skey = store.page_key(city, state, price_min, price_max, source=source_key)
-            seen_pages = store.page_seen_set(skey)  # 历史任务翻过的页（跨任务记忆）
-            if ahead and 1 in seen_pages:
-                return
+            seen_pages, cached_total, due = store.page_window(skey)
             used: set = set()
             visits = 0
             total_pages = 0
-            cached_total = store.page_limit_get(skey)
-            if sequential and cached_total and set(range(1, cached_total + 1)) <= seen_pages:
-                self.emit(f"{_label} 近期已完整检查全部{cached_total}页，保留进度，不重复读取")
-                progress.update(source_key, listing="近期已查")
+            if due:
+                reason = f"{city} 近期已完整检查全部{cached_total}页，保留翻页进度"
+                self.emit(f"{_label} {reason}，{due:%m-%d %H:%M:%S} 后可再查")
+                if not ahead:
+                    progress.update(source_key, listing="近期已查", skip_reason=reason,
+                                    next_check_at=due.timestamp())
                 return
             plan: list = [1] if first and 1 not in seen_pages and not hasattr(_feed, "search_pages") else []
 
@@ -1653,6 +1770,9 @@ class TaskRunner:
                         # 否则会永远只跑第 1 页——实测 CityFeet 卡在首页反复抓同一批，
                         # 已收录的全跳过、页面一直停在同一个列表页
                         nxt = (max(used) + 1) if used else 1
+                        if ahead:
+                            while nxt in seen_pages:
+                                nxt += 1
                         plan = [nxt]
                         if nxt == 1:
                             self.emit(f"步骤1（{_label}）：先用第 1 页探测该搜索条件共有多少页...")
@@ -1664,24 +1784,37 @@ class TaskRunner:
                                      if p not in used and p not in seen_pages]
                         if not remaining:
                             self.emit(f"{_label} 共 {total_pages} 页近期已检查，未发现待查新页；"
-                                      "保留翻页进度，不清空重扫（24小时后允许增量检查）", "warn")
+                                      "保留翻页进度，不清空重扫", "warn")
                             return
                         plan = remaining
-                        random.shuffle(plan)
-                        self.emit(f"步骤1：{_label} 全部 {total_pages} 页按随机顺序遍历"
-                                  f"（本轮 {len(plan)} 页，已跳过检查过的 {len(seen_pages)} 页）："
-                                  + "、".join(f"第{p}页" for p in plan))
+                        if ahead:
+                            self.emit(f"{_label} 预取 {city}，按页码从第 {plan[0]} 页继续，最多读取 3 页")
+                        else:
+                            random.shuffle(plan)
+                            self.emit(f"步骤1：{_label} 全部 {total_pages} 页按随机顺序遍历"
+                                      f"（本轮 {len(plan)} 页，已跳过检查过的 {len(seen_pages)} 页）："
+                                      + "、".join(f"第{p}页" for p in plan))
                 produced = 0
                 for page_no in list(plan):
-                    if ahead and visits:
+                    if ahead and (visits >= 3 or time.time() >= self._city_deadline):
                         return
                     if _cancelled():
                         return
                     if total_pages and page_no > total_pages:
                         continue
+                    if (not ahead and upcoming and len(dry_pages[source_key]) >= 3 and q.only_cooling()):
+                        _incomplete(source_key, f"{city} 连续 3 页无新候选且队列仅有冷却项，"
+                                               f"保留未查页，先补充 {upcoming[0]}")
+                        return
                     # 只限制下一页的新读取，不能阻塞上一页提交、生成器收尾或其他来源。
                     if visits:
-                        while not _cancelled() and (q.outstanding(source_key) or q.available_slots() >= n_workers):
+                        if ahead:
+                            with self._stats_lock:
+                                occupied = len(self._busy)
+                            if occupied + q.available_slots() >= n_workers:
+                                return
+                        while not _cancelled() and (_batch_outstanding(source_key, paging=True)
+                                                    or q.available_slots() >= n_workers):
                             yield Cooling(source_key, time.monotonic() + 0.5, "候选充足", 0)
                         if _cancelled():
                             return
@@ -1691,21 +1824,39 @@ class TaskRunner:
                     progress.update(source_key, listing="读取中", page=page_no)
                     self.emit(f"步骤1：{_label} {city} 采集候选（第 {page_no}/{total_pages or '?'} 页，"
                               f"已访问 {visits} 页）...")
-                    if first and page_no == 1 and not hasattr(_feed, "search_pages"):
+                    # 只重放未提交的页，仍经过本轮地址去重、初筛和所有业务核查。
+                    cache = self._candidate_cache
+                    saved = (cache.get(skey, page_no) if cache and page_no not in seen_pages
+                             and not first and not self._source_recovery.failure(source_key) else None)
+                    if saved:
+                        r1 = saved
+                        self.emit(f"{_label} {city} 第 {page_no} 页从本地恢复 {len(r1['candidates'])} 条候选")
+                        if r1.get("missing_cards"):
+                            cache.discard(skey, page_no)
+                    elif first and page_no == 1 and not hasattr(_feed, "search_pages"):
                         r1, first = first, None
                     elif hasattr(_feed, "search_pages"):
                         r1 = yield from _recover_page(page_no, lambda: read_with_recovery(lambda: _next_page(page_no)))
                         if r1 is None:
                             if source_key in partial_sources:
-                                progress.list_issue(source_key, "已遍历可读挂牌，缺地址页保留待补查")
+                                progress.list_issue(source_key, "已遍历可读挂牌，缺失页保留待补查")
                             else:
                                 progress.update(source_key, listing="已读完")
                             return
                     else:
                         r1 = yield from _read_page(page_no)
+                    if cache and not saved and r1 and r1.get("candidates") and not r1.get("_rescue_cards"):
+                        if cache.put(skey, page_no, r1):
+                            images = sum(bool(c.get("_screen_card") or c.get("_listing_card_photo")
+                                              or c.get("_loopnet_card")) for c in r1["candidates"])
+                            self.emit(f"{_label} {city} 第 {page_no} 页已缓存 {len(r1['candidates'])} 条候选，"
+                                      f"其中 {images} 条带卡片图，页面截图{'有' if r1.get('screenshot') else '无'}")
+                        elif r1.get("status") == "pass" and not r1.get("skipped_count"):
+                            self.emit(f"{_label} 第 {page_no} 页未写入候选缓存，继续本轮处理", "warn")
                     if _cancelled():
                         return
                     # 离开来源读取锁再做补录，探测末页不额外调用 AI。
+                    progress.note_verification(source_key, "列表", r1)
                     if r1.get("_rescue_cards"):
                         card_rescue.supplement(r1, source_key, city, state, _cancelled, self.emit)
                         if _cancelled():
@@ -1743,17 +1894,23 @@ class TaskRunner:
                                             or not (r1["candidates"] or filtered)))):
                         report_issue(source_key, f"第 {page_no} 页未记为已检查。{r1['message']}", r1.get("blocked"))
                         return
+                    if r1.get("missing_cards"):
+                        partial_sources[source_key] = True
+                        report_issue(source_key, f"第 {page_no} 页有 {r1['missing_cards']} 条挂牌未渲染，"
+                                     "其余已匹配挂牌继续采集，该页待补查")
                     if r1.get("skipped_count"):
                         partial_sources[source_key] = True
                         report_issue(source_key, f"第 {page_no} 页原解析缺地址 {r1['skipped_count']} 条，"
                                     "该页保留待补查，其余挂牌继续采集")
                     if end and (sequential or page_no == 1 or not total_pages):
-                        if visits == 1 and re.search(r"HTTP\s*(404|410)", r1["message"]):
+                        if r1.get("index_miss"):
+                            progress.update(source_key, listing="索引未匹配", issue=r1["message"])
+                        elif visits == 1 and re.search(r"HTTP\s*(404|410)", r1["message"]):
                             progress.list_issue(source_key, r1["message"])
                         elif source_key not in partial_sources:
                             progress.update(source_key, listing="已读完" if visits > 1 else "无结果")
                         else:
-                            progress.list_issue(source_key, "已遍历可读挂牌，缺地址页保留待补查")
+                            progress.list_issue(source_key, "已遍历可读挂牌，缺失页保留待补查")
                         return
                     # 原始 ID 在解析地址前就已收集，重叠页可能补出先前缺失的有效挂牌。
                     cards = {(store.canonical_listing_url(c.get("listing_url", "")), _dispatch_key(c))
@@ -1776,7 +1933,7 @@ class TaskRunner:
                             return
                         page_ids.update(signature)
                         last_page = bool(r1.get("last_page"))
-                        if last_page and not r1.get("skipped_count"):
+                        if last_page and not r1.get("skipped_count") and not r1.get("missing_cards"):
                             store.page_limit_set(skey, page_no)
                     if end:
                         real = int(r1.get("total_pages") or 0) or max(page_no - 1, 0)
@@ -1793,7 +1950,7 @@ class TaskRunner:
                     progress.update(source_key, listing="已读取" if r1["candidates"] else "无匹配",
                                     add={"candidates": len(r1["candidates"])})
                     if source_key in partial_sources:
-                        progress.list_issue(source_key, "列表原解析有缺地址挂牌，其余继续采集，缺失页保留待补查")
+                        progress.list_issue(source_key, "部分挂牌未渲染或缺地址，其余继续采集，缺失页保留待补查")
                     deferred = 0
                     if source_key == "commercialcafe" and r1.get("page_ok") is True:
                         confirmed = int(r1.get("page_confirmed_last") or 0)
@@ -1847,10 +2004,11 @@ class TaskRunner:
                             skip_failed += 1
                             continue
                         # 按新预算重查价格淘汰项，其他历史记录仍去重。
-                        if store.has_record_for_address(_dispatch_address(c), c.get("listing_url", ""), budget=budget):
+                        c["source"] = source_key
+                        if store.has_record_for_address(_dispatch_address(c), c.get("listing_url", ""),
+                                                        budget=budget, increment=c):
                             skip_history += 1
                             continue
-                        c["source"] = source_key  # 记录归属哪条线（多源时按候选标记）
                         fresh.append(dict(c, _origin_city=city) if ahead else c)
                     # 解析、去重或末页探测期间取消，不能消耗本页。
                     if _cancelled():
@@ -1861,19 +2019,28 @@ class TaskRunner:
                               f"跨城不符 {skip_city}）", "info" if fresh else "warn")
                     if skip_use:
                         self.emit(f"搜索前置剔除 {skip_use} 条明确非办公挂牌，未进入详情或核查", "info")
-                    if fresh and not ahead:
+                    if fresh:
                         fresh = _screen_page(fresh, _feed, source_key, _label)
                         for card in fresh:
                             try:
                                 card["_priority"] = _candidate_score(card, _price_state(card, budget)[0], budget)
                             except (ValueError, TypeError, AttributeError, OverflowError):
                                 card["_priority"] = 0  # 异常字段只影响本卡排序。
+                    if advance_to and not ahead:
+                        if fresh:
+                            dry_pages[source_key].clear()
+                        else:
+                            dry_pages[source_key].add(page_no)
                     if fresh:
                         # 先派发首页，下一次取批时才探测末页。取消时保留未派完的页供重查。
                         produced += len(fresh)
-                        complete = yield from page_batches(
-                            source_key, fresh, q.outstanding, _cancelled, size=batch_size,
-                            failed=self._source_recovery.failure)
+                        open_batches.add(source_key)
+                        try:
+                            complete = yield from page_batches(
+                                source_key, fresh, _batch_outstanding, _cancelled, size=batch_size,
+                                failed=self._source_recovery.failure)
+                        finally:
+                            open_batches.discard(source_key)
                         if _cancelled():
                             return
                         if not complete:
@@ -1887,10 +2054,13 @@ class TaskRunner:
                         total_pages = yield from _confirm_pages(deferred)
                         if _cancelled():
                             return
-                    if not r1.get("skipped_count") and not ambiguous:
+                    if not r1.get("skipped_count") and not r1.get("missing_cards") and not ambiguous:
                         with seen_lock:
                             pages_to_commit.add((skey, page_no))
                     seen_pages.add(page_no)
+                    if ahead and (fresh or (ambiguous and not q.only_cooling())):
+                        # 已交付完整一页后让出来源；地址归属不明的页留待正式轮次复查。
+                        return
                     if skip_known or skip_failed:
                         self.emit(f"  第{page_no}页剔除：已收录 {skip_known} 个 / 失败档案 {skip_failed} 个", "warn")
                     if not fresh:
@@ -1902,7 +2072,7 @@ class TaskRunner:
                                 report_issue(source_key, f"连续 {no_new_streak} 页无新候选，无法确认末页")
                                 return
                         self.emit(f"{_label} 第 {page_no} 页无全新候选，继续检查其他可读页面", "warn")
-                        if len(sources) > 1:
+                        if len(sources) > 1 or advance_to:
                             # 空批次也结束本轮，下一轮继续翻页，避免历史页扣住其他源的核查。
                             yield []
                         continue
@@ -1960,14 +2130,15 @@ class TaskRunner:
 
         def _serial_batches():
             yield from serial_batches(sources, _source_stream, page_sessions, _cancelled,
-                                      _activity, _incomplete, recovery=self._source_recovery)
+                                      _activity, _incomplete, recovery=self._source_recovery,
+                                      finish_idle=_finish_idle if advance_to else None)
 
         def _auto_candidate_stream():
             # 队列、跨站去重和互补站点优选始终由唯一派发线程管理。
             batches = (_serial_batches() if n_workers == 1 or len(sources) == 1 else
                        parallel_batches(sources, n_workers, _source_stream, _cancelled, _activity,
                                         _incomplete, browser.close_current, lambda: None,
-                                        recovery=self._source_recovery))
+                                        recovery=self._source_recovery, finish_idle=_finish_idle if advance_to else None))
             with closing(batches):
                 for group, ready in batches:
                     if _cancelled():
@@ -1995,7 +2166,8 @@ class TaskRunner:
                                 continue
                         if _cancelled():
                             return
-                        if store.has_record_for_address(_dispatch_address(c), c.get("listing_url", ""), budget=budget):
+                        if store.has_record_for_address(_dispatch_address(c), c.get("listing_url", ""),
+                                                        budget=budget, increment=c):
                             continue
                         with seen_lock:
                             seen_addrs.add(norm)
@@ -2065,7 +2237,7 @@ class TaskRunner:
                 self.emit(f"  验证 {s_addr}")
                 r = smarty_retry.verify_address(s_addr, tag=f"r{record_id}", verify=_smarty_verifier(record_id),
                                                 stopped=lambda: self.stopped, emit=self.emit)
-                evidence.smarty_checks.append(r["smarty_retry"])
+                evidence.smarty_checks.append(dict(r["smarty_retry"], unit=unit_key(s_addr)))
                 shots.append(r.get("screenshot", ""))
                 if r["status"] not in ("pass", "fail"):
                     note = f"Smarty 套间验证未完成：{r['message'][:120]}"
@@ -2197,8 +2369,9 @@ class TaskRunner:
             if queued and not isinstance(queued, recovery.Ticket):
                 return
             identity_address = _dispatch_address(cand) if "_priority" in cand else addr
+            increment = cand if not manual_urls and not queued and "_priority" in cand else None
             if not queued and store.has_record_for_address(identity_address, cand.get("listing_url", ""),
-                                            budget=budget, previous_address=previous):
+                                            budget=budget, previous_address=previous, increment=increment):
                 self.emit(f"库内已有该地址/该链接的核查记录（不重复核查）→ {addr}", "warn")
                 return
 
@@ -2247,7 +2420,8 @@ class TaskRunner:
                     return _verify_remaining(wid, record_id, addr, card, saved, {}, photos,
                                              card["listing_url"] if resume["photo_listing"] else "",
                                              card["shared_gallery"], _lap, budget, resume)
-                self.emit("重新读取原挂牌详情")
+                if "_preloaded_detail" not in cand:
+                    self.emit("重新读取原挂牌详情")
                 store.update_record(record_id, price="", area="", notes="", step1=f"warn：{c_label} 重新补证")
 
             # 价格粗判：卡片上的面积常是「整栋/整层可租面积」，直接按它折算会把
@@ -2285,7 +2459,7 @@ class TaskRunner:
                           + "）"),
                 "source": c_source,  # 记录归属哪条线（多源时按候选实际来源）
                 "screenshots": [],  # SOP：搜索页截图不入档
-            }, budget=budget, previous_address=previous, attempted_ids=self._attempted_ids)
+            }, budget=budget, previous_address=previous, attempted_ids=self._attempted_ids, increment=increment)
             if not record_id:
                 # 并发兜底：另一个工人刚好在同一地址/同一 URL 上完成插入。
                 # insert_record 在锁内复查过，返回 0 表示已有记录，本条直接退出。
@@ -2305,7 +2479,12 @@ class TaskRunner:
                 return
             if cand.get("listing_url") and need_detail:
                 self.current_step = "补抓详情页"
-                self.emit("补抓详情页（价格/经纪人/面积/套间表）...")
+                if "_preloaded_detail" in cand:
+                    elapsed = cand.pop("_detail_elapsed", None)
+                    timing = f"（本次预读耗时 {elapsed:.1f} 秒）" if elapsed is not None else ""
+                    self.emit(f"核对已预读的挂牌详情{timing}")
+                else:
+                    self.emit("补抓详情页（价格/经纪人/面积/套间表）...")
                 progress.update(c_source, add={"reading": 1})
                 try:
                     info = cand.pop("_preloaded_detail", None)
@@ -2318,9 +2497,15 @@ class TaskRunner:
                 except Exception:
                     progress.update(c_source, detail="读取异常", issue="详情页读取异常", add={"reading": -1})
                     raise
+                if (queued and queued.mode == "technical" and not (info.get("address") or "").strip()
+                        and not any(info.get(k) for k in ("blocked", "gone", "not_found", "unverified_address",
+                                                         "detail_error", "message"))
+                        and info.get("status") != "fail" and info.get("http_status") in (None, 200)):
+                    info = dict(info, unverified_address=True, retryable=True, detail_error="地址解析失败")
                 progress.detail_result(c_source, info)
                 # 详情失效不能靠卡片放行。临时故障下仅保留独立的 Crexi API 套间证据。
                 unavailable = (info.get("blocked") or info.get("status") == "fail"
+                               or (queued and queued.mode == "technical" and not (info.get("address") or "").strip())
                                or info.get("unverified_address") or (
                                        c_source in BACKUP_LISTINGS and not info.get("address")
                                        and not info.get("gone") and not info.get("price")
@@ -2469,6 +2654,7 @@ class TaskRunner:
                                     price_check=None if excluded else {"budget": budget, "monthly": []})
                 self.emit(f"  {note}", "warn")
 
+            alternatives = []
             if cand.get("is_campus") and not spaces:
                 reject_price("多楼栋挂牌未取得分栋套间表，本轮不通过", price="")
                 return
@@ -2583,10 +2769,22 @@ class TaskRunner:
                     self.emit(f"  {note}", "warn")
                     return
                 # 预算内取「面积最大」的那间（同样合规，空间更实用）
-                monthly, sp = max(fitted, key=lambda x: (x[1].get("_office_label_clear", False),
-                                                       int(x[1]["size"])))
+                fitted.sort(key=lambda x: (x[1].get("_office_label_clear", False),
+                                            int(x[1]["size"])), reverse=True)
+                monthly, sp = fitted[0]
                 from .listing_quality import selected_range_building
                 selected_street = selected_range_building(addr, sp)
+                if (c_source == "cbre" and not listed_unit and not selected_street
+                        and not cand.get("is_campus") and not cand.get("suite_no")
+                        and not cand.get("spaces_incomplete") and not evidence.unit
+                        and space_unit(sp) and confirmed_building(sp, addr)
+                        and listing_parts(addr) and not re.match(r"^\d+[-–]\d+", addr)):
+                    # 保存选房号前的同一挂牌。每个备选从独立证据起步，不能沿用首选的报价或联系人补录。
+                    from copy import deepcopy
+                    baseline = deepcopy(evidence) if len(fitted) > 1 else None
+                    alternatives = [(baseline, other) for _, other in fitted[1:]
+                                    if space_unit(other) and confirmed_building(other, addr)
+                                    and sum(space_unit(s) == space_unit(other) for s in spaces) == 1]
                 if selected_street:
                     if (store.is_known_address(selected_street)
                             or (not legacy_full and store.is_failed_address(selected_street)[0])
@@ -2788,10 +2986,10 @@ class TaskRunner:
             _lap("步骤1 详情页 + 照片下载 + AI 预筛")
 
             _verify_remaining(wid, record_id, addr, cand, evidence, info, photos,
-                              photo_listing, shared_gallery, _lap, budget)
+                              photo_listing, shared_gallery, _lap, budget, alternatives=alternatives)
 
         def _verify_remaining(wid, record_id, addr, cand, evidence, info, photos,
-                              photo_listing, shared_gallery, _lap, budget, resume=None):
+                              photo_listing, shared_gallery, _lap, budget, resume=None, alternatives=()):
             c_source = cand["source"]
             shots = list(photos[:3])
             qualified = addr if _suite_no(addr) else _suite_hint_addr(addr, evidence.unit)
@@ -2878,8 +3076,57 @@ class TaskRunner:
                                             evidence, resume, photo_listing, budget)
                 if suite_pass is suite_unavailable or self.stopped:
                     return
+                for baseline, other in alternatives:
+                    if (suite_pass or not hint or _cancelled() or not evidence.smarty_checks
+                            or evidence.smarty_checks[-1].get("kind") != "missing_suite"):
+                        break
+                    from copy import deepcopy
+                    alternate = deepcopy(baseline)
+                    alternate.assess(other)
+                    unit = alternate.unit
+                    proposed = _suite_hint_addr(addr, unit.upper())
+                    if (not unit or unit_key(proposed) != unit
+                            or not same_building(addr, proposed) or store.is_known_address(proposed)
+                            or store.is_failed_address(proposed)[0]
+                            or store.has_record_for_address(proposed, exclude_id=record_id)):
+                        continue
+                    terms = alternate.terms
+                    # 仅复用同一挂牌相同楼栋的图像预筛。报价、用途、冲突和地址按备选单独核对。
+                    if evidence.terms.get("office_visual_verified") and not shared_gallery:
+                        terms["office_visual_verified"] = True
+                    if (not terms.get("base_monthly") or not terms.get("area_sf")
+                            or not budget[0] <= other["payable_monthly"] <= budget[1]):
+                        continue
+                    alternate.compare(observations.matches(proposed, c_source))
+                    alternate.compare(store.matching_listing_records(proposed, c_source, exclude_id=record_id))
+                    if alternate.conflicts:
+                        continue
+                    key = _dispatch_key({"address": proposed})
+                    with suite_ready:
+                        if key in seen_addrs:
+                            continue
+                        seen_addrs.add(key)
+                    alternate.smarty_checks = list(evidence.smarty_checks)
+                    evidence, cand, qualified = alternate, alternate.card, proposed
+                    cand.update(suite_no=unit.upper(), suite_name=other["name"], area=other["size"],
+                                price=other.get("rate") or f"${terms['base_monthly']:,.2f}/月（总价）",
+                                shared_gallery=shared_gallery)
+                    evidence.prepare_contact(info)
+                    calc = f"{other['name']}：{cand['area']} SF，月租 ${terms['base_monthly']:,.2f}"
+                    self.emit(f"CBRE 上一套间缺少有效房号，独立核查备选 {calc}")
+                    shots = list(photos[:3])
+                    store.update_record(record_id, price=f"{cand['price']}（{other['name']} {cand['area']} SF）",
+                                        area=cand["area"], notes=f"采用套间 {calc}", step1=f"pass：CBRE {calc}",
+                                        step2="", quality=evidence.snapshot(), screenshots=shots,
+                                        agent=cand.get("agent", ""), phone=cand.get("phone", ""),
+                                        email=cand.get("email", ""))
+                    suite_pass = _verify_suites([qualified], record_id, shots, evidence, resume, photo_listing, budget)
+                    if suite_pass is suite_unavailable or self.stopped:
+                        return
                 if not suite_pass:
                     note = "无法验证挂牌套间，不能用同楼其他房号代替，本轮跳过"
+                    if c_source == "cbre" and not resume:
+                        note = "CBRE 挂牌未核实有效套间，已检查可独立核查的预算内备选，本轮跳过"
                     evidence.address_status = "挂牌套间未核实"
                     store.update_record(record_id, conclusion="不通过", notes=note,
                                         step2="warn：楼栋验证不能确认挂牌套间，本轮不通过",
@@ -3161,6 +3408,28 @@ class TaskRunner:
         # 队列容量必须够大：生产者翻一页要 8~120s，工人几秒就能吃光小队列。
         # 总容量仅作兜底，自动搜索按来源分批补充。
         q = SourceQueue(self._source_recovery, source, maxsize=60, queue_factory=queue.Queue, track=True)
+        carried = set()
+        for batch in held.values():
+            seen_addrs.update(_dispatch_key(card) for card in batch)
+        if rolling and self._parked_details:
+            for card, after in self._parked_details:
+                carried.add(card.get("source") or source)
+                seen_addrs.add(_dispatch_key(card))
+                q.defer(card, read_after=after)
+            self._dispatched = len(self._parked_details)
+            self.emit(f"{city} 接续 {self._dispatched} 条跨城候选，按原冷却时间恢复")
+            self._parked_details = []
+
+        def _batch_outstanding(key, paging=False):
+            # 同页尚未交付的卡片也要移入等待队列，避免关闭生成器时丢失余下批次。
+            if not paging and rolling and advance_to and q.only_cooling() and q.source_depth(key):
+                return 0
+            count = q.outstanding(key)
+            # 至少消化一条才提前补货。限制同源最多两批，不增加站点并发或缩短请求间隔。
+            if (0 < count < batch_size and q.qsize() < 3 * n_workers
+                    and self._source_recovery.available(key) and not q.only_cooling()):
+                return 0
+            return count
         with self._stats_lock:
             self._dispatch_queue = q
         producer_done = threading.Event()
@@ -3172,6 +3441,22 @@ class TaskRunner:
                 yield from candidate_stream
                 return
             if not manual_urls and not _cancelled():
+                available = [key for key in sources if self._source_recovery.available(key)]
+                for ticket in recovery.technical_due(city, state, budget, available, limit=min(5, n_workers)):
+                    if _cancelled():
+                        return
+                    row = ticket.row
+                    key = row["source"]
+                    if row["id"] in self._attempted_ids or not self._source_recovery.available(key):
+                        continue
+                    card = dict(address=row["address"], source=key, listing_url=row["listing_url"],
+                                _queued=ticket, detail_loaded=bool(ticket.resume))
+                    norm = _dispatch_key(card)
+                    if norm in seen_addrs:
+                        continue
+                    seen_addrs.add(norm)
+                    self.emit(f"{feed_of(key)[1]} 技术故障续查 #{row['id']}，复用原记录")
+                    yield card
                 domains = {key: feed_of(key)[2] for key in sources}
                 tickets = list(recovery.due(city, state, budget, sources, domains))
                 if tickets:
@@ -3210,7 +3495,9 @@ class TaskRunner:
                     while not _cancelled():
                         try:
                             q.put(cand, timeout=0.2)
-                            if not cand.get("_queued"):
+                            if getattr(cand.get("_queued"), "mode", "") == "technical":
+                                progress.update(cand["source"], add={"candidates": 1, "dispatched": 1})
+                            elif not cand.get("_queued"):
                                 progress.update(cand.get("source") or source, add={"dispatched": 1})
                             with self._stats_lock:
                                 self._dispatched += 1
@@ -3259,6 +3546,8 @@ class TaskRunner:
                         with self._stats_lock:
                             detail_failures.add((cand.get("_origin_city", default_context[0]), worker_source))
                             if self._source_recovery.check_at(worker_source) is not None:
+                                cand.setdefault("_origin_city", default_context[0])
+                                cand.pop("_round_ready", None)
                                 held.setdefault(worker_source, []).append(cand)
                             elif not self._source_recovery.failure(worker_source):
                                 q.defer(cand)
@@ -3312,7 +3601,8 @@ class TaskRunner:
                                      or not store.is_failed_address(identity)[0])
                                 and (ticket or not store.has_record_for_address(
                                     identity, cand["listing_url"], budget=budget,
-                                    previous_address=cand.get("_previous_address", "")))
+                                    previous_address=cand.get("_previous_address", ""),
+                                    increment=cand if not manual_urls and "_priority" in cand else None))
                                 and _detail_needed(cand, worker_source, feed, _price_state(cand, budget)[0])):
                             reading = False
 
@@ -3328,6 +3618,7 @@ class TaskRunner:
                                 self.emit("预读详情页（遇临时拒绝保留候选，让出工人）...")
                                 progress.update(worker_source, add={"reading": 1})
 
+                            read_started = time.monotonic()
                             try:
                                 info = self._source_detail(worker_source, cand["listing_url"],
                                                            _revision=cand.get("_revision"),
@@ -3343,6 +3634,7 @@ class TaskRunner:
                             if info.get("cooldown_pending"):
                                 q.defer(cand, read_after=info.get("read_after", 0))
                                 continue
+                            cand["_detail_elapsed"] = time.monotonic() - read_started
                             cand["_preloaded_detail"] = info
                         ready = cand.get("_round_ready")
                         if ready is not None and not ready.is_set():
@@ -3410,7 +3702,10 @@ class TaskRunner:
             for t in wths:
                 t.start()
             for t in wths:
-                t.join()
+                while t.is_alive():
+                    t.join(timeout=0.25)
+                    if producer_done.is_set() and not q.empty():
+                        _park_for_next()
             # 未收尾的读页线程不能与下一城市使用同一浏览器配置。
             producer.join()
         finally:
@@ -3420,7 +3715,11 @@ class TaskRunner:
                 and "候选队列" not in incomplete and "候选处理" not in incomplete):
             retry_keys = {store.page_key(origin, state, price_min, price_max, source=key)
                           for origin, key in detail_failures}
-            store.mark_completed_pages({item for item in pages_to_commit if item[0] not in retry_keys})
+            completed = {item for item in pages_to_commit if item[0] not in retry_keys}
+            store.mark_completed_pages(completed)
+            if self._candidate_cache:
+                for key, number in completed:
+                    self._candidate_cache.discard(key, number)
         with self._stats_lock:
             self._dispatch_queue = None
 

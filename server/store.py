@@ -9,10 +9,10 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import addrutil, config, record_retry
+from . import addrutil, config, listing_increment, record_retry
 from .shot_paths import local_shots, repair_renamed_views
 from .steps.contact_quality import has_direct_contact
 from .record_retry import valid_budget
@@ -751,6 +751,11 @@ def _can_retry_price(row, budget) -> bool:
     if _legacy_policy_retry(row, budget, check):
         return True
     if row["conclusion"] == "待重试":
+        context = _quality_dict(row["quality"]).get("retry_context")
+        if isinstance(context, dict) and (last := context.get("technical_retry_at")) is not None:
+            if (context.get("budget") == list(budget)
+                    and (type(last) not in (int, float) or time.time() < last + 86400)):
+                return False
         # 步骤 2 断点在专用队列领取，不能同时被列表卡片从头重跑。
         if check.get("smarty_hold"):
             return False
@@ -789,13 +794,127 @@ def _can_retry_price(row, budget) -> bool:
     return False
 
 
-def _can_claim_price(con, rid, address, listing_url, budget) -> bool:
+_CBRE_MISSING_QUOTE = re.compile(
+    r"^(?:全部 \d+ 个套间均未报价|价格面议/未披露|套间报价单位、范围或面积无法核实|价格无法换算成月租|"
+    r"报价单位、范围或对应面积无法确认|套间每平方英尺报价|仅有报价区间|套间报价缺少可确认|未读取到套间租金)")
+
+
+def _cbre_quote_due(row, increment):
+    """列表没有套间价。首次缺价隔天再读，连续缺价后降低复查频率。"""
+    if (row["source"] != "cbre" or any(increment.get(k) for k in (
+            "identity_conflict", "is_campus", "shared_gallery", "spaces_incomplete", "spaces",
+            "building_unverified", "term_conflicts", "blocked", "excluded", "gone",
+            "requires_verification", "auth_required"))
+            or not _CBRE_MISSING_QUOTE.match(row["notes"] or "")):
+        return False
+    try:
+        age = datetime.now() - datetime.fromisoformat(row["created_at"])
+        history = json.loads(row["price_history"] or "[]")
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not isinstance(history, list):
+        return False
+    repeated = (history and isinstance(history[-1], dict)
+                and _CBRE_MISSING_QUOTE.match(str(history[-1].get("notes") or "")))
+    return age >= timedelta(days=7 if repeated else 1)
+
+
+def _changed_listing(row, address, listing_url, budget, increment):
+    """同预算只重开相同来源、链接及楼栋的自动价格淘汰记录。"""
+    if (not isinstance(increment, dict) or not valid_budget(budget) or not listing_url
+            or row["reviewed"] or row["conclusion"] != "不通过" or not row["source"]
+            or any(row[k] for k in ("step2", "step3", "step4"))
+            or row["source"] != increment.get("source")
+            or not addrutil.same_building(address, row["address"])
+            or not addrutil.same_building(address, increment.get("address", ""))):
+        return False
+    url = canonical_listing_url(listing_url)
+    if (not url or url != canonical_listing_url(row["listing_url"])
+            or url != canonical_listing_url(increment.get("listing_url"))):
+        return False
+    check = _quality_dict(row["price_check"])
+    note = row["notes"] or ""
+    if (check.get("manual") or check.get("pending") or check.get("budget") != list(budget)
+            or not isinstance(check.get("monthly"), list)
+            or not (check["monthly"] or _UNKNOWN_PRICE.match(note)
+                    or note.startswith(("已报价套间均不在预算内", "套间每平方英尺报价", "仅有报价区间",
+                                         "套间报价缺少可确认", "未读取到套间租金")))):
+        return False
+    quality = _quality_dict(row["quality"])
+    if quality.get("known_archive") or quality.get("conflicts"):
+        return False
+    current = listing_increment.offers(increment)
+    selected = str(quality.get("unit") or "").casefold()
+    unit = addrutil.unit_key(address)
+    if (not check["monthly"] and not any(current.values()) and _cbre_quote_due(row, increment)
+            and (not unit or unit in current and (not selected or selected == unit))
+            and addrutil.unit_key(row["address"]) == unit):
+        return True
+    # 原挂牌只写楼栋，核价曾选中一个套间。新表同时列出原套间和其他明确套间时，
+    # 按整张表比较；原始街址中明确写出的房号不能降级为整楼。
+    if selected and selected != unit and (
+            unit or addrutil.unit_key(row["address"]) or selected not in current or len(current) < 2):
+        return False
+    return listing_increment.changed(quality, check, current)
+
+
+def _legacy_cbre_suites(row, address, listing_url, budget, card):
+    """旧版只核验了第一间。相同未指定房号的原挂牌允许重新读取一次，重新执行全部核查。"""
+    if (not isinstance(card, dict) or card.get("source") != "cbre" or row["source"] != "cbre"
+            or not valid_budget(budget) or row["reviewed"] or row["conclusion"] != "不通过"
+            or row["notes"] != "无法验证挂牌套间，不能用同楼其他房号代替，本轮跳过"
+            or row["step3"] or row["step4"] or row["price_history"] not in (None, "", "[]")
+            or any(card.get(k) for k in ("blocked", "gone", "excluded", "identity_conflict",
+                                         "is_campus", "building_unverified", "spaces_incomplete",
+                                         "term_conflicts", "requires_verification", "auth_required"))):
+        return False
+    q = _quality_dict(row["quality"])
+    context = q.get("retry_context")
+    scope = context.get("search_scope") if isinstance(context, dict) else None
+    checks = q.get("smarty_checks")
+    if (not isinstance(scope, dict) or scope.get("source") != "cbre" or not q.get("unit")
+            or q.get("conflicts") or q.get("spaces_incomplete") or q.get("known_archive")
+            or not isinstance(checks, list) or not checks
+            or any(not isinstance(check, dict) or "unit" in check for check in checks)
+            or checks[-1].get("kind") != "missing_suite" or not isinstance(q.get("spaces"), list)
+            or _quality_dict(row["price_check"]).get("manual")):
+        return False
+    url = canonical_listing_url(listing_url)
+    if not url or any(not isinstance(v, str) or canonical_listing_url(v) != url
+                      for v in (row["listing_url"], scope.get("listing_url"), card.get("listing_url"))):
+        return False
+    if any(not isinstance(v, str) or addrutil.unit_key(v) or not addrutil.same_building(address, v)
+           for v in (row["address"], scope.get("address"), card.get("address"), address)):
+        return False
+    from .listing_quality import space_unit
+    return any(isinstance(s, dict) and s.get("office_status") == "office"
+               and s.get("availability") != "unavailable" and not s.get("building_unverified")
+               and not s.get("introductory") and type(s.get("monthly")) in (float, int)
+               and 0 < s["monthly"] and budget[0] <= s["monthly"] <= budget[1]
+               and isinstance(s.get("name"), str) and (unit := space_unit(s))
+               and unit != str(q["unit"]).casefold() for s in q["spaces"])
+
+
+def _can_claim_price(con, rid, address, listing_url, budget, increment=None) -> bool:
     """同链接仍须核实楼栋，且地址与链接不能分别指向两条记录。"""
     row = con.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
-    if not row or not _can_retry_price(row, budget):
+    if not row:
+        return False
+    if increment is not None and row["conclusion"] == "待重试":
+        from .recovery import technical_managed
+        if technical_managed(_row_to_dict(row)):
+            return False
+    changed = not _can_retry_price(row, budget)
+    if (changed and not _changed_listing(row, address, listing_url, budget, increment)
+            and not _legacy_cbre_suites(row, address, listing_url, budget, increment)):
         return False
     other = (_qualified_address(row["address"], _quality_dict(row["quality"]))
              if addrutil.unit_key(address) else row["address"])
+    # 列表首次明确一个套间时，旧的整楼价格拒绝仍以同链接原子重查。
+    if changed and not addrutil.unit_key(other) and addrutil.unit_key(address):
+        if addrutil.unit_key(address) not in listing_increment.offers(increment):
+            return False
+        other = address
     if addrutil.unit_key(other) != addrutil.unit_key(address):
         return False
     # 与流水线核对详情地址的规则一致，允许卡片多写街区，拒绝邮编或路号冲突。
@@ -862,6 +981,21 @@ def recovery_rows(city, sources):
         con.close()
 
 
+def technical_rows(city, sources, since, until):
+    """按原记录时间挑选待重试，具体故障原因与地点由恢复策略再次校验。"""
+    if not city or not sources:
+        return []
+    con = _con()
+    try:
+        placeholders = ",".join("?" for _ in sources)
+        rows = con.execute(f"""SELECT * FROM records WHERE reviewed=0 AND conclusion='待重试'
+            AND source IN ({placeholders}) AND created_at BETWEEN ? AND ?
+            AND instr(lower(address),lower(?))>0 ORDER BY created_at,id""", (*sources, since, until, city))
+        return [_row_to_dict(r) for r in rows]
+    finally:
+        con.close()
+
+
 def claim_recovery(original, attempted_ids, budget, *, explicit=False, cancelled=None, resume=None, decision=None,
                    mode="retry", attempt_id=""):
     """原记录未发生变化才能领取。复用原 ID 并保留领取前的完整快照。"""
@@ -872,7 +1006,9 @@ def claim_recovery(original, attempted_ids, budget, *, explicit=False, cancelled
             con.execute("BEGIN IMMEDIATE")
             raw = con.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
             legacy = mode == record_retry.LEGACY_FULL_REVIEW
-            if mode not in ("retry", record_retry.LEGACY_FULL_REVIEW):
+            if mode not in ("retry", "technical", record_retry.LEGACY_FULL_REVIEW):
+                return False
+            if mode == "technical" and explicit:
                 return False
             if legacy and (not explicit or resume is not None or not attempt_id or decision is None):
                 return False
@@ -889,7 +1025,13 @@ def claim_recovery(original, attempted_ids, budget, *, explicit=False, cancelled
                 return False
             check = _quality_dict(raw["price_check"])
             now = time.time()
-            if explicit:
+            if mode == "technical":
+                from .recovery import technical_eligible
+                identity = retry_address(current)
+                if (check.get("manual") or not technical_eligible(current, budget)
+                        or _is_known_address(con, identity) or is_failed_address(identity)[0]):
+                    return False
+            elif explicit:
                 if legacy:
                     from .legacy_review import plan_row
                     retry = plan_row(original, budget)
@@ -916,6 +1058,10 @@ def claim_recovery(original, attempted_ids, budget, *, explicit=False, cancelled
             # 工人等待写锁期间可能收到停止指令，在事务内首次写入之前再确认。
             if cancelled is not None and cancelled():
                 return False
+            if mode == "technical":
+                quality = _retry_quality(original["quality"], budget)
+                quality["retry_context"]["technical_retry_at"] = now
+                original = dict(original, quality=quality)
             _claim_price_retry(con, rid, original, budget, renumber=not legacy)
             if legacy:
                 quality = _retry_quality(original["quality"], budget)
@@ -961,7 +1107,7 @@ def city_listing_addresses(city: str, budget=None) -> list:
 
 
 def has_record_for_address(address: str, listing_url: str = "",
-                           exclude_id: int = 0, *, budget=None, previous_address="") -> bool:
+                           exclude_id: int = 0, *, budget=None, previous_address="", increment=None) -> bool:
     """默认任何结论都去重。采集任务明确传入预算时，允许单独重查价格淘汰项。
 
     为什么必须有这道闸：收录表只在「通过」时写入，待人工/不通过/核查中的
@@ -974,15 +1120,21 @@ def has_record_for_address(address: str, listing_url: str = "",
         rid = _find_existing_record_id(con, previous_address or address, listing_url, exclude_id)
         if not rid:
             return bool(previous_address)
-        return not (budget and _can_claim_price(con, rid, address, listing_url, budget))
+        return not (budget and _can_claim_price(con, rid, address, listing_url, budget, increment))
     finally:
         con.close()
 
 
-def insert_record(d: dict, *, budget=None, previous_address="", attempted_ids=None) -> int:
+def insert_record(d: dict, *, budget=None, previous_address="", attempted_ids=None, increment=None) -> int:
     """插入或原子领取复核。持锁登记本任务已处理的 ID，避免重复调用付费接口。"""
     addr = d.get("address", "")
     quality = d.get("quality")
+    if increment is not None and valid_budget(budget):
+        if not isinstance(increment, dict) or increment.get("source") != d.get("source"):
+            return 0
+        quality = _retry_quality(quality, budget)
+        quality["retry_context"]["listing_offers"] = listing_increment.offers(increment)
+        d = dict(d, quality=quality)
     identity = (_qualified_address(addr, quality) or addr) if isinstance(quality, dict) else addr
     # 新记录默认"核查中"：流水线跑到判定步骤才会写终局结论。
     # 不再把"待人工"当默认值——否则任务运行中/中断时，半成品记录全堆进人工队列。
@@ -996,7 +1148,7 @@ def insert_record(d: dict, *, budget=None, previous_address="", attempted_ids=No
             if previous_address or rid:
                 if attempted_ids is not None and rid in attempted_ids:
                     return 0
-                if not budget or conclusion != "核查中" or not _can_claim_price(con, rid, identity, url, budget):
+                if not budget or conclusion != "核查中" or not _can_claim_price(con, rid, identity, url, budget, increment):
                     return 0
                 old_addr = con.execute("SELECT address FROM records WHERE id=?", (rid,)).fetchone()[0]
                 for key in {addr, old_addr}:
@@ -1365,7 +1517,8 @@ def records_stats(keyword: str = "", source: str = "", date: str = "", direct_on
 def list_records(conclusion: str = "", keyword: str = "",
                  source: str = "", date: str = "", direct_only: bool = False, *, include_trace=False,
                  visible: int = 0, offset: int = 0) -> list[dict]:
-    """核查记录列表（倒序）。conclusion 精确过滤；keyword 模糊匹配地址/中介/电话/邮箱/网址；
+    """核查记录列表（已通过按显示编号倒序，其余按物理 ID 倒序）。
+    conclusion 精确过滤；keyword 模糊匹配地址/中介/电话/邮箱/网址；
     source 按步骤1 数据源过滤（loopnet / crexi，两条线分开查看）；
     date 为 YYYY-MM-DD，只返回当天创建的记录（按日期导出用）。
 
@@ -1393,7 +1546,11 @@ def list_records(conclusion: str = "", keyword: str = "",
                      " OR listing_url LIKE ? OR notes LIKE ?)")
         args += [like] * 6
     where = " WHERE " + " AND ".join(conds) if conds else ""
-    sql = "SELECT * FROM records" + where + " ORDER BY id DESC"
+    # 老房源复核通过也会取得新的 seq_pass，应与新通过房源一样排在前面。
+    # 仅改变读取顺序，不重编任何编号；缺失/零编号仍沿用显示端的物理 ID 回退。
+    sort_key = "COALESCE(NULLIF(seq_pass, 0), id)" if conclusion == "通过" else "id"
+    order_by = f"{sort_key} DESC, id DESC" if conclusion == "通过" else "id DESC"
+    sql = "SELECT * FROM records" + where + " ORDER BY " + order_by
     con = _con()
     try:
         summaries = []
@@ -1403,16 +1560,19 @@ def list_records(conclusion: str = "", keyword: str = "",
             con.execute("BEGIN")
             rows = con.execute(sql + " LIMIT ? OFFSET ?", [*args, visible, offset]).fetchall()
             if not offset and len(rows) == visible:
-                # 同一读快照中以主键续读，隐藏行不解析核查日志、不遍历截图目录。
+                # 同一读快照中按相同排序键续读，避免老房源新通过后遗漏或重复摘要。
+                # 隐藏行不解析核查日志、不遍历截图目录。
                 columns = ("id,created_at,source,address,agent,phone,email,listing_url,conclusion,"
                            "seq_pass,seq_fail,seq_manual")
                 if include_trace:
                     columns += """, email_trace, CASE WHEN conclusion='通过' AND json_valid(quality)
                                     THEN json_extract(quality,'$.contacts.email') END AS email_proof"""
+                last = rows[-1]
+                last_key = (last["seq_pass"] or last["id"]) if conclusion == "通过" else last["id"]
                 summaries = con.execute(
                     "SELECT " + columns + " FROM records" + where +
-                    (" AND " if where else " WHERE ") + "id < ? ORDER BY id DESC",
-                    [*args, rows[-1]["id"]]).fetchall()
+                    (" AND " if where else " WHERE ") + f"({sort_key}, id) < (?, ?) ORDER BY " + order_by,
+                    [*args, last_key, last["id"]]).fetchall()
             elif offset and not conclusion:
                 total = con.execute("SELECT COUNT(*) FROM records" + where, args).fetchone()[0] - offset
             con.commit()
@@ -1576,23 +1736,39 @@ def page_key(city: str, state: str, price_min: int, price_max: int,
             f"|{int(price_min)}-{int(price_max)}")
 
 
-def page_seen_set(key: str, max_age_hours: float = 24) -> set:
-    """近期已检查页跨任务跳过；过期允许增量扫描，不删除历史进度。"""
+def page_interval_hours(key):
+    return 6 if key.startswith("officespace|") else 24
+
+
+def page_window(key, *, max_age_hours=None):
+    """页码与末页证据使用同一时钟。任一证据过期即允许重新检查。"""
+    hours = page_interval_hours(key) if max_age_hours is None else max_age_hours
+    now = datetime.now()
+
+    def expiry(stamp):
+        try:
+            start = datetime.fromisoformat(stamp)
+            end = start + timedelta(hours=hours)
+            return end if start <= now < end else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
     con = _con()
     try:
+        limit = con.execute("SELECT total_pages,checked_at FROM page_limits WHERE search_key=?", (key,)).fetchone()
         rows = con.execute("SELECT page,visited_at FROM searched_pages WHERE search_key=?", (key,)).fetchall()
-        now = datetime.now()
-        fresh = set()
-        for page, visited_at in rows:
-            try:
-                age = (now - datetime.fromisoformat(visited_at)).total_seconds()
-                if 0 <= age < max_age_hours * 3600:
-                    fresh.add(page)
-            except (TypeError, ValueError):
-                continue  # 无法核对的时间不能永久挡住新挂牌。
-        return fresh
     finally:
         con.close()
+    fresh = {page: end for page, stamp in rows if (end := expiry(stamp))}
+    until = expiry(limit[1]) if limit else None
+    total = limit[0] if until else 0
+    complete = 0 < total <= len(fresh) and all(i in fresh for i in range(1, total + 1))
+    due = min(until, min(fresh[i] for i in range(1, total + 1))) if complete else None
+    return set(fresh), total, due
+
+
+def page_seen_set(key: str, max_age_hours=None) -> set:
+    return page_window(key, max_age_hours=max_age_hours)[0]
 
 
 def page_mark(key: str, page_no: int) -> None:
@@ -1634,21 +1810,9 @@ def page_reset(key: str) -> int:
 
 # ---------- 真实末页探测结果（列表页条数估值靠不住，实测一次就记住） ----------
 
-def page_limit_get(key: str, max_age_days: int = 1) -> int:
-    """该搜索条件实测的末页页码；超过 max_age_days 视为过期（房源会增减）→ 返回 0。"""
-    con = _con()
-    try:
-        row = con.execute(
-            "SELECT total_pages, checked_at FROM page_limits WHERE search_key=?", (key,)).fetchone()
-    finally:
-        con.close()
-    if not row:
-        return 0
-    try:
-        age = (datetime.now() - datetime.fromisoformat(row[1])).total_seconds() / 86400
-    except Exception:
-        return 0
-    return int(row[0]) if age <= max_age_days else 0
+def page_limit_get(key: str, max_age_days=None) -> int:
+    hours = None if max_age_days is None else max_age_days * 24
+    return page_window(key, max_age_hours=hours)[1]
 
 
 def page_limit_set(key: str, total_pages: int) -> None:

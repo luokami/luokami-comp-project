@@ -69,13 +69,15 @@ class _PagePriority:
         return chosen
 
 
-def _eligible(live, cooling, cancelled, clock, pause, recovery):
+def _eligible(live, cooling, cancelled, clock, pause, recovery, finish_idle=None):
     """冷却不占浏览器读取名额；全部冷却时等待最早的探测时间。"""
     while not cancelled():
         now = clock()
         due = [s for s in live if (cooling.get(s, 0) <= now
                                   or (recovery is not None and recovery.failure(s) is not None
                                       and not getattr(recovery, "background", False)))]
+        if finish_idle and finish_idle():
+            return []
         if due:
             return due
         pause(min(0.2, max(0, min(cooling[s] for s in live) - now)))
@@ -83,14 +85,16 @@ def _eligible(live, cooling, cancelled, clock, pause, recovery):
 
 
 def serial_batches(sources, stream, sessions, cancelled, activity, failure,
-                   *, clock=time.monotonic, pause=time.sleep, recovery=None):
+                   *, clock=time.monotonic, pause=time.sleep, recovery=None, finish_idle=None):
     live = {s: stream(s, sessions) for s in sources}
     cooling = {}
     priority = _PagePriority()
     try:
         while live and not cancelled():
             results = {}
-            waiting = _eligible(list(live), cooling, cancelled, clock, pause, recovery)
+            waiting = _eligible(list(live), cooling, cancelled, clock, pause, recovery, finish_idle)
+            if not waiting:
+                return
             waiting = priority.select(waiting, len(waiting))
             gate = Round(len(waiting))
             while waiting and not cancelled():
@@ -170,7 +174,7 @@ class BatchReady:
 
 
 def parallel_batches(sources, limit, stream, cancelled, activity, failure, close_browser, start_round,
-                     *, clock=time.monotonic, pause=time.sleep, recovery=None, can_read=None):
+                     *, clock=time.monotonic, pause=time.sleep, recovery=None, can_read=None, finish_idle=None):
     """每站最多读取一页，先返回的先派发，各站独立补货。"""
     priority = _PagePriority()
     shutdown = Event()
@@ -208,6 +212,11 @@ def parallel_batches(sources, limit, stream, cancelled, activity, failure, close
             for key in live:
                 if key in pending or key in buffered:
                     continue
+                if finish_idle and (pending or buffered) and priority.empty.get(key, 0) >= 3:
+                    # 等待同轮慢来源交付，避免多个空来源交替抢读而一直无法检查换城。
+                    if key in signals:
+                        signals.pop(key).set_result(None)
+                    continue
                 if cooling.get(key, 0) > now and not (recovery and recovery.failure(key)
                         and not getattr(recovery, "background", False)):
                     continue
@@ -218,6 +227,8 @@ def parallel_batches(sources, limit, stream, cancelled, activity, failure, close
                 ready.append(key)
                 # 已可读但尚未取得线程名额的页面也属于本轮交叉核对。
                 signals.setdefault(key, Future())
+            if not pending and not buffered and finish_idle and finish_idle():
+                return
             # 提交前分配名额，避免已经排队的低优先级读取挡住其他来源。
             for key in priority.select(ready, limit - len(pending)):
                 pending[key] = pools[key].submit(read, key)
@@ -264,7 +275,7 @@ def parallel_batches(sources, limit, stream, cancelled, activity, failure, close
                 # 退避结束后留少量解析时间，但慢页最多占用 0.8 秒的核对窗口。
                 grace = 0.8
                 if signals and not pending and not queued:
-                    remaining = max(cooling[k] for k in signals) - clock()
+                    remaining = max(cooling.get(k, 0) for k in signals) - clock()
                     grace = min(0.8, max(0.4, remaining + 0.15))
                 yield group, BatchReady(signals.values(), grace=grace)
     finally:

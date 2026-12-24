@@ -40,10 +40,14 @@ def _size_sf(area):
     return None
 
 
+def _quote_match(price_text):
+    price = re.sub(r"（[^（）]*\d+ SF）$", "", str(price_text or "").strip())
+    return _QUOTE.fullmatch(price)
+
+
 def monthly_price(price_text: str, area: str = "") -> float | None:
     """只换算完整单一报价。按平方英尺报价还需唯一面积，不能推测周期或取区间端点。"""
-    price = re.sub(r"（[^（）]*\d+ SF）$", "", str(price_text or "").strip())
-    quote = _QUOTE.fullmatch(price)
+    quote = _quote_match(price_text)
     if not quote:
         return None
     amount = float(quote[1].replace(",", ""))
@@ -233,6 +237,10 @@ def assess_terms(cand: dict, space: dict | None = None) -> dict:
         elif monthly and abs(monthly - declared) > 0.01:
             monthly = None
             conflicts.append("套间标注月租与报价换算不一致")
+    # CBRE 有时仅保留周期而丢失面积单位，不能把疑似单价当成整套月租或自行乘面积。
+    if (cand.get("source") == "cbre" and size and size >= 1000 and monthly and monthly < 100
+            and (quote := _quote_match(rent_part(rate))) and not quote[2]):
+        conflicts.append("CBRE 大面积房源整套月租不足 $100，需核实是否遗漏每平方英尺单位")
     lease = lease_fields(cand, space)
     conditions, introductory, offer_conflicts = offer_conditions(row, rate, monthly)
     conflicts.extend(c for c in offer_conflicts if c not in conflicts)

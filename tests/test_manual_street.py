@@ -139,6 +139,23 @@ class ManualStreetTests(TestCase):
         self.assertCountEqual([Path(p).name for p in photo_policy.approval_photos(new)], self.body["views"])
         self.assertEqual(self.post().status_code,409)
 
+    def test_old_manual_approval_and_future_new_passes_sort_first_without_renumbering(self):
+        existing = [store.insert_record(dict(address=f"{n} Other St, Austin, TX", conclusion="通过"))
+                    for n in (456, 789)]
+        previous = {rid: store.get_record(rid)["seq_pass"] for rid in existing}
+        response = self.post(views=self.body["views"][:1])
+        self.assertEqual(response.status_code, 200, response.text)
+        rows = self.client.get("/api/records", params={"conclusion": "通过", "visible": 1}).json()
+        self.assertEqual([r["id"] for r in rows], [self.rid, *reversed(existing)])
+        self.assertEqual(rows[0]["seq"], max(previous.values()) + 1)
+        self.assertEqual(self.client.get("/api/records", params={"conclusion": "通过", "visible": 1,
+                                                              "offset": 1}).json()[0]["id"], existing[-1])
+        new_id = store.insert_record(dict(address="999 New St, Austin, TX", conclusion="通过"))
+        new_rows = self.client.get("/api/records", params={"conclusion": "通过"}).json()
+        self.assertEqual([r["id"] for r in new_rows], [new_id, self.rid, *reversed(existing)])
+        self.assertEqual([r["seq"] for r in new_rows], [4, 3, 2, 1])
+        self.assertEqual({rid: store.get_record(rid)["seq_pass"] for rid in existing}, previous)
+
     def test_manual_one_or_two_views_without_extra_note(self):
         for count in (1, 2):
             with self.subTest(count=count):

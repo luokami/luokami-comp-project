@@ -42,6 +42,13 @@ class CardCaptureTests(unittest.TestCase):
             frames.attach(self.result)
         return self.candidate.get("_screen_card")
 
+    def test_partial_render_crops_matched_cards_only(self):
+        self.result.update(status="warn", missing_cards=2)
+        self.assertTrue(self.run_capture())
+        self.candidate.pop("_screen_card")
+        self.result.update(requires_verification=True)
+        self.assertIsNone(self.run_capture())
+
     def test_single_shot_density_and_exact_crop(self):
         card = self.run_capture()
         self.capture.assert_called_once_with(self.page, "listing", pending_fonts=True)

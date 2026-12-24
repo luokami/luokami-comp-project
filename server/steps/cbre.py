@@ -210,9 +210,11 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
             else:
                 body = pg.evaluate("() => document.body.innerText") or ""
                 if commercialcafe._blocked(body):
-                    return False
-                if query and query.get("received") and pg.evaluate(_CARDS_JS):
-                    # 列表已返回，交给 _stable_cards 等待筛选稳定，避免刷新中断房源图和筛选。
+                    raise _PageError(listing_access.failure("CBRE 列表访问受限", blocked=True,
+                                                            **listing_access.verification_fields(body)))
+                if query and query.get("office_response") is not None:
+                    # 当前页 Office 请求已返回。即使 DOM 仍空，也先核对正文和卡片，
+                    # 避免重载打断正在渲染的结果，或把重载前的响应带入新文档。
                     return True
                 if _EMPTY.search(body):
                     return True
@@ -264,28 +266,63 @@ def _parse_card(text: str, city: str, state: str) -> dict:
             "raw_price": raw_quote("\n".join(fields)), **_lease_metadata(lines)}
 
 
-def _stable_cards(pg, city: str, state: str, *, timer=None) -> tuple:
-    """Coveo 初次就绪后仍可能清空列表再渲染。只在本市卡片连续稳定后提前返回。"""
+def _card_address(card):
+    """这里只判断卡片是否已渲染地址，城市和用途仍由采集阶段逐条核对。"""
+    lines = _detail_lines(card.get("text", ""))
+    positions = [i for i, line in enumerate(lines) if _CITY_STATE.search(line)]
+    return _address_at(lines, positions[0]) if len(positions) == 1 else ""
+
+
+def _local_results_heading(body, city, state):
+    # CBRE 范围搜索会列出周边城市。只有标题已切到目标城市，才能提前结束全异地页。
+    heading = re.search(r"(?im)^\s*[1-9][\d,]*\s+propert(?:y|ies)\s+for lease in or near\s+([^\r\n]+)", body)
+    return bool(heading and matches_location(heading[1].strip(), city, state))
+
+
+def _stable_cards(pg, city: str, state: str, *, timer=None, query=None) -> tuple:
+    """旧页也可能连续稳定。先等当前查询的挂牌全部出现，再核对连续两帧。"""
     previous = None
-    for attempt in range(11):
+    expected = (query or {}).get("office_ids")
+    last = 18 if expected else 10
+    for attempt in range(last + 1):
         if timer:
             timer.wait("挂牌渲染", 1)
+        if query and query.get("error"):
+            raise _PageError(query["error"])
         cards = pg.evaluate(_CARDS_JS) or []
         try:
             low = (pg.evaluate("() => document.body.innerText") or "").lower()
         except Exception:
             low = ""
+        if query and query.get("error"):
+            raise _PageError(query["error"])
         if commercialcafe._blocked(low):
-            break
-        if attempt == 10 and previous != cards:
+            raise _PageError(listing_access.failure("CBRE 挂牌渲染期间访问受限", blocked=True,
+                                                    **listing_access.verification_fields(low)))
+        if query and query.get("office_response") is not query.get("validated_office_response"):
+            return [], "loading"  # 由外层先校验新响应，不能沿用上一轮的挂牌标识。
+        if expected:
+            cards = [c for c in cards if isinstance(c, dict) and _listing_id(c.get("url", "")) in expected]
+        if attempt == last and previous != cards:
             # 最后一次采样仍在换页，不能把瞬时空白或部分挂牌记作完整页。
             return [], "loading"
-        if attempt >= 2 and cards and cards == previous and not _EMPTY.search(low) and any(
-                _parse_card(c.get("text", "") if isinstance(c, dict) else str(c), city, state) for c in cards):
-            break
-        # 真正空页和周边城市结果也等完宽限期，不把中途的 0 Results 当最终结果。
+        # 当前查询为空时，残留的本市卡片也不能提前结束等候。地图联动可能再返回同页结果。
+        if (attempt >= 2 and cards and cards == previous and not _EMPTY.search(low)
+                and not (query and query.get("office_empty"))):
+            if expected:
+                # 主键都出现不代表每张卡都已加载地址。全为周边城市也可确认渲染完毕。
+                if expected == {_listing_id(c.get("url", "")) for c in cards}:
+                    addresses = [_card_address(c) for c in cards]
+                    # 个别缺地址最多多等 4 秒，随后沿用补录流程，其余挂牌继续。
+                    if ((all(addresses) or (attempt >= 6 and any(addresses)))
+                            and (any(matches_location(a, city, state) for a in addresses)
+                                 or _local_results_heading(low, city, state))):
+                        break
+            elif any(_parse_card(c.get("text", "") if isinstance(c, dict) else str(c), city, state)
+                     for c in cards):
+                break
         previous = cards
-        if attempt < 10:
+        if attempt < last:
             pg.wait_for_timeout(timer.wait("挂牌渲染", 1000) if timer else 1000)
     return cards, low
 
@@ -314,22 +351,42 @@ def _apply_office_filter(pg, city, state, page_no, query, *, timer=None):
     def timeout(stage, ms=5000):
         return timer.wait(stage, ms) if timer else ms
 
-    direct_response = query.get("office_response")
+    def direct():
+        if query.get("expected_page") == page_no and query.get("error"):
+            raise _PageError(query["error"])
+        return query.get("office_response")
+
+    direct_response = direct()
     if direct_response is None:
-        timeout("Office 筛选控件")
-        filters = pg.get_by_role("button", name="Filters", exact=True).first
-        desktop = not filters.is_visible()
-        if desktop:
-            opener = pg.get_by_text("All Property Types", exact=True).first
-            if not opener.is_visible():
+        # 列表先于筛选栏挂载时，单次 is_visible 会选错桌面/移动控件。
+        # 在同一页面短暂等候，已匹配的查询一旦返回就不再点选或导航。
+        for attempt in range(33):
+            timeout("Office 筛选控件")
+            if attempt % 4 == 0:
+                body = pg.evaluate("() => document.body.innerText")
+                if isinstance(body, str) and commercialcafe._blocked(body):
+                    raise _PageError(listing_access.failure("CBRE 筛选期间访问受限", blocked=True,
+                                                            **listing_access.verification_fields(body)))
+            filters = pg.get_by_role("button", name="Filters", exact=True).first
+            desktop = not filters.is_visible()
+            opener = pg.get_by_text("All Property Types", exact=True).first if desktop else filters
+            if desktop and not opener.is_visible():
                 opener = pg.get_by_text("Office", exact=True).first
-            opener.click(timeout=timeout("Office 筛选控件"))
-        else:
-            filters.click(timeout=timeout("Office 筛选控件"))
+            visible = opener.is_visible()
+            direct_response = direct()
+            if direct_response is not None or visible:
+                break
+            if attempt == 32:
+                raise TimeoutError("CBRE Office 筛选控件未就绪")
+            pg.wait_for_timeout(timeout("Office 筛选控件", 250))
+    if direct_response is None:
+        opener.click(timeout=timeout("Office 筛选控件"))
         office = pg.get_by_label("Office", exact=True)
         already_selected = desktop and office.is_checked(timeout=timeout("Office 筛选控件"))
-        query.clear()
-        query["expected_page"] = 1
+        direct_response = direct()
+        if direct_response is None:
+            query.clear()
+            query["expected_page"] = 1
     sent = []
     completed = query.get("finished_requests", [])
     requested_page = [page_no if direct_response is not None else 1]
@@ -427,7 +484,11 @@ def _apply_office_filter(pg, city, state, page_no, query, *, timer=None):
             raise _PageError(listing_access.failure("CBRE Office 条目与总数矛盾", retryable=True))
         if not ids and not empty:
             raise _PageError(listing_access.failure("CBRE Office 响应无法确认房源标识", retryable=True))
-        query.update(office_ids=ids, office_empty=empty)
+        # 核对官网主结果总数、当前页号和主键数。不能按本市保留条数或短页猜末页。
+        last_page = ("Documents" in metadata and type(total) is int and total > 0
+                     and all(count == total for count in counts)
+                     and 0 < len(ids) <= 24 and len(ids) == len(items) == total - 24 * (requested_page[0] - 1))
+        query.update(office_ids=ids, office_empty=empty, office_last=last_page)
         query["validated_office_response"] = response
         query["received"] = True
 
@@ -499,6 +560,7 @@ def _search_page(city, state, limit, tag, page, timer):
         url += f"&page={page_no}"
     shot = ""
     texts: list = []
+    missing_cards = 0
     pg = None
     try:
         pg = browser.new_page_in(_PROFILE)
@@ -511,32 +573,50 @@ def _search_page(city, state, limit, tag, page, timer):
         # 列表首屏实测要 12s 左右（Nashville t=4s 0 张、t=8s 0 张、t=12s 25 张），
         # 等待时间给不够就会误判成「本页没有房源」
         _open(pg, url, _list_ready_js(state), tries=2, wait=13000, retry_wait=9000, query=query, timer=timer)
-        _apply_office_filter(pg, city, state, page_no, query, timer=timer)
+        try:
+            _apply_office_filter(pg, city, state, page_no, query, timer=timer)
+        except Exception as exc:
+            if query.get("error"):
+                return query["error"]
+            if (type(exc).__name__ != "TimeoutError" or timer.stage != "Office 筛选控件"
+                    or query.get("expected_page") != page_no or query.get("office_response") is None):
+                raise
+            # 控件操作期间原始同页响应已到达。下方沿用同一套正文及挂牌匹配校验。
         settled = False
         for attempt in range(3):
             latest = query.get("office_response")
             if latest is not None and latest is not query.get("validated_office_response"):
                 _apply_office_filter(pg, city, state, page_no, query, timer=timer)
-            texts, low = _stable_cards(pg, city, state, timer=timer)
+            texts, low = _stable_cards(pg, city, state, timer=timer, query=query)
+            if query.get("error"):
+                return query["error"]
             if query.get("office_response") is not query.get("validated_office_response"):
                 continue  # 定位/地图联动可能在首次列表之后再发一轮同页查询。
             rendered = {_listing_id(c.get("url", "")) for c in texts if isinstance(c, dict)}
-            if ("office_ids" not in query or query["office_ids"].issubset(rendered)
-                    and not (query["office_empty"] and (texts or "loading" in low))):
-                settled = True
-                break
+            settled = ("office_ids" not in query or query["office_ids"].issubset(rendered)
+                       and not (query["office_empty"] and (texts or "loading" in low)))
+            break
         if not settled:
-            return listing_access.failure("CBRE Office 新结果尚未完整渲染，未采用旧列表", retryable=True)
-        if query.get("error"):
-            return query["error"]
-        if "office_ids" in query:
-            rendered = {_listing_id(c.get("url", "")) for c in texts if isinstance(c, dict)}
-            if not query["office_ids"].issubset(rendered) or (query["office_empty"] and (texts or "loading" in low)):
-                return listing_access.failure("CBRE Office 新结果尚未完整渲染，未采用旧列表", retryable=True)
-            texts = [c for c in texts if isinstance(c, dict) and _listing_id(c.get("url", "")) in query["office_ids"]]
+            expected = query.get("office_ids", set())
+            matched = {_listing_id(c.get("url", "")) for c in texts if isinstance(c, dict)} & expected
+            if query.get("office_empty"):
+                return listing_access.failure("CBRE Office 查询为空，但页面仍有旧挂牌或仍在加载，保留本页待补查",
+                                              retryable=True)
+            if (not matched or query.get("office_response") is not query.get("validated_office_response")
+                    or _EMPTY.search(low) or "loading" in low):
+                return listing_access.failure(
+                    f"CBRE Office 新结果尚未完整渲染，未采用旧列表（匹配 {len(matched)}/{len(expected)} 条）",
+                    retryable=True)
+            # 只保留连续两帧稳定且与本页查询主键吻合的卡片，缺失部分不参与末页判断。
+            texts = [c for c in texts if isinstance(c, dict) and _listing_id(c.get("url", "")) in matched]
+            missing_cards = len(expected - matched)
         # 通用截图最多另等 20 秒，不能因留档耗尽最后的页面预算。
         if timer.wait("列表截图", 20000) == 20000:
             shot = card_capture.shot(browser.shot, pg, f"{tag}_cbre", pending_fonts=True)
+        if query.get("error"):
+            return query["error"]
+        if query.get("office_response") is not query.get("validated_office_response"):
+            return listing_access.failure("CBRE 截图期间列表已更新，保留本页待补查", retryable=True)
         timer.mark("核对挂牌")
         blocked = commercialcafe._blocked(low)
         if blocked or (not texts and "page not found" in low):
@@ -594,10 +674,14 @@ def _search_page(city, state, limit, tag, page, timer):
                 "candidates": [], "screenshot": shot, "total_pages": 0,
                 "not_found": empty, "retryable": not empty}
     msg = f"CBRE 第 {page_no} 页采集到 {len(candidates)} 个 {city}, {state} 房源，排除 {outside} 个异地挂牌"
-    return {"status": "pass" if candidates else "warn", "message": msg, "candidates": candidates,
+    if missing_cards:
+        msg += f"，本页匹配 {len(matched)}/{len(expected)} 条，缺失部分待补查"
+    return {"status": "pass" if candidates and not missing_cards else "warn", "message": msg,
+            "candidates": candidates, "missing_cards": missing_cards,
             **card_capture.missing_fields(skipped),
             "screenshot": shot, "total_pages": 0, "page_ids": sorted(page_ids),
-            "outside_city": outside, "filtered": not candidates}
+            "outside_city": outside, "filtered": not candidates,
+            "last_page": bool(query.get("office_last") and page_ids == query.get("office_ids"))}
 
 
 # ---------- 详情页解析 ----------
@@ -728,7 +812,7 @@ def _detail_address(lines: list) -> tuple:
 
 _RENT = re.compile(r"^(?:lease (?:rate|price)|rent(?:al rate)?|base rent|asking (?:rent|rate))\b(?!\s+type\b)\s*:?\s*(.*)$", re.I)
 _PERIOD = r"(?:mo|month|yr|year)"
-_RENT_HEADER = re.compile(rf"\(\s*\$\s*/\s*{commercialcafe._SF}\s*/\s*({_PERIOD})\s*\)\s*:?", re.I)
+_RENT_HEADER = re.compile(rf"\(\s*(?:\$|USD)\s*/\s*{commercialcafe._SF}\s*/\s*({_PERIOD})\s*\)\s*:?", re.I)
 _SF_AMOUNT = re.compile(rf"\$\s*\d+(?:\.\d+)?\s*/\s*{commercialcafe._SF}", re.I)
 
 
@@ -747,7 +831,7 @@ def _join_rent_units(lines: list) -> list:
             continue
         if label and i < len(lines):
             header = _RENT_HEADER.fullmatch(label[1])
-            if header and re.fullmatch(r"\$?\d+(?:\.\d+)?", lines[i]):
+            if header and re.fullmatch(r"\$?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", lines[i]):
                 line = "Lease Rate $" + lines[i].lstrip("$") + "/SF/" + header[1]
                 i += 1
             else:

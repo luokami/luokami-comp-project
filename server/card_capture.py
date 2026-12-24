@@ -125,7 +125,9 @@ class _Cards:
         if (not isinstance(result, dict) or result.get("blocked") or result.get("not_found")
                 or result.get("http_status") not in (None, 200) or result.get("empty") or result.get("gone")
                 or result.get("page_ok") is False or result.get("cancelled")
-                or (result.get("status") != "pass" and not result.get("rescue_address_only"))):
+                or result.get("requires_verification") or result.get("auth_required")
+                or (result.get("status") != "pass" and not result.get("rescue_address_only")
+                    and not (result.get("status") == "warn" and result.get("missing_cards")))):
             return
         skipped = set(result.get("skipped_listing_ids") or ())
         parsed = {c.get("listing_url") for c in result.get("candidates") or [] if isinstance(c, dict)}

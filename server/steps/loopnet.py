@@ -393,15 +393,92 @@ def _table_spaces(lines, address, *, all_buildings=False):
     return out
 
 
-def parse_detail_text(text: str) -> dict:
+_STREET_END = (r"(?:st(?:reet)?|ave(?:nue)?|rd|road|blvd|boulevard|dr(?:ive)?|way|"
+               r"hwy|highway|pkwy|parkway|ln|lane|ct|court|cir|circle|pl|place|ter|terrace)"
+               r"\.?(?:\s+[NSEW]{1,2})?")
+_HEADING_QUALIFIER = re.compile(r"(?i)^(?:(?:suite|ste|unit|room|rm|apt|bldg|building|floor|fl)\b|#|\d+(?:st|nd|rd|th) floor\b)")
+
+
+def _heading_parts(line):
+    parts = []
+    for part in re.split(r"\s+[|·•–—-]\s+", line):
+        if parts and _HEADING_QUALIFIER.match(part):
+            # 网站在地址前后都可能放套间号。后置限定移到城市前，不能丢成裸楼。
+            location = CITY_STATE_ZIP.search(parts[-1])
+            idx = location.start() if location else len(parts[-1])
+            parts[-1] = parts[-1][:idx] + " " + part + parts[-1][idx:]
+        else:
+            parts.append(part)
+    return parts
+
+
+def _header_addresses(text):
+    """只在同一挂牌标题内组装相邻地址行，不从搜索城市、网址或附近物业补字段。"""
+    lines = [line.strip(" ,") for line in text.splitlines() if line.strip()]
+    for i, line in enumerate(lines):
+        line = re.sub(r"(?<=\d)\s*[-–—]\s*(?=\d)", "-", line)
+        for part in _heading_parts(line):
+            value = part.strip()
+            if not re.match(r"^\d+\S*\s+\S", value):
+                continue
+            following = lines[i + 1:i + 4]
+            if following and re.fullmatch(rf"(?i)\d+\S*\s+.+\s+{_STREET_END}", value):
+                location = following[0]
+                if len(following) > 1 and re.fullmatch(r"[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?", following[1]):
+                    location += ", " + following.pop(1)
+                if CITY_STATE_ZIP.fullmatch(location):
+                    value += ", " + location
+                    following.pop(0)
+            if following and re.search(r",\s*[A-Z]{2}$", value) and re.fullmatch(r"\d{5}(?:-\d{4})?", following[0]):
+                value += " " + following[0]
+            if not listing_parts(value):
+                # 标题里的街道和城市常只有空格，须同时有街道后缀、州和邮编。
+                match = re.fullmatch(rf"(?i)(\d+\S*\s+.+?\s+{_STREET_END})\s+"
+                                     r"([A-Za-z .'-]+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?)", value)
+                if match:
+                    value = f"{match[1]}, {match[2]}"
+            if listing_parts(value):
+                yield value
+
+
+def _detail_key(info):
+    # 核价字段和套间明细必须稳定，推荐、营销文字、计数器等变化不重置等待。
+    # 有 See More 的长表可能只展示一部分，保留已核实的行和 spaces_incomplete。
+    if info.get("terms_loading") or (info.get("spaces_total") and not info.get("campus_spaces") and not info.get("raw_price")):
+        return None
+    return tuple(info.get(key) for key in ("address", "raw_price", "price", "area", "use_type",
+                 "building_sf", "spaces_total", "campus_spaces", "is_campus", "spaces_incomplete"))
+
+
+def parse_detail_text(text: str, *, headings=(), title="") -> dict:
     """同一入口供浏览器和保存的 innerText 回放。财务宣传、收入和周边物业不参与核价。"""
     inquiry_button = bool(re.search(r"(?im)^Request Details\s*$", text))
-    text = re.split(r"(?im)^\s*(?:similar|nearby|other) (?:listings|properties)\b", text, maxsplit=1)[0]
+    text = re.split(r"(?im)^\s*(?:similar|nearby|other|recommended) (?:listings|properties)\b", text, maxsplit=1)[0]
     lines = text.splitlines()
-    header = re.split(r"(?im)^(?:Highlights|Available Spaces|Property Details|\d+ Spaces Available)\s*$",
+    header = re.split(r"(?im)^(?:Highlights|Available Spaces|Property Details|\d+ Spaces? Available)\s*$",
                       "\n".join(lines[:35]), maxsplit=1)[0]
-    addresses = {line.strip() for line in header.splitlines() if listing_parts(line)}
-    address = addresses.pop() if len(addresses) == 1 else ""
+    visible = list(_header_addresses(header))
+    headings = [heading.strip() for heading in headings if isinstance(heading, str) and heading.strip() in text]
+    for heading in headings:
+        visible.extend(_header_addresses(heading))
+    # 网页标题仅作交叉核对，不单独作为挂牌地址，也不将多个相邻楼栋合成一个。
+    evidence = visible + list(_header_addresses(title))
+    address = max(visible, key=lambda a: (bool(unit_key(a)), bool(listing_parts(a)[3])), default="")
+    units = {unit_key(a) for a in evidence if unit_key(a)}
+    zips = {listing_parts(a)[3] for a in evidence if listing_parts(a)[3]}
+    conflict = bool(address and (len(units) > 1 or len(zips) > 1 or
+                                any(not same_building(address, other) for other in evidence)))
+    if address and not conflict:
+        # 单独一行的标题街址只能否决错楼，不能补全缺失的城市、州或邮编。
+        for heading in [*headings, title]:
+            street = re.split(r"\s+[|·•]\s+|\n", heading)[0].strip(" ,")
+            street = re.sub(r"(?<=\d)\s*[-–—]\s*(?=\d)", "-", street)
+            if re.fullmatch(rf"(?i)\d+\S*\s+.+\s+{_STREET_END}", street):
+                if not same_building(address, street + CITY_STATE_ZIP.search(address)[0]):
+                    conflict = True
+                    break
+    if conflict:
+        address = ""
     campus_spaces = _table_spaces(lines, address, all_buildings=True)
     spaces = [space for space in campus_spaces if space["building_address"] == address]
     addresses = list(dict.fromkeys([address] + [s["building_address"] for s in campus_spaces])) if address else []
@@ -423,8 +500,11 @@ def parse_detail_text(text: str) -> dict:
     if not spaces:
         meta["use_type"] = _card_use(header)
     meta["inquiry_button"] = inquiry_button
+    meta["terms_loading"] = bool(re.search(
+        r"(?im)^\s*loading(?:[ .…]*$|\s+(?:leasing|available|space|unit|suite|rent|price|rate|property|listing)\w*\b)",
+        text))
     contact = _leasing_contact(text)
-    return dict(address=address, unverified_address=not address, spaces=spaces, price=price,
+    return dict(address=address, unverified_address=not address, address_conflict=conflict, spaces=spaces, price=price,
                 campus_spaces=campus_spaces, campus_addresses=addresses, is_campus=is_campus,
                 raw_price=raw_quote(raw) or raw, area=_parse_area(header, labeled_only=True), photo_urls=[],
                 brokerage=extract_brokerage(text, contact["agent"], "loopnet"),
@@ -872,7 +952,17 @@ _CONTACT_JS = r"""
 
 
 _DETAIL_JS = r"""
-() => ({body: document.body?.innerText || "", loading: document.readyState === "loading"})
+() => {
+    const current = /\/Listing\/(?:[^/]+\/)?(\d+)\/?$/i.exec(location.pathname);
+    const canonical = document.querySelector('link[rel="canonical"]')?.href;
+    const listed = canonical && /\/Listing\/(?:[^/]+\/)?(\d+)\/?$/i.exec(new URL(canonical).pathname);
+    const headings = [...document.querySelectorAll("h1")].filter(el =>
+        el.getClientRects().length && !el.closest('nav,footer,aside,form,[class*="similar" i],'
+            + '[class*="nearby" i],[class*="related" i],[class*="recommend" i]'))
+        .map(el => el.innerText.trim()).filter(Boolean);
+    return {body: document.body?.innerText || "", loading: document.readyState === "loading",
+            headings, identity_conflict: !!(listed && (!current || listed[1] !== current[1]))};
+}
 """
 
 
@@ -962,7 +1052,9 @@ def fetch_broker_info(listing_url: str, *, screenshot=False, _scheduled=False) -
             return {**empty, "status": "fail"}
         page = browser.new_listing_page()
         info, text = listing_access.detail_page(
-            page, "LoopNet", listing_url, _DETAIL_JS, lambda d: parse_detail_text(d["body"]), client=browser)
+            page, "LoopNet", listing_url, _DETAIL_JS,
+            lambda d: parse_detail_text(d["body"], headings=d.get("headings") or (), title=d["title"]),
+            client=browser, stable_key=_detail_key)
         if not text:
             if info.get("blocked"):
                 _record_block()

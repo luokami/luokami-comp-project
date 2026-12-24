@@ -33,8 +33,11 @@ const icon=name=>'<svg class="ico" viewBox="0 0 24 24"><path d="'+paths[name]+'"
     </div>`);
   home.insertAdjacentHTML("afterbegin",`
     <div class="sideOnly" id="sideSetup">
-      <div class="sideRow"><h1>新建核查任务</h1><button class="sideLink" id="sideReset">${icon('reset')}恢复默认</button></div>
-      <p class="sideLead">选择核查范围和数据源，设置每月租金预算与通过目标。</p>
+      <div class="sideRow sideHeroHead">
+        <div><span class="sideKicker">VERIFICATION WORKBENCH</span><h1>新建核查任务</h1>
+          <p class="sideLead">选择核查范围和数据源，设置每月租金预算与通过目标。</p></div>
+        <button class="sideLink" id="sideReset">${icon('reset')}恢复默认</button>
+      </div>
       <div class="sideCols"><div>
         <div class="card">
           <div class="sideRow"><h2>${icon("pin")}核查范围</h2><label class="sideToggle" title="按城市依次核查，累计通过达标时结束">多城市轮次</label></div>
@@ -60,7 +63,46 @@ const icon=name=>'<svg class="ico" viewBox="0 0 24 24"><path d="'+paths[name]+'"
         <div class="sideFlow"><b>核查流程</b><div>挂牌与租金核对</div><div>Smarty 地址验证</div><div>AI 街景同楼比对</div><div>OpenCorporates 查重</div></div>
       </div></div>
     </div>`);
-  $("#page-progress").innerHTML = '<div class="sideRow"><h1>任务进度</h1><div id="sideStop"></div></div><div id="sideMeta"></div>';
+  $("#page-progress").innerHTML = '<header class="sidePageHead sideProgressHead"><div><span class="sideKicker">LIVE MONITOR</span><h1>任务进度</h1></div><div id="sideStop"></div></header><div id="sideMeta"></div>';
+
+  // 其余页面的标题由这里统一补上（只在侧栏版显示）。
+  // “核查记录”沿用原有 #recordsHeading，三击进入街景复核的手势仍绑定在它和记录页签上。
+  const pageHeads = {
+    known: ["VERIFIED ADDRESSES", "收录地址表", "已核查通过的地址会进入收录表并用于后续查重，也可以手动导入与批量维护。"],
+    address: ["ADDRESS EVIDENCE", "地址取证", "对一个美国地址逐项取证：Smarty 地址验证、Google Maps 街景与 OpenCorporates 查重。"],
+    "email-pool": ["EMAIL PIPELINE", "邮箱中间池", "整理通过记录中的邮箱与对应房源资料，统一导入对方知识库。"],
+  };
+  for (const [name, [kicker, title, sub]] of Object.entries(pageHeads)) {
+    $("#page-" + name).insertAdjacentHTML("afterbegin",
+      '<header class="sideOnly sidePageHead"><div><span class="sideKicker">' + kicker + '</span><h1>' + title +
+      '</h1><p class="sidePageSub">' + sub + '</p></div></header>');
+  }
+  $("#page-records").insertAdjacentHTML("afterbegin",
+    '<header class="sideOnly sidePageHead"><div><span class="sideKicker">RECORDS</span><div id="sideRecordsTitle"></div>' +
+    '<p class="sidePageSub">按日期分组查看每条房源的结论、联系方式与核查证据；支持筛选、重试和导出。' +
+    '<span class="sideScrollHint" id="recordsScrollHint" hidden>左右滑动查看全部 13 列 →</span></p></div></header>');
+  const recordsHeading = $("#recordsHeading");
+  const recordsHeadingHome = recordsHeading.parentElement, recordsHeadingNext = recordsHeading.nextSibling;
+
+  // 宽表在较窄窗口里保留全部列，只做横向滚动；空间不够时才提示可以左右滑动。
+  $("#sourcePanel .source-head").insertAdjacentHTML("beforeend",
+    '<span class="sideScrollHint sideOnly" id="sourceScrollHint" hidden>左右滑动查看全部 →</span>');
+  function syncScrollHints() {
+    const source = $("#sourcePanel .source-scroll"), sourceHint = $("#sourceScrollHint");
+    if (source && sourceHint) sourceHint.hidden = !(source.offsetParent !== null && source.scrollWidth > source.clientWidth + 1);
+    const records = $("#recordsCard > div[style*='overflow-x']"), recordsHint = $("#recordsScrollHint");
+    if (records && recordsHint) recordsHint.hidden = !(records.offsetParent !== null && records.scrollWidth > records.clientWidth + 1);
+  }
+  if (typeof ResizeObserver === "function") {
+    for (const el of [$("#sourcePanel .source-scroll"), $("#recordsCard > div[style*='overflow-x']")]) {
+      if (el) new ResizeObserver(syncScrollHints).observe(el);
+    }
+  }
+  for (const el of [$("#sourceRows"), $("#recordsBody")]) {
+    if (el) new MutationObserver(syncScrollHints).observe(el, {childList: true, subtree: true});
+  }
+  window.addEventListener("resize", syncScrollHints);
+  requestAnimationFrame(syncScrollHints);
   let skyline='<svg viewBox="0 0 230 144" preserveAspectRatio="xMaxYMax meet" fill="none"><circle cx="168" cy="68" r="59" fill="#75dbc3" opacity=".09"/><path d="M25 139L230 83M47 143L230 97M100 145L230 109" stroke="#62afa6" opacity=".45"/>';
 for(const [x,y,w,h] of [[85,86,24,70],[139,48,25,100],[198,55,35,100],[113,78,40,83],[164,23,28,127],[62,117,52,39],[142,108,57,52],[213,94,24,58]]){
 skyline+='<g transform="translate('+x+' '+y+')" stroke="#71b9ae" stroke-width=".8"><path d="M0 0l'+w+' -8 13 6v'+h+'H0z" fill="#1b505c"/><path d="M'+w+' -8v'+h+'"/>';
@@ -109,9 +151,12 @@ $('#skyline').innerHTML=skyline+'</svg>';
     place($("#taskMeta"),"#sideMeta");
     place($("#stopBtn"),"#sideStop");
     for (const el of blocks.slice(blocks.indexOf($("#progressCard")))) place(el,"#page-progress");
+    // 标题脱离记录卡，成为页面级大标题；三击手势仍认这个元素。
+    $("#sideRecordsTitle").appendChild(recordsHeading);
   }
   function restore() {
     for (const [mark,node] of origin.splice(0).reverse()) mark.replaceWith(node);
+    recordsHeadingHome.insertBefore(recordsHeading, recordsHeadingNext);
   }
   function feeds() { return $$(".srcChk").filter(c=>!c.disabled && c.parentElement.style.display!=="none"); }
   function summary() {
@@ -169,6 +214,11 @@ $('#skyline').innerHTML=skyline+'</svg>';
     body.classList.toggle("sidebar",side);
     save(settings,side?"sidebar":"classic");
     $("#sideTitle").textContent = titles[$(".tab.active").dataset.page];
+    // 同源 iframe 里的邮箱中间池也跟随侧栏主题；加载时它自己会按父页面状态补 class。
+    try {
+      const frame = $("#emailPoolFrame");
+      if (frame && frame.contentDocument?.body) frame.contentDocument.body.classList.toggle("sidebarTheme", side);
+    } catch { /* 加载完成后由 iframe 自己按父页面状态设置 */ }
     if (side && task.disabled && home.classList.contains("active")) progress.click();
     summary();
   }
@@ -220,4 +270,3 @@ $('#skyline').innerHTML=skyline+'</svg>';
   fold(read(settings+".compact")==="1");
   if (read(settings)==="sidebar") setLayout(true);
 })();
-

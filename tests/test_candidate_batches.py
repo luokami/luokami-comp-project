@@ -51,7 +51,7 @@ class BatchTests(unittest.TestCase):
             actual.extend(batch)
         self.assertEqual(actual, cards)
 
-    def test_single_source_waits_for_inflight_before_refill_and_paging(self):
+    def test_single_source_refills_only_below_one_batch(self):
         runner = self.runner("crexi", 2)
         started, release = threading.Event(), threading.Event()
         pages, reads = [], []
@@ -79,7 +79,9 @@ class BatchTests(unittest.TestCase):
                     runner.stopped = True
                     worker.join(2)
                     self.fail("queue stalled")
-        self.assertEqual(pages, [(1, 0), (2, 5)])
+        # 两个工人时，第一页至少完成四条才能预读下一页；最后一条允许仍在处理中。
+        self.assertEqual([p for p, _ in pages], [1, 2])
+        self.assertIn(pages[1][1], (4, 5))
         self.assertEqual(len(set(reads)), 6)
         self.assertEqual(store.page_seen_set(_key("crexi")), {1, 2})
         self.assertEqual(runner.source_progress.snapshot()["rows"]["crexi"]["dispatched"], 6)

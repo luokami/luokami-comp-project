@@ -192,15 +192,30 @@ class SourceRecoveryPipelineTests(unittest.TestCase):
         pipeline.streetview.check_street_view.assert_not_called()
 
     def test_reaching_target_cancels_deferred_detail_without_another_probe(self):
-        runner = self.runner("cbre,crexi", target=1)
+        runner = self.runner("cbre,crexi", workers=2, target=1)
         runner._source_recovery = SourceRecovery(delays=(600,))
         healthy = dict(_success("crexi", 419), total_pages=1)
         healthy["candidates"][0]["use_type"] = "Office"
-        with patch.object(pipeline.cbre, "search_candidates", return_value=_page("cbre", 418)), \
-                patch.object(pipeline.crexi, "search_candidates", return_value=healthy), \
+        # 先确认 CBRE 真正挂起，再释放可直接核查的卡片，避免依赖线程调度顺序。
+        parked = threading.Event()
+
+        class ObservedQueue(SourceQueue):
+            def defer(self, candidate, **kwargs):
+                super().defer(candidate, **kwargs)
+                if candidate.get("source") == "cbre":
+                    parked.set()
+
+        def after_cooldown(*args, **kwargs):
+            parked.wait(2)
+            return healthy
+
+        with patch.object(pipeline, "SourceQueue", ObservedQueue), \
+                patch.object(pipeline.cbre, "search_candidates", return_value=_page("cbre", 418)), \
+                patch.object(pipeline.crexi, "search_candidates", side_effect=after_cooldown), \
                 patch.object(pipeline.cbre, "fetch_broker_info", return_value=_denied()) as denied, \
                 patch.object(pipeline.crexi, "fetch_broker_info", return_value={}):
             self.finish(runner, timeout=4)
+        self.assertTrue(parked.is_set())
         self.assertEqual(runner.approved, 1)
         denied.assert_called_once()
         self.assertEqual(store.page_seen_set(_key("cbre")), set())

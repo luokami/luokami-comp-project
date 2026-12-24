@@ -1178,9 +1178,10 @@ def api_task_start(body: dict):
         group = body.get("recovery_group")
         if isinstance(group, str) and len(group) == 32 and all(c in "0123456789abcdef" for c in group):
             params["recovery_group"] = group
-            holds = body.get("verification_holds")
-            if isinstance(holds, list):
-                params["verification_holds"] = [k for k in sel if k in holds]
+    # 普通任务重启也要沿用尚未人工完成的验证，不能把重启当作解除限制。
+    holds = body.get("verification_holds")
+    if isinstance(holds, list):
+        params["verification_holds"] = [k for k in sel if k in holds]
     if scope == "state":
         if not params["state"]:
             raise HTTPException(400, "多城市轮次请选择州")
@@ -1271,7 +1272,9 @@ def api_screenshot(path: str, variant: Literal["original", "thumb", "preview"] =
 @app.get("/api/export")
 def api_export(conclusion: str = "通过", sheet: str = "", source: str = "",
                ids: str = "", date: str = "", id_scope: str = "", by: str = "",
-               keyword: str = "", direct_only: bool = False, complete_only: bool = False):
+               keyword: str = "", direct_only: bool = False, complete_only: bool = False,
+               latest_only: bool = False, date_from: str = "", date_to: str = "",
+               exclude_exported: bool = False):
     """导出核查结果 Excel（12 列 + 数据源列 + 内嵌 smarty/街景/查重截图）。
 
     by="display"（默认）：ids 是「显示 ID」（"1-100"），按 id_scope 指定的结论列表
@@ -1311,14 +1314,31 @@ def api_export(conclusion: str = "通过", sheet: str = "", source: str = "",
                                      f"没有结论为「{conclusion}」的核查记录{who}")
         recs.reverse()  # list_records 为倒序，导出按时间正序
         default_sheet = f"核查{conclusion}记录" + (f" {d}" if d else "")
+    from server import export_history
+    try:
+        recs = export_history.select_dates(recs, latest_only=latest_only,
+                                           date_from=date_from, date_to=date_to)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if not recs:
+        raise HTTPException(404, "所选日期没有可导出的记录")
     if complete_only:
         recs = [r for r in recs if r["conclusion"] == "通过"
                 and {"phone", "email"} <= direct_links(r["agent"], r["phone"], r["email"]).keys()]
         if not recs:
             raise HTTPException(404, "没有联系人、有效电话和邮箱齐全的通过记录")
-    path = excel_export.export_records(recs, sheet_name=sheet or default_sheet)
+    stats = {}
+    try:
+        path = excel_export.export_records(recs, sheet_name=sheet or default_sheet, export_stats=stats,
+                                           exclude_exported=exclude_exported, track_export=True)
+    except excel_export.NoExportablePhotos as exc:
+        raise HTTPException(409, str(exc)) from None
     return FileResponse(path, filename=Path(path).name,
-                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"X-Export-Count": str(stats.get("exported", 0)),
+                                 "X-Export-Skipped": str(len(stats.get("excluded_ids", []))),
+                                 "X-Export-Duplicates": str(len(stats.get("duplicate_ids", []))),
+                                 "X-Export-Previous": str(len(stats.get("previously_exported_ids", [])))})
 
 
 @app.get("/api/photo-backfill-status")

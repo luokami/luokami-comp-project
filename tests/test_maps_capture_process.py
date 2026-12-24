@@ -19,9 +19,15 @@ from server import proxy_runtime
 import subprocess, sys, time
 from pathlib import Path
 
-def fake(address, tag, photos=None):
+def fake(address, tag, photos=None, *, max_views=3):
     assert "server.store" not in sys.modules and "server.pipeline" not in sys.modules
     assert address not in str(sys.argv)
+    if tag == 'sweep':
+        assert max_views == 8
+        return ["sweep.png"]
+    if tag == 'neighbors':
+        assert max_views == 6
+        return ["neighbor.png"]
     if tag == 'main':
         return {"status": "pass", "screenshot": "main.png"}
     if tag == 'paths':
@@ -94,6 +100,16 @@ class MapsProcessTests(unittest.TestCase):
     def test_main_only_uses_single_view_entry_point(self):
         result, event = maps.capture("mock street", "main", [], max_views=1)
         self.assertEqual(result["screenshot"], "main.png")
+        self.assertIsNone(event)
+
+    def test_sweep_mode_reaches_serial_capture_in_worker(self):
+        result, event = maps.capture("mock street", "sweep", [], max_views=8)
+        self.assertEqual(result, ["sweep.png"])
+        self.assertIsNone(event)
+
+    def test_neighbor_mode_reaches_serial_capture_in_worker(self):
+        result, event = maps.capture("mock street", "neighbors", [], max_views=6)
+        self.assertEqual(result, ["neighbor.png"])
         self.assertIsNone(event)
 
     def test_direct_tun_and_selected_proxy_are_inherited_without_a_probe(self):

@@ -27,6 +27,12 @@ def detail_issue(info):
     if error:
         return f"详情页连接失败（{error[1]}）"
     if info.get("unverified_address"):
+        if info.get("identity_conflict"):
+            return "详情页挂牌或地址冲突，未采用"
+        if info.get("message") in ("详情补抓超过时间预算，待重试", "详情补抓超过时间预算，保留为待重试"):
+            return "详情补抓超过时间预算"
+        if info.get("retryable") and info.get("detail_error") in ("正文未加载", "地址解析失败", "关键字段未稳定"):
+            return f"详情页正文或地址未就绪（{info['detail_error']}）"
         return "详情页正文或地址未就绪" if info.get("retryable") else "详情页链接或地址未核实"
     stage, kind = info.get("detail_stage"), info.get("detail_error")
     if stage in _DETAIL_STAGES and kind in _DETAIL_ERRORS:
@@ -49,12 +55,22 @@ class SourceProgress:
                     name=label, candidates=0, dispatched=0, processed=0, approved=0, retry=0))
                 row.update(listing="等待采集", detail="", busy=0, reading=0,
                            page=0, issue="", list_issue="", detail_issue="",
-                           list_retry_at=0, detail_retry_at=0, updated=0)
+                           list_retry_at=0, detail_retry_at=0, updated=0, skip_reason="", next_check_at=0)
 
     def snapshot(self):
         with self._lock:
             return dict(city=self._city, last_pass=self._last_pass,
                         rows={key: row.copy() for key, row in self._rows.items()})
+
+    def note_verification(self, key, phase, info):
+        """记住首次明确要求人工确认的位置，避免换城后误指向共享暂停的列表。"""
+        if not isinstance(info, dict):
+            return
+        if not (info.get("auth_required") or info.get("requires_verification") or info.get("http_status") == 401):
+            return
+        with self._lock:
+            if key in self._rows:
+                self._rows[key].setdefault("manual_phase", phase)
 
     def list_finished(self, key):
         with self._lock:
@@ -109,6 +125,7 @@ class SourceProgress:
             self.update(key, listing="未完成", issue=re.sub(r"https?://\S+", "", reason)[:80], list_retry_at=0)
 
     def detail_result(self, key, info):
+        self.note_verification(key, "详情", info)
         code = info.get("http_status")
         if info.get("blocked") or code in (401, 403, 429):
             status = "访问受限"

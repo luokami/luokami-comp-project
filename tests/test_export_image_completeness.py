@@ -39,21 +39,10 @@ class ImageCompletenessTests(unittest.TestCase):
         first = dict(id=45, conclusion="不通过", address="A", screenshots=[
             self.image("r45_maps_review_34_-118_60_def_400.png", 60)])
         record = dict(id=46, conclusion="通过", address="B", screenshots=[smarty, *views, oc, views[0]])
-        wb = self.export([first, record])
-        main, shortage = wb.worksheets
-        self.assertNotIn("待复核街景", wb.sheetnames)
-        self.assertEqual(shortage.title, "图片不足")
-        self.assertEqual(list(shortage.iter_rows(min_row=2, max_col=5, values_only=True)),
-                         [(2, 46, "B", 0, 3)])
-        self.assertEqual(shortage["A2"].hyperlink.location, "'核查通过记录'!B3")
-        self.assertIn("0/3，缺3张", main["N3"].value)
-        self.assertEqual(main.max_row, 3)
-        self.assertEqual([(p.anchor._from.row, p.anchor._from.col) for p in main._images], [(2, 8), (2, 10)])
-        self.assertEqual(main["J3"].value, "无有效入选图")
-        self.assertIn("主表 2 张", main["N3"].value)
-        self.assertIsNone(main["N3"].hyperlink)
-        self.assertIn("未入选街景 3 张，未导出", main["N3"].value)
-        self.assertCountEqual(self.media, [Path(p).read_bytes() for p in [smarty, oc]])
+        self.assertEqual(excel.display_photos(record), [])
+        with self.assertRaises(excel.NoExportablePhotos):
+            self.export([first, record])
+        self.assertFalse((self.root / "out.xlsx").exists())
         self.assertEqual(record["conclusion"], "通过")
 
     def test_no_rejected_foreign_or_error_image_in_either_sheet(self):
@@ -103,12 +92,9 @@ class ImageCompletenessTests(unittest.TestCase):
         bad.write_bytes(b"not a png")
         good = self.image("r2_smarty_123.png", 80)
         row = dict(id=2, conclusion="通过", screenshots=[good, str(bad), str(self.root / "r2_photo0.png")])
-        main, shortage = self.export([row]).worksheets
-        self.assertEqual(shortage["E2"].value, 3)
-        self.assertEqual(self.media, [Path(good).read_bytes()])
-        for text in ("主表 1 张", "文件缺失 1 张", "未入选街景 1 张"):
-            self.assertIn(text, main["N2"].value)
-        self.assertNotIn("另有", main["N2"].value)
+        self.assertEqual(excel.display_photos(row), [])
+        with self.assertRaises(excel.NoExportablePhotos):
+            self.export([row])
 
     def test_review_drops_only_pixel_copies_of_main_or_other_candidates(self):
         pano = "z" * 22
@@ -146,15 +132,14 @@ class ImageCompletenessTests(unittest.TestCase):
                                         allow_backfill=False)
         wb = load_workbook(file)
         self.addCleanup(wb.close)
-        self.assertEqual(wb.active.max_row, 3)
-        self.assertEqual([x.value for x in wb.active["C"][1:]], ["A", "B"])
+        self.assertEqual(wb.active.max_row, 2)
+        self.assertEqual([x.value for x in wb.active["C"][1:]], ["A"])
         self.assertEqual([(p.anchor._from.row, p.anchor._from.col) for p in wb.active._images],
-                         [(1, 9), (1, 10), (1, 11), (2, 16), (2, 17)])
-        self.assertEqual(wb["图片不足"]["B2"].value, 2)
-        self.assertEqual(wb["图片不足"].max_row, 2)
+                         [(1, 9), (1, 10), (1, 11)])
+        self.assertNotIn("图片不足", wb.sheetnames)
         with ZipFile(file) as book:
             self.assertCountEqual([book.read(p) for p in book.namelist() if p.startswith("xl/media/")],
-                                  [Path(p).read_bytes() for p in [*good, *other]])
+                                  [Path(p).read_bytes() for p in good])
 
     def test_visible_unverified_angles_never_fill_photo_count_or_require_manual_export(self):
         def angle(rid, index, offset):
@@ -182,10 +167,8 @@ class ImageCompletenessTests(unittest.TestCase):
         self.assertEqual(self.media, [Path(original).read_bytes()])
         self.assertEqual(quality["street_export"], {Path(rejected).name: False})
         row["screenshots"] = [one, copy, two, extra]
-        main, shortage = self.export([row]).worksheets
-        self.assertEqual(len(main._images), 0)
-        self.assertEqual(self.media, [])
-        self.assertEqual([shortage.cell(2, n).value for n in (4, 7, 8)], [0, 0, 3])
+        with self.assertRaises(excel.NoExportablePhotos):
+            self.export([row])
 
     def test_black_blank_corrupt_or_diagnostic_views_cannot_satisfy_display_minimum(self):
         paths = []

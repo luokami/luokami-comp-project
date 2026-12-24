@@ -9,10 +9,13 @@
 """
 import json
 import re
+import unicodedata
+import sqlite3
+import time
 from contextlib import closing
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .. import loaded_photos, browser, card_capture, store
+from .. import loaded_photos, browser, card_capture, store, config
 from ..terms_quality import raw_quote, rent_part
 from ..lease_policy import office_use
 from .contact_quality import (_phone_key, extract_profile_url, has_direct_contact, identity,
@@ -82,9 +85,24 @@ _PAGES_JS = r"""
         .map(a => { const m = /page=(\d+)/.exec(a.getAttribute("href") || ""); return m ? +m[1] : 0; })
         .filter(n => n > 0);
     const body = document.body.innerText || "";
-    const m = /([\d,]+)\s*results?/i.exec(body);
-    return {maxPage: nums.length ? Math.max(...nums) : 0,
-            total: m ? +m[1].replace(/,/g, "") : 0};
+    // 只用明确的总数。分页区间、同页多组互相矛盾的计数都不能证明末页。
+    const totals = new Set([...body.matchAll(/(?:^\s*|\bof\s+)(\d[\d,]*)\s+results?\b(?!\s+(?:of|out of)\b)/gim)]
+        .map(m => Number(m[1].replace(/,/g, ""))));
+    const hasMore = [...document.querySelectorAll('a[href],button,[role="button"]')].some(el => {
+        if (!el.getClientRects().length || getComputedStyle(el).visibility !== "visible" ||
+            el.matches(":disabled") || el.closest('.disabled,[aria-disabled="true"],form,article,header,footer,[class*="carousel" i],[class*="slider" i],[class*="card" i]'))
+            return false;
+        const label = (el.getAttribute("aria-label") || el.title || el.innerText || "").trim();
+        const pager = el.closest('[class*="pagination" i],[class*="pager" i],[aria-label*="pagination" i]');
+        if (el.rel === "next" || /^next page$/i.test(label) ||
+            /^(?:load|show|view) more (?:listings|results|properties|spaces)$/i.test(label) ||
+            (/^(?:load|show|view) more$/i.test(label) &&
+                (pager || el.closest('[class*="results" i],[class*="listings" i]')))) return true;
+        return !!pager && (/^(?:next|›|»|>|→)$/i.test(label) ||
+            [(el.innerText || "").trim(), label].some(s => /^(?:page )?(?:[2-9]|\d{2,})$/i.test(s)));
+    });
+    return {maxPage: nums.length ? Math.max(...nums) : 0, hasMore,
+            total: totals.size === 1 ? [...totals][0] : 0};
 }
 """
 
@@ -157,12 +175,57 @@ def _ppl_of(text: str) -> int:
 
 
 def _slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", (text or "").strip().lower()).strip("-")
+    # 保留重音元音的基本字母，例如 San José 不能被截成 san-jos。
+    text = unicodedata.normalize("NFKD", (text or "").strip().lower())
+    return re.sub(r"[^a-z0-9]+", "-", "".join(c for c in text if not unicodedata.combining(c))).strip("-")
 
 
 def _list_url(city: str, state: str, page: int) -> str:
     url = f"{_BASE}/{_slug(state)}/{_slug(city)}"
     return f"{url}?page={page}" if page > 1 else url
+
+
+def _missing_cache(url, status=None):
+    """仅缓存确定的 URL 404/410 六小时，不表示城市无房源，不提交翻页进度。"""
+    from pathlib import Path
+    path = Path(config.DATA_DIR) / "officespace_missing.sqlite3"
+    try:
+        if status is None and not path.is_file():
+            return None
+        with closing(sqlite3.connect(path, timeout=1)) as db, db:
+            if status in (404, 410):
+                db.execute("CREATE TABLE IF NOT EXISTS missing(url TEXT PRIMARY KEY, code INTEGER, expires REAL)")
+                db.execute("DELETE FROM missing WHERE expires<=?", (time.time(),))
+                db.execute("INSERT OR REPLACE INTO missing VALUES (?,?,?)", (url, status, time.time()+21600))
+            else:
+                row = db.execute("SELECT code FROM missing WHERE url=? AND expires>?",
+                                 (url, time.time())).fetchone()
+                return row[0] if row else None
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _missing_list(url, page, status=None, *, cached=False):
+    # 404 只能证明本次 URL 未找到。不能据此认定城市无房源或上一页是末页。
+    path = urlsplit(url).path
+    where = f"城市入口 {path}" if page == 1 else f"{path} 第 {page} 页"
+    reason = f"HTTP {status}" if status else "页面提示不存在"
+    error = listing_access.failure(f"OfficeSpace {where} {reason}，未确认列表完整，保留待补查",
+                                   retryable=False)
+    if status:
+        error["http_status"] = status
+    if cached:
+        error["message"] += "（同一链接六小时内不重复请求）"
+    elif status in (404, 410):
+        _missing_cache(url, status)
+    return error
+
+
+def _list_error(response, url, page):
+    error = listing_access.check_response("OfficeSpace", response)
+    if error and error.get("not_found"):
+        return _missing_list(url, page, error.get("http_status"))
+    return error
 
 
 _STREET_SUFFIX = (r"Street|St|Avenue|Ave|Drive|Dr|Road|Rd|Boulevard|Blvd|Parkway|Pkwy|"
@@ -303,15 +366,30 @@ def _fresh_ids(cards, session, city, state):
     return fresh
 
 
-def _wait_for_change(pg, session, city, state):
-    """换页后首帧可能仍是旧列表。连续两帧看到稳定的新挂牌，才开始滚动。"""
+def _wait_for_change(pg, session, city, state, target):
+    """新卡片和高亮页码可能分开更新，出现过冲突时必须等到明确的目标页。"""
     previous = None
-    for _ in range(12):
+    conflict = None
+    for _ in range(22):
         if session.get("error") or browser.stop_requested():
             return False
         pg.wait_for_timeout(600)
+        if session.get("error") or browser.stop_requested():
+            return False
         try:
             cards = pg.evaluate(_CARDS_JS)
+            body = pg.evaluate("() => document.body.innerText") or ""
+            if commercialcafe._blocked(body):
+                session["error"] = session.get("error") or listing_access.failure(
+                    "OfficeSpace 翻页期间访问受限", blocked=True, **listing_access.verification_fields(body))
+                return False
+            if target:
+                marker = paginate.current_page(pg)
+                if marker and marker != target:
+                    conflict = marker
+                if conflict and marker != target:
+                    previous = None
+                    continue
         except Exception:
             previous = None  # 导航期间旧文档已释放，等新文档。
             continue
@@ -319,6 +397,9 @@ def _wait_for_change(pg, session, city, state):
         if ids and ids == previous:
             return True
         previous = ids
+    if conflict and not session.get("error"):
+        session["error"] = listing_access.failure(
+            f"OfficeSpace 请求第 {target} 页，曾显示第 {conflict} 页，页码与新挂牌未同时稳定，保留待补查")
     return False
 
 
@@ -350,7 +431,14 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
                 if number == page_no or result["status"] == "fail" or result.get("not_found"):
                     return result
         return listing_access.failure(f"OfficeSpace 未到达第 {page_no} 页")
-    url = _list_url(city, state, page_no)
+    # 站点可能在同一页追加卡片。调度批次仍递增，但下次点击须按真实页码推进。
+    target = page_no - _session.get("appended_batches", 0)
+    if not _slug(city) or not re.fullmatch(r"[a-z]{2}", _slug(state)):
+        return listing_access.failure("OfficeSpace 城市或州名无法生成有效列表链接，保留待补查")
+    url = _list_url(city, state, target)
+    if missing := _missing_cache(url):
+        return _missing_list(url, target, missing, cached=True)
+    _session["request"] = (url, target)
     shot = ""
     pages = 0
     cards: list = []
@@ -362,7 +450,9 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             def watch(response):
                 if (response.status >= 400 and response.request.is_navigation_request()
                         and response.frame == pg.main_frame):
-                    _session["error"] = listing_access.check_response("OfficeSpace", response)
+                    error = _list_error(response, *_session["request"])
+                    if error and (error.get("blocked") or not _session.get("error")):
+                        _session["error"] = error
 
             pg.on("response", watch)
         else:
@@ -375,15 +465,22 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
                 return listing_access.failure("OfficeSpace 已离开指定城市列表，停止翻页")
             # 调度等待期间独立滚动区可能已异步追加下一批，不再点击第二次。
             appended = _fresh_ids(pg.evaluate(_CARDS_JS), _session, city, state)
-            mode = "more" if appended else pg.evaluate(f"() => ({_ADVANCE_JS})({page_no})") or ""
+            if _session.get("error"):
+                return _session["error"]
+            mode = "more" if appended else pg.evaluate(f"() => ({_ADVANCE_JS})({target})") or ""
+            if _session.get("error"):
+                return _session["error"]
             if mode == "end":
                 return listing_access.failure("OfficeSpace 已到达末页", status="warn", not_found=True)
         if not mode:
             # 无控件时保留旧站点的 URL 探测，但返回的卡片必须通过新旧 ID 校验。
             response = listing_access.open_page(pg, url, client=browser, wait=2500)
-            if error := listing_access.check_response("OfficeSpace", response):
+            error = _list_error(response, url, target)
+            if not (error and error.get("blocked")):
+                error = _session.get("error") or error
+            if error:
                 return error
-        changed = page_no == 1 or _wait_for_change(pg, _session, city, state)
+        changed = page_no == 1 or _wait_for_change(pg, _session, city, state, None if mode == "more" else target)
         if _session.get("error"):
             return _session["error"]
         if browser.stop_requested():
@@ -395,18 +492,21 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             return listing_access.failure("OfficeSpace 已停止读取", cancelled=True)
         cards = [card for key, card in found.items() if key not in _session["identified"]]
         shot = card_capture.shot(browser.shot, pg, f"{tag}_officespace")
+        if _session.get("error"):
+            return _session["error"]
         try:
             low = (pg.evaluate("() => document.body.innerText") or "").lower()
         except Exception:
             low = ""
+        if _session.get("error"):
+            return _session["error"]
         if commercialcafe._blocked(low):
             return {"status": "fail", "blocked": True, **listing_access.verification_fields(low),
                     "message": "OfficeSpace 被拦截（验证码/限流）",
                     "candidates": [], "screenshot": shot, "total_pages": 0}
+        if "page not found" in low:
+            return {**_missing_list(url, target), "screenshot": shot}
         if not found:
-            if "page not found" in low:
-                return {"status": "warn", "not_found": True, "message": f"OfficeSpace 第 {page_no} 页不存在",
-                        "candidates": [], "screenshot": shot, "total_pages": 0}
             return commercialcafe._empty_search_page("OfficeSpace", page_no, low, shot)
         if not listing_access.same_detail(pg.url, url):
             return listing_access.failure("OfficeSpace 未停留在指定城市列表，未采用该页", screenshot=shot)
@@ -416,12 +516,23 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             pgn = {}
         total = int(pgn.get("total") or 0)
         pages = int(pgn.get("maxPage") or 0)
-        info = paginate.check(pg, page_no) if mode != "more" else {"page_ok": None}
-        if page_no > 1 and info["page_ok"] is False:
+        info = paginate.check(pg, target)
+        if _session.get("error"):
+            return _session["error"]
+        if mode == "more":
+            # 仅凭“加载更多”不能推断页码。前后两次均证实仍在同一页才计入偏移。
+            if (info["actual"] and info["actual"] not in (target - 1, target)
+                    or _session.get("last_marker") and not info["actual"]):
+                return listing_access.failure("OfficeSpace 追加挂牌后页码不连续或消失，保留待补查", screenshot=shot)
+            if info["actual"] == target - 1 == _session.get("last_marker"):
+                _session["appended_batches"] = _session.get("appended_batches", 0) + 1
+            info["page_ok"] = None
+        elif info["page_ok"] is False:
             return listing_access.failure(
-                f"OfficeSpace 请求第 {page_no} 页，实际仍显示第 {info['actual']} 页，未确认末页", screenshot=shot)
+                f"OfficeSpace 请求第 {target} 页，实际仍显示第 {info['actual']} 页，未确认末页", screenshot=shot)
+        _session["last_marker"] = info["actual"]
         fresh = _fresh_ids(cards, _session, city, state)
-        if not fresh and not (info["page_ok"] and pages > page_no):
+        if not fresh and not (info["page_ok"] and pages > target):
             return listing_access.failure(
                 f"OfficeSpace 第 {page_no} 页重复同一批挂牌，未确认末页，保留待补查", screenshot=shot)
         if fresh and not changed:
@@ -455,12 +566,20 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         msg += f"，{len(skipped)} 条本市挂牌缺地址，保留待补查"
     if page_no > 1:
         msg += "（" + {"more": "列表追加", "next": "分页控件", "": "URL 翻页"}[mode] + "）"
+        if target != page_no:
+            msg += f"（第 {page_no} 批，站点请求页码 {target}）"
+    # 地图可能显示邻市推荐。只有全部链接均来自本市、数量精确吻合且无可用后页时
+    # 才缓存单页；缺失地址、上限截断或有冲突的分页信号都必须保留继续翻页的机会。
+    single_page = (page_no == 1 and not skipped and 0 < total == len(found) and pages <= 1
+                   and not pgn.get("hasMore") and not (limit and len(found) >= limit)
+                   and all(urlsplit(card["url"]).path.casefold().startswith(f"/{_slug(state)}/{_slug(city)}/")
+                           for card in found.values()))
     return {"status": "pass" if candidates else "warn", "message": msg, "filtered": not candidates,
             "candidates": candidates, "screenshot": shot, "total_pages": pages,
             "page_ok": info["page_ok"], "page_ids": list(found),
             "skipped_count": len(skipped), "skipped_listing_ids": skipped,
             "rescue_address_only": bool(skipped and not candidates and (page_no == 1 or info["page_ok"] or mode == "more")),
-            "last_page": bool(not skipped and page_no == 1 and 0 < total <= len(found) and pages <= 1)}
+            "last_page": single_page}
 
 
 # 详情页：只取 <main>，并在 Nearby Listings 处截断。

@@ -91,6 +91,13 @@ class Observations:
         return [c for c in entries if c["source"] != source
                 and addrutil.same_listing(address, c["address"])]
 
+    def retain_buildings(self, addresses):
+        """换城后仅保留尚未完成的楼栋证据，后续仍按房号、邮编核对。"""
+        buildings = {store.listing_key(addrutil.without_unit(addr)) for addr in addresses}
+        with self.lock:
+            self.cards = {key: entries for key, entries in self.cards.items()
+                          if key.split("|unit:", 1)[0] in buildings} if buildings else {}
+
 
 def positive(value):
     return type(value) in (float, int) and math.isfinite(value) and value > 0
